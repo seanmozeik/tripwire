@@ -57,6 +57,8 @@ The dispatcher maps host tool names to its canonical names:
 | `webfetch`, `web_fetch`, `fetch`                | `WebFetch`     |
 | `powershell`                                    | `PowerShell`   |
 
+Write-protection follows the input, not the tool name. Any tool input that carries `file_path` (also in each `edits[]` entry of a `MultiEdit`), `notebook_path` (`NotebookEdit`), or an `apply_patch` body (`*** Update File:`, `*** Add File:`, `*** Delete File:`, and `*** Move to:` headers, in `input`, `patch`, `command`, or `diff`) has every path checked by the protected-path rules. Protected paths match without regard to case.
+
 PowerShell pre-tool calls are denied because Tripwire has no PowerShell parser. PowerShell post-tool output is normalized for secret scanning.
 
 ## Package paths
@@ -69,7 +71,7 @@ On Darwin arm64, the launchers select the optional `@seanmozeik/tripwire-darwin-
 
 Post-tool scanning requires Betterleaks 1.5.0 or later on `PATH`, unless personal config sets an absolute executable path. Tripwire sends tool output on stdin and reads the JSON report from stdout. It does not use a shell or a temporary scan file. It does write one generated Betterleaks config per process (`--config`, mode 0600, private temporary directory). The allowlist features were verified on Betterleaks 1.9.0.
 
-Scanner execution has its own process timeout. Missing executables, timeouts, non-zero exits, and malformed reports produce a post-tool denial on hosts that support one. Output above 4 MiB is not scanned and gives a `secret-scanner-skipped` warning instead of a timeout. Claude Code and Codex receive the warning as context. Cursor receives it as `agent_message`.
+Scanner execution has its own process timeout. Missing executables, timeouts, non-zero exits, and malformed reports produce a post-tool denial on hosts that support one. Output above 4 MiB is scanned in part (the first 3 MiB and the last 1 MiB), and a clean result gives a `secret-scanner-skipped` warning that names the unscanned middle instead of a timeout. Output above 32 MiB is not scanned and gives the same warning. Every tool result is scanned, not only Bash, PowerShell, Read, and WebFetch: Tripwire walks the response and scans each string leaf longer than 16 characters (Grep, Glob, Task, MCP text blocks, WebSearch, notebook cells, and unknown tools). Claude Code and Codex receive the warning as context. Cursor receives it as `agent_message`.
 
 A secret block gives the redacted output once, in the `reason` field. Claude Code and Codex get `{"continue":true,"decision":"block","reason":...}`. Cursor post-tool hooks cannot replace output, so a block returns the allow shape. If a host shows the reason twice, the host repeats it: Tripwire writes it once.
 
