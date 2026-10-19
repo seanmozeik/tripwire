@@ -24,7 +24,9 @@ import {
   basename,
   forgetPositionalsAfterShift,
   globSegmentTemplate,
+  hasAllowBypass,
   isExactAssignmentBinding,
+  parseFailureProgram,
   rangeOf,
 } from './analyze-helpers';
 import {
@@ -170,7 +172,7 @@ class BashAnalyzer {
       redirects: this.#redirects,
       diagnostics: this.#diagnostics,
       environmentAssignments: [...this.#environmentAssignments],
-      hasBypass: this.#findBypass(),
+      hasBypass: hasAllowBypass(this.#source, this.#heredocRanges),
     };
   }
 
@@ -1638,39 +1640,13 @@ class BashAnalyzer {
 
     return true;
   }
-
-  #findBypass(): boolean {
-    const masked = this.#source.split('');
-
-    for (const range of this.#heredocRanges) {
-      for (let index = range.start; index < range.end && index < masked.length; index += 1) {
-        if (masked[index] !== '\n' && masked[index] !== '\r') {
-          masked[index] = ' ';
-        }
-      }
-    }
-
-    return /(?<prefix>^|\s)#\s*tripwire-allow:[ \t]*\S[^\r\n]*/u.test(masked.join(''));
-  }
 }
 
 const analyzeBash = (source: string, options: BashAnalysisOptions): ShellProgram => {
   try {
     return new BashAnalyzer(source, options).analyze(parse(source));
   } catch (cause) {
-    return {
-      source,
-      invocations: [],
-      redirects: [],
-      diagnostics: [
-        {
-          kind: 'parse-error',
-          message: cause instanceof Error ? cause.message : 'The Bash parser failed.',
-          range: { start: 0, end: source.length },
-        },
-      ],
-      hasBypass: false,
-    };
+    return parseFailureProgram(source, cause);
   }
 };
 

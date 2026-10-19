@@ -1,6 +1,6 @@
 import type { AssignmentPrefix } from 'unbash';
 
-import type { ShellInvocation, ShellWord, SourceRange } from './types';
+import type { ShellInvocation, ShellProgram, ShellWord, SourceRange } from './types';
 import {
   SEGMENT_PLACEHOLDER,
   backgroundPidWord,
@@ -106,12 +106,42 @@ const forgetPositionalsAfterShift = (
   }
 };
 
+const hasAllowBypass = (source: string, heredocRanges: readonly SourceRange[]): boolean => {
+  const masked = source.split('');
+
+  for (const range of heredocRanges) {
+    for (let index = range.start; index < range.end && index < masked.length; index += 1) {
+      if (masked[index] !== '\n' && masked[index] !== '\r') {
+        masked[index] = ' ';
+      }
+    }
+  }
+
+  return /(?<prefix>^|\s)#\s*tripwire-allow:[ \t]*\S[^\r\n]*/u.test(masked.join(''));
+};
+
+const parseFailureProgram = (source: string, cause: unknown): ShellProgram => ({
+  source,
+  invocations: [],
+  redirects: [],
+  diagnostics: [
+    {
+      kind: 'parse-error',
+      message: cause instanceof Error ? cause.message : 'The Bash parser failed.',
+      range: { start: 0, end: source.length },
+    },
+  ],
+  hasBypass: false,
+});
+
 export {
   applyAssignment,
   basename,
   forgetPositionalsAfterShift,
   globSegmentTemplate,
+  hasAllowBypass,
   isExactAssignmentBinding,
+  parseFailureProgram,
   rangeOf,
 };
 
