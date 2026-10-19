@@ -73,6 +73,8 @@ const readFlags = (source: string, from: number): { flags: string; next: number 
 
 interface Quote {
   readonly next: number;
+  /** Replacement text that `s///e` evaluates as code, read like the rest of the program. */
+  readonly evaluated?: string;
 }
 
 // `s`, `tr` and `y` have two bodies. A bracket-delimited first body allows any delimiter next.
@@ -105,10 +107,19 @@ const readTwoBodies = (source: string, from: number, word: string): Quote | null
   }
 
   const { flags, next } = readFlags(source, second.next);
-  const code = word === 's' && flags.includes('e');
-  const substitutionText = word === 's' && interpolates(second.text, secondOpen);
 
-  return code || substitutionText ? null : { next };
+  if (word !== 's') {
+    return { next };
+  }
+
+  const evaluations = flags.split('e').length - 1;
+
+  // `ee` evaluates the result of the first evaluation, which cannot be read here.
+  if (evaluations > 1 || (evaluations === 0 && interpolates(second.text, secondOpen))) {
+    return null;
+  }
+
+  return evaluations === 1 ? { next, evaluated: second.text } : { next };
 };
 
 const readOneBody = (source: string, from: number, word: string): Quote | null => {
@@ -159,19 +170,16 @@ const identifierAt = (source: string, from: number): string =>
   /^[A-Za-z_]\w*/u.exec(source.slice(from))?.[0] ?? '';
 
 // Handles a quote-like word at `from`. Returns the position after it, or null when unreadable.
-const quoteLike = (source: string, from: number, word: string): number | null => {
+const quoteLike = (source: string, from: number, word: string): Quote | null => {
   const delimiter = delimiterAfter(source, from + word.length);
 
   if (delimiter === -1) {
-    return from;
+    return { next: from };
   }
 
-  const read =
-    word === 's' || word === 'tr' || word === 'y'
-      ? readTwoBodies(source, delimiter, word)
-      : readOneBody(source, delimiter, word);
-
-  return read === null ? null : read.next;
+  return word === 's' || word === 'tr' || word === 'y'
+    ? readTwoBodies(source, delimiter, word)
+    : readOneBody(source, delimiter, word);
 };
 
 const readQuoted = (source: string, from: number, quote: string): Body | null => {
@@ -194,15 +202,20 @@ const stepQuoted = (source: string, position: number, quote: string): Step | nul
 const stepWord = (source: string, position: number, code: string): Step | null => {
   const word = identifierAt(source, position);
   const quoted = QUOTE_WORDS.has(word) && !code.trimEnd().endsWith('->');
-  const after = quoted ? quoteLike(source, position, word) : position;
+  const read = quoted ? quoteLike(source, position, word) : { next: position };
 
-  if (after === null) {
+  if (read === null) {
     return null;
   }
 
-  return after === position
-    ? { code: word, next: position + word.length }
-    : { code: '""', next: after };
+  if (read.next === position) {
+    return { code: word, next: position + word.length };
+  }
+
+  // The code of an `s///e` replacement stays in the program text for the denylist.
+  const evaluated = read.evaluated === undefined ? '' : perlCode(read.evaluated);
+
+  return evaluated === null ? null : { code: `""${evaluated}`, next: read.next };
 };
 
 const stepMatch = (source: string, position: number): Step | null => {

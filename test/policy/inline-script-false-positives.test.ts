@@ -149,6 +149,8 @@ bunTest.describe('perl programs', () => {
       `perl -pi -e 's/reader\\.pending\\(\\)/reader.pending/g' test/*.ts`,
       `perl -0pi -e 's|a\\n\\nb|c|' notes.md && tail -2 notes.md`,
       `perl -pi -e 's/a/b/' "$f"`,
+      `perl -pi -e 's/a/uc($1)/e' src/app.ts`,
+      String.raw`perl -0pi -e 's/x\(\x27(a|b)\x27\) => \{\n(  c = .*?\n)\n/"$2\nd(\x27$1\x27) => {\n"/ges' src/app.ts`,
     ]);
   });
 
@@ -162,6 +164,10 @@ bunTest.describe('perl programs', () => {
       `perl -pe 'BEGIN{unlink "x"}' log.txt`,
       `perl -pi -e 's/x/open("|id")/e' src/app.ts`,
       `perl -pi -e 's{a}{system("id")}ee' src/app.ts`,
+      `perl -pi -e 's/a/$1/ee' src/app.ts`,
+      "perl -pi -e 's/a/`id`/e' src/app.ts",
+      `perl -pi -e 's/a/"x" . system("id")/ge' src/app.ts`,
+      `perl -pi -e 's/a/"@{[ system(q(id)) ]}"/e' src/app.ts`,
       `perl -pi -e 's/a/@{[ system q(id) ]}/' src/app.ts`,
       `perl -pi -e 's/a/\${\\ system("id")}/' src/app.ts`,
       `perl -e 'print "@{[ system(q(id)) ]}"'`,
