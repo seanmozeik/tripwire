@@ -43,6 +43,7 @@ import {
   replaceEnvironment,
 } from './environment-merge';
 import { ExecutionInspector } from './execution';
+import { canonicalHead } from './heads';
 import { collectFunctionWrites, defineAliases, removeAliases } from './scope-effects';
 import { joinStartup } from './startup';
 import { isDirectoryChange, mayChangeDirectory, mayChangeHome } from './state-effects';
@@ -1327,7 +1328,7 @@ class BashAnalyzer {
       cwd: environment.cwd,
       startup: joinStartup(environment.startup),
       id: this.#nextInvocationId,
-      head: basename(executable.value),
+      head: canonicalHead(basename(executable.value)),
       words,
       tokens,
       args,

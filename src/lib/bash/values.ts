@@ -417,7 +417,12 @@ const expansionVariable = (part: WordPart): string | null => {
 };
 
 type Fragment =
-  | { readonly kind: 'literal'; readonly value: string }
+  | {
+      readonly kind: 'literal';
+      readonly value: string;
+      /** An unquoted leading part that may start with a tilde prefix. */
+      readonly tilde?: boolean;
+    }
   | {
       readonly kind: 'variable';
       readonly quoted: boolean;
@@ -552,6 +557,17 @@ const wordFragments = (word: Word, environment: Environment): Fragment[] | null 
     parts.every((part) => {
       if (part.type === 'DoubleQuoted' || part.type === 'LocaleString') {
         return collect(part.parts, true);
+      }
+
+      if (
+        part.type === 'Literal' &&
+        !quoted &&
+        fragments.length === 0 &&
+        part.value.startsWith('~')
+      ) {
+        fragments.push({ kind: 'literal', value: part.value, tilde: true });
+
+        return true;
       }
 
       const fragment = partFragment(part, quoted, environment);
@@ -772,6 +788,22 @@ const variablePiece = (
     : { text, template: false, binding };
 };
 
+// A leading `~` or `~/` is the home directory. `~user`, `~+`, and `~-` need the account database
+// or the directory stack, so the word stays unresolved and callers fail closed.
+const expandTilde = (text: string, environment: Environment): string | null => {
+  const match = /^~(?<user>[^/]*)(?<rest>\/[\s\S]*)?$/u.exec(text);
+
+  if (match === null) {
+    return text;
+  }
+
+  const home = environment.bindings.get('HOME');
+
+  return match.groups?.['user'] === '' && home?.kind === 'literal' && home.value.startsWith('/')
+    ? home.value + (match.groups['rest'] ?? '')
+    : null;
+};
+
 const boundWord = (word: Word, environment: Environment): ShellWord | null => {
   const fragments = wordFragments(word, environment);
 
@@ -787,7 +819,14 @@ const boundWord = (word: Word, environment: Environment): ShellWord | null => {
 
   for (const fragment of fragments) {
     if (fragment.kind === 'literal') {
-      text += fragment.value;
+      const expanded =
+        fragment.tilde === true ? expandTilde(fragment.value, environment) : fragment.value;
+
+      if (expanded === null) {
+        return null;
+      }
+
+      text += expanded;
     } else {
       quoted &&= fragment.quoted;
 
