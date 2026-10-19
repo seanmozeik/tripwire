@@ -1,13 +1,13 @@
 {
   "name": "@seanmozeik/tripwire-darwin-arm64",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Apple Silicon native executable for @seanmozeik/tripwire",
   "homepage": "https://github.com/seanmozeik/tripwire#readme",
   "bugs": {
     "url": "https://github.com/seanmozeik/tripwire/issues"
   },
   "license": "MIT",
-  "author": "Sean Mozeik",
+  "author": "Sean Lees",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/seanmozeik/tripwire.git",

@@ -4,6 +4,41 @@ This file records notable project changes. The format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-10-19
+
+This release follows the [19 October blocked-call review](docs/friction-2026-10-19.md). It removes false blocks that the review found in recorded agent sessions and keeps the protective rules. Each loosened rule has paired tests for the unsafe variant.
+
+### Added
+
+- Check Git state before deciding. `commit --amend` passes when HEAD is on no remote ref. `branch -D` passes when the tip is on a remote ref or merged. `reset --hard` passes on a clean tree when no commit is lost. `checkout` and `restore` pass when the paths have no uncommitted change. Any probe failure keeps the previous deny. The probe uses no shell and a hardened environment.
+- Classify read-only Git plumbing (`for-each-ref`, `merge-tree`, `cherry`, `range-diff`, `patch-id`, `check-attr`, `hash-object`, `format-patch`, `apply --check`) as free reads, and handle `git apply` of a literal patch file.
+- Skip the Conventional Commit gate for `--dry-run`, `--fixup`, `--squash`, and repositories under a temporary directory. Skip the no-message gate when the editor is neutralized.
+- Allow `GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash` on an unpushed branch.
+- Add `unlessProject` and `exemptSubcommands` tool-policy options. Package-manager policies skip a project that declares another manager. `npm view`, `info`, `config`, `ping`, `whoami`, and remote `pack` need no change.
+- Show each `consider-*` hint once per session.
+- Add `secretScanner.allowlists` and `secretScanner.configPath`. A built-in Betterleaks allowlist covers benign hits such as parameter labels, Figma file keys, content hashes, placeholder connection strings, and the Supabase demo key. Skip scans of output above 4 MiB with a warning.
+- Add `inlineImports.reviewedModules` for absolute paths of local modules that inline code may import. The list is empty by default.
+- Support more inline Python: `global`, adjacent string literals, multi-clause comprehensions, deeper recursion, `subprocess` output flags, environment reads with literal non-credential names, `random`, `collections`, `tomllib`, `xml.etree`, read-only `tarfile`, and `tempfile`.
+- Support more inline JavaScript: `Intl`, `process.versions`, more array and string methods, `deno eval` options, `mise trust` for a literal directory, and read-only commands before `mise exec`.
+- Accept substitutions in the program arguments of `tsx --test`, `node --test`, and `node ./scripts/$NAME.mjs`.
+- Accept read-only GraphQL queries through `gh api` with typed fields. Report an unknown `gh api` flag separately from a mutation.
+
+### Changed
+
+- Match `rm` safe scopes (`node_modules`, `build`, `DerivedData`, `.cloudflare`, and others) at any path segment inside the project or development tree.
+- Resolve several variables in one word, `for` loops over literal lists, `..`, `$TMPDIR`, one dynamic path segment under a literal directory, `rsync --files-from`, and `readlink -f` in redirect and transfer targets.
+- Allow computed pathspecs after `--` for `git add` and `git mv`, plain-mode `chmod` globs under a literal base, integer arithmetic in `dd`, and local wrapper functions that call `"$@"`.
+- Block `process.env` and `os.environ` reads with credential-like or computed names. Python `os.environ` is no longer data, so dumping it is blocked.
+- Replace the `git stash` advice in checkout and restore denials with a saved patch. A stash is shared by every worktree.
+- Set the package author to Sean Lees. Check in `bun run verify` that both packages list and ship `LICENSE` and `README.md`, that their licenses match, and that their authors match.
+
+### Fixed
+
+- Deduplicate secret findings and redact in one pass. Repeated secrets no longer produce nested `[REDACTED:…]` tags.
+- Emit post-tool warnings. They were dropped before.
+- Allow a `secrets.json` scratch file under a temporary directory.
+- Show only matching lines in the `lazy-code-marker` warning, and stop flagging `fallback` used as an identifier.
+
 ## [0.12.0] - 2026-10-19
 
 ### Added
