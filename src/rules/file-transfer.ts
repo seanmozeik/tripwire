@@ -11,12 +11,50 @@ import { checkShellWritePath } from './shell-write';
 const isRsyncInlineOption = (value: string): boolean =>
   value.startsWith('--exclude=') ||
   value.startsWith('--include=') ||
+  value === '--from0' ||
   ['--archive', '--recursive', '--verbose', '--dry-run'].includes(value);
 
-const transferOperands = (command: ShellInvocation): string[] | null => {
+interface TransferOperands {
+  readonly operands: string[];
+  /** Files that the command reads to learn its sources, such as `rsync --files-from`. */
+  readonly listFiles: string[];
+}
+
+type OptionEffect = 'takes-value' | 'none' | { readonly listFile: string };
+
+const transferOption = (head: string, value: string): OptionEffect | null => {
+  if (head === 'rsync') {
+    if (['--exclude', '--include'].includes(value)) {
+      return 'takes-value';
+    }
+
+    if (isRsyncInlineOption(value)) {
+      // Pattern options do not add sources, destinations, or external files.
+      return 'none';
+    }
+
+    if (value.startsWith('--files-from=')) {
+      const listFile = value.slice('--files-from='.length);
+
+      // `-` and remote lists read data that the hook cannot inspect.
+      return listFile === '' || listFile === '-' || listFile.includes(':') ? null : { listFile };
+    }
+
+    return /^-[avzRrptlHn]+$/u.test(value) ? 'none' : null;
+  }
+
+  if (head === 'install' && ['-m', '-o', '-g'].includes(value)) {
+    return 'takes-value';
+  }
+
+  return /^-[RrpfinsvLHP]+$/u.test(value) ? 'none' : null;
+};
+
+const transferOperands = (command: ShellInvocation): TransferOperands | null => {
   let options = true;
   let optionValue = false;
   const operands: string[] = [];
+  const listFiles: string[] = [];
 
   for (const word of command.words.slice(1)) {
     if (word.kind !== 'literal' && !(word.kind === 'trusted-temp-path' && word.quoted)) {
@@ -28,33 +66,31 @@ const transferOperands = (command: ShellInvocation): string[] | null => {
     } else if (options && word.value === '--') {
       options = false;
     } else if (options && word.value.startsWith('-')) {
-      if (command.head === 'rsync' && ['--exclude', '--include'].includes(word.value)) {
-        optionValue = true;
-      } else if (command.head === 'rsync' && isRsyncInlineOption(word.value)) {
-        // Pattern options do not add sources, destinations, or external files.
-      } else if (command.head === 'install' && ['-m', '-o', '-g'].includes(word.value)) {
-        optionValue = true;
-      } else {
-        const flags = command.head === 'rsync' ? /^-[avzRrptlHn]+$/u : /^-[RrpfinsvLHP]+$/u;
+      const effect = transferOption(command.head, word.value);
 
-        if (!flags.test(word.value)) {
-          return null;
-        }
+      if (effect === null) {
+        return null;
+      }
+
+      if (effect === 'takes-value') {
+        optionValue = true;
+      } else if (effect !== 'none') {
+        listFiles.push(effect.listFile);
       }
     } else {
       operands.push(word.value);
     }
   }
 
-  return optionValue ? null : operands;
+  return optionValue ? null : { operands, listFiles };
 };
 
 const fileTransfer = (command: ShellInvocation): Decision => {
-  const operands = transferOperands(command);
+  const parsed = transferOperands(command);
 
   if (
-    operands === null ||
-    (command.head === 'rsync' && operands.some((operand) => operand.includes(':')))
+    parsed === null ||
+    (command.head === 'rsync' && parsed.operands.some((operand) => operand.includes(':')))
   ) {
     return deny(
       'redirect-dynamic-target',
@@ -62,7 +98,26 @@ const fileTransfer = (command: ShellInvocation): Decision => {
     );
   }
 
-  return transferDecision(command.head, operands.slice(0, -1), operands.at(-1), command.cwd);
+  const { listFiles, operands } = parsed;
+
+  const decisions = [
+    transferDecision(command.head, operands.slice(0, -1), operands.at(-1), command.cwd),
+  ];
+
+  for (const listFile of listFiles) {
+    const input = resolveShellPath(listFile, command.cwd);
+
+    decisions.push(
+      input === null
+        ? deny(
+            'redirect-dynamic-target',
+            'File transfer list file is unresolved. Use an absolute path.',
+          )
+        : readProtect({ file_path: input }),
+    );
+  }
+
+  return merge(decisions);
 };
 
 const transferDecision = (

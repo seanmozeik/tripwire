@@ -21,11 +21,15 @@ const environmentWithPackageDist = (packageDist: string): Record<string, string 
   TRIPWIRE_PACKAGE_DIST: packageDist,
 });
 
+// The one inherited variable shell analysis trusts, after it checks that it names a temporary tree.
+const hookTemporaryDirectory = (): string | undefined => process.env['TMPDIR'];
+
 const currentEnvironment = (): Record<string, string | undefined> => ({ ...process.env });
 
 export {
   currentEnvironment,
   environmentWithPackageDist,
+  hookTemporaryDirectory,
   readRuntimeEnvironment,
   type RuntimeEnvironment,
 };

@@ -1,8 +1,20 @@
-import type { Command, Function as BashFunction, ParsedScript, Word, WordPart } from 'unbash';
+import { lstatSync, realpathSync } from 'node:fs';
+import path from 'node:path';
+
+import type {
+  Command,
+  CommandArgument,
+  Function as BashFunction,
+  ParsedScript,
+  Word,
+  WordPart,
+} from 'unbash';
 
 import { joinStartup, type StartupState } from './startup';
 import type { ShellWord, SourceRange } from './types';
 
+const SEGMENT_PLACEHOLDER = '\u0001';
+const GLOB_CHARACTERS = /[*?[]/u;
 const DYNAMIC_VALUE = '__tripwire_dynamic_shell_value__';
 const TRUSTED_TEMP_ROOT = '/private/tmp/tripwire-provenance';
 const BACKGROUND_PID_VALUE = '__tripwire_background_pid__';
@@ -176,7 +188,92 @@ const generatedCwd = (parsed: StaticCommand, environment: Environment): string |
   return null;
 };
 
+// A sole command expansion whose command name is static and not shadowed by a function or alias.
+const plainCommandExpansion = (
+  script: ParsedScript | undefined,
+  environment: Environment,
+): Command | null => {
+  const statement = script?.commands[0];
+  const command = statement?.command;
+
+  if (
+    script === undefined ||
+    (script.errors?.length ?? 0) > 0 ||
+    script.commands.length !== 1 ||
+    statement?.background === true ||
+    command?.type !== 'Command' ||
+    command.name === undefined ||
+    !wordIsStatic(command.name) ||
+    command.prefix.length > 0 ||
+    command.redirects.length > 0 ||
+    environment.functions.has(command.name.value) ||
+    environment.aliases.has(command.name.value)
+  ) {
+    return null;
+  }
+
+  return command;
+};
+
+// The single path operand of `readlink -f PATH` or `realpath PATH`.
+const canonicalPathOperand = (command: Command): Word | null => {
+  let operands = command.args;
+
+  if (command.name?.value === 'readlink' && operands[0]?.type === 'Word') {
+    if (operands[0].value !== '-f') {
+      return null;
+    }
+
+    operands = operands.slice(1);
+  } else if (command.name?.value !== 'realpath') {
+    return null;
+  }
+
+  const [operand] = operands;
+
+  return operands.length === 1 && operand?.type === 'Word' ? operand : null;
+};
+
+const literalOperandValue = (operand: Word, environment: Environment): string | null => {
+  const bound = boundWord(operand, environment);
+
+  if (bound !== null) {
+    return bound.kind === 'literal' ? bound.value : null;
+  }
+
+  return wordIsStatic(operand) && !operand.text.startsWith('~') ? operand.value : null;
+};
+
+// `$(readlink -f PATH)` and `$(realpath PATH)` over one literal operand: the canonical path as
+// it exists now. A path that cannot be resolved stays unknown.
+const resolvedLinkValue = (word: Word, environment: Environment): string | null => {
+  const command = plainCommandExpansion(soleCommandExpansion(word), environment);
+  const operand = command === null ? null : canonicalPathOperand(command);
+  const value = operand === null ? null : literalOperandValue(operand, environment);
+
+  if (
+    value === null ||
+    value === '' ||
+    value.startsWith('-') ||
+    (!path.isAbsolute(value) && environment.cwd === null)
+  ) {
+    return null;
+  }
+
+  try {
+    return realpathSync(path.resolve(environment.cwd ?? '/', value));
+  } catch {
+    return null;
+  }
+};
+
 const staticGeneratedValue = (word: Word, environment: Environment): string | null => {
+  const link = resolvedLinkValue(word, environment);
+
+  if (link !== null) {
+    return link;
+  }
+
   const parsed = staticCommandOf(soleCommandExpansion(word));
 
   if (parsed === null || commandIsShadowed(parsed, environment)) {
@@ -224,6 +321,33 @@ const isSafeTemporaryTemplate = (value: string): boolean =>
     '/private/var/folders',
   ].some((root) => value === root || value.startsWith(`${root}/`));
 
+// The hook process `TMPDIR` is the only inherited variable that policy trusts, and only when it
+// names a temporary directory.
+const inheritedTemporaryDirectory = (value: string | undefined): ShellWord | null => {
+  if (
+    value === undefined ||
+    !path.isAbsolute(value) ||
+    value.includes('\0') ||
+    value.split('/').includes('..')
+  ) {
+    return null;
+  }
+
+  const directory = path.resolve(value);
+
+  return isSafeTemporaryTemplate(directory)
+    ? {
+        source: directory,
+        value: directory,
+        kind: 'literal',
+        range: { start: 0, end: 0 },
+        quoted: true,
+        variable: 'TMPDIR',
+        inherited: true,
+      }
+    : null;
+};
+
 const mktempArguments = (
   args: readonly string[],
 ): {
@@ -261,7 +385,9 @@ const isTrustedMktemp = (word: Word, environment: Environment): boolean => {
     parsed?.head !== 'mktemp' ||
     commandIsShadowed(parsed, environment) ||
     ['TMPDIR', 'TMP', 'TEMP'].some(
-      (name) => environment.bindings.has(name) || environment.temps.has(name),
+      (name) =>
+        (environment.bindings.has(name) && environment.bindings.get(name)?.inherited !== true) ||
+        environment.temps.has(name),
     ) ||
     !parsed.args.some(
       (argument) => argument === '-d' || argument === '--directory' || /^-[^-]*d/u.test(argument),
@@ -305,6 +431,159 @@ const expansionVariable = (part: WordPart): string | null => {
   return null;
 };
 
+type Fragment =
+  | { readonly kind: 'literal'; readonly value: string }
+  | {
+      readonly kind: 'variable';
+      readonly quoted: boolean;
+      readonly variable: string;
+      readonly fallback?: { readonly colon: boolean; readonly value: string };
+    }
+  | { readonly kind: 'segment'; readonly quoted: boolean };
+
+// `${name##*/}` and `$(basename name)` yield one path segment: the result never contains a slash
+// except the single value `/`, which only adds a separator.
+const isSegmentParameter = (part: Extract<WordPart, { readonly type: 'ParameterExpansion' }>) =>
+  part.prefix === undefined &&
+  part.index === undefined &&
+  /^[A-Za-z_][A-Za-z0-9_]*$/u.test(part.parameter) &&
+  part.operation?.type === 'Remove' &&
+  part.operation.operator === '##' &&
+  part.operation.operand.value === '*/';
+
+const isVariableOperand = (operand: CommandArgument | undefined): boolean => {
+  if (operand?.type !== 'Word' || operand.parts?.length !== 1) {
+    return false;
+  }
+
+  const [only] = operand.parts;
+  const inner = only?.type === 'DoubleQuoted' && only.parts.length === 1 ? only.parts[0] : only;
+
+  return inner !== undefined && expansionVariable(inner) !== null;
+};
+
+const isBasenameExpansion = (
+  part: Extract<WordPart, { readonly type: 'CommandExpansion' }>,
+  environment: Environment,
+): boolean => {
+  const command = plainCommandExpansion(part.script, environment);
+  const [operand, suffix] = command?.args ?? [];
+
+  return (
+    command?.name?.value === 'basename' &&
+    command.args.length <= 2 &&
+    isVariableOperand(operand) &&
+    (suffix === undefined || (suffix.type === 'Word' && wordIsStatic(suffix)))
+  );
+};
+
+const defaultOperation = (
+  part: Extract<WordPart, { readonly type: 'ParameterExpansion' }>,
+): { readonly colon: boolean; readonly value: string } | null => {
+  const { operation } = part;
+
+  if (
+    part.prefix !== undefined ||
+    part.index !== undefined ||
+    operation?.type !== 'Default' ||
+    (operation.operator !== ':-' && operation.operator !== '-') ||
+    !/^[A-Za-z_][A-Za-z0-9_]*$/u.test(part.parameter) ||
+    !wordIsStatic(operation.operand)
+  ) {
+    return null;
+  }
+
+  return { colon: operation.operator === ':-', value: operation.operand.value };
+};
+
+const expansionFragment = (
+  part: Extract<WordPart, { readonly type: 'SimpleExpansion' | 'ParameterExpansion' }>,
+  quoted: boolean,
+): Fragment | null => {
+  const variable = expansionVariable(part);
+
+  if (variable !== null) {
+    return { kind: 'variable', quoted, variable };
+  }
+
+  if (part.type !== 'ParameterExpansion') {
+    return null;
+  }
+
+  const fallback = defaultOperation(part);
+
+  if (fallback !== null) {
+    return { kind: 'variable', quoted, variable: part.parameter, fallback };
+  }
+
+  return isSegmentParameter(part) ? { kind: 'segment', quoted } : null;
+};
+
+// One fragment for a part that is not a quoting wrapper, or null when the part is not analyzable.
+const partFragment = (
+  part: WordPart,
+  quoted: boolean,
+  environment: Environment,
+): Fragment | null => {
+  switch (part.type) {
+    case 'Literal':
+    case 'SingleQuoted':
+    case 'AnsiCQuoted': {
+      return { kind: 'literal', value: part.value };
+    }
+
+    case 'SimpleExpansion':
+    case 'ParameterExpansion': {
+      return expansionFragment(part, quoted);
+    }
+
+    case 'CommandExpansion': {
+      return isBasenameExpansion(part, environment) ? { kind: 'segment', quoted } : null;
+    }
+
+    case 'Glob': {
+      return partsAreStatic(part.parts ?? []) ? { kind: 'literal', value: part.value } : null;
+    }
+
+    case 'DoubleQuoted':
+    case 'LocaleString':
+    case 'ArithmeticExpansion':
+    case 'BraceExpansion':
+    case 'ExtendedGlob':
+    case 'ProcessSubstitution': {
+      return null;
+    }
+
+    default: {
+      return null;
+    }
+  }
+};
+
+const wordFragments = (word: Word, environment: Environment): Fragment[] | null => {
+  const fragments: Fragment[] = [];
+
+  const collect = (parts: readonly WordPart[], quoted: boolean): boolean =>
+    parts.every((part) => {
+      if (part.type === 'DoubleQuoted' || part.type === 'LocaleString') {
+        return collect(part.parts, true);
+      }
+
+      const fragment = partFragment(part, quoted, environment);
+
+      if (fragment !== null) {
+        fragments.push(fragment);
+      }
+
+      return fragment !== null;
+    });
+
+  return collect(word.parts ?? [], false) ? fragments : null;
+};
+
+const literalText = (items: readonly Fragment[]): string =>
+  items.map((fragment) => (fragment.kind === 'literal' ? fragment.value : '')).join('');
+
 interface ScalarExpansion {
   readonly prefix: string;
   readonly quoted: boolean;
@@ -312,100 +591,27 @@ interface ScalarExpansion {
   readonly variable: string;
 }
 
-const scalarExpansion = (word: Word): ScalarExpansion | null => {
-  const fragments: (
-    | { readonly kind: 'literal'; readonly value: string }
-    | { readonly kind: 'variable'; readonly quoted: boolean; readonly variable: string }
-  )[] = [];
-
-  const collect = (parts: readonly WordPart[], quoted: boolean): boolean => {
-    for (const part of parts) {
-      switch (part.type) {
-        case 'Literal':
-        case 'SingleQuoted':
-        case 'AnsiCQuoted': {
-          fragments.push({ kind: 'literal', value: part.value });
-          break;
-        }
-
-        case 'DoubleQuoted':
-        case 'LocaleString': {
-          if (!collect(part.parts, true)) {
-            return false;
-          }
-
-          break;
-        }
-
-        case 'SimpleExpansion':
-        case 'ParameterExpansion': {
-          const variable = expansionVariable(part);
-
-          if (variable === null) {
-            return false;
-          }
-
-          fragments.push({ kind: 'variable', quoted, variable });
-          break;
-        }
-
-        case 'Glob': {
-          if (!partsAreStatic(part.parts ?? [])) {
-            return false;
-          }
-
-          fragments.push({ kind: 'literal', value: part.value });
-          break;
-        }
-
-        case 'ArithmeticExpansion':
-        case 'BraceExpansion':
-        case 'CommandExpansion':
-        case 'ExtendedGlob':
-        case 'ProcessSubstitution': {
-          return false;
-        }
-
-        default: {
-          return false;
-        }
-      }
-    }
-
-    return true;
-  };
-
-  if (!collect(word.parts ?? [], false)) {
-    return null;
-  }
-
-  const variables = fragments.filter(
-    (fragment): fragment is Extract<(typeof fragments)[number], { readonly kind: 'variable' }> =>
-      fragment.kind === 'variable',
-  );
-
-  if (variables.length !== 1) {
-    return null;
-  }
-
+const scalarExpansion = (word: Word, environment: Environment): ScalarExpansion | null => {
+  const fragments = wordFragments(word, environment);
+  const variables = fragments?.filter((fragment) => fragment.kind === 'variable') ?? [];
   const [variable] = variables;
 
-  if (variable === undefined) {
+  if (
+    fragments === null ||
+    variables.length !== 1 ||
+    variable?.kind !== 'variable' ||
+    variable.fallback !== undefined ||
+    fragments.some((fragment) => fragment.kind === 'segment')
+  ) {
     return null;
   }
 
   const variableIndex = fragments.indexOf(variable);
 
   return {
-    prefix: fragments
-      .slice(0, variableIndex)
-      .map((fragment) => (fragment.kind === 'literal' ? fragment.value : ''))
-      .join(''),
+    prefix: literalText(fragments.slice(0, variableIndex)),
     quoted: variable.quoted,
-    suffix: fragments
-      .slice(variableIndex + 1)
-      .map((fragment) => (fragment.kind === 'literal' ? fragment.value : ''))
-      .join(''),
+    suffix: literalText(fragments.slice(variableIndex + 1)),
     variable: variable.variable,
   };
 };
@@ -468,41 +674,185 @@ const trustedTempWord = (word: Word, environment: Environment): ShellWord | null
   };
 };
 
-const boundWord = (word: Word, environment: Environment): ShellWord | null => {
-  const expansion = scalarExpansion(word);
+// Resolve `..` without touching the file system, except that popping a symlink or an
+// unknown segment is refused because the real parent would differ from the lexical one.
+const popsSafely = (kept: readonly string[]): boolean => {
+  const current = `/${kept.join('/')}`;
 
-  if (expansion === null) {
+  if (current.includes(SEGMENT_PLACEHOLDER)) {
+    return false;
+  }
+
+  try {
+    return !lstatSync(current).isSymbolicLink();
+  } catch {
+    // A missing directory cannot be a link.
+    return true;
+  }
+};
+
+const normalizeLexically = (value: string): string | null => {
+  if (!path.isAbsolute(value)) {
     return null;
   }
 
-  const { prefix, quoted, suffix, variable } = expansion;
-  const binding = environment.bindings.get(variable);
+  const kept: string[] = [];
+
+  for (const segment of value.split('/')) {
+    if (segment === '..' && kept.length > 0) {
+      if (!popsSafely(kept)) {
+        return null;
+      }
+
+      kept.pop();
+    } else if (segment !== '' && segment !== '.' && segment !== '..') {
+      kept.push(segment);
+    }
+  }
+
+  const joined = `/${kept.join('/')}`;
+
+  return value.endsWith('/') && joined !== '/' ? `${joined}/` : joined;
+};
+
+// A guessed segment must not be able to become `.` or `..`.
+const segmentTemplateIsSafe = (template: string): boolean =>
+  template
+    .split('/')
+    .every(
+      (segment) =>
+        !segment.includes(SEGMENT_PLACEHOLDER) ||
+        /[^.]/u.test(segment.replaceAll(SEGMENT_PLACEHOLDER, '')),
+    );
+
+const hasDotDot = (value: string): boolean => value.split('/').includes('..');
+
+const resolveDotDots = (text: string, fragments: readonly Fragment[]): string | null => {
+  if (!hasDotDot(text)) {
+    return text;
+  }
+
+  if (path.isAbsolute(text)) {
+    return normalizeLexically(text);
+  }
+
+  return fragments.some((fragment) => fragment.kind === 'literal' && hasDotDot(fragment.value))
+    ? null
+    : text;
+};
+
+interface Piece {
+  readonly text: string;
+  readonly template: boolean;
+  readonly binding?: ShellWord;
+}
+
+const variablePiece = (
+  fragment: Extract<Fragment, { readonly kind: 'variable' }>,
+  binding: ShellWord | undefined,
+  alone: boolean,
+): Piece | null => {
+  if (binding?.kind === 'dynamic' && binding.segmentTemplate !== undefined) {
+    return { text: binding.segmentTemplate, template: true };
+  }
 
   if (
     binding === undefined ||
     binding.kind === 'dynamic' ||
     binding.kind === 'trusted-temp-path' ||
-    (binding.kind === 'background-pid' && (prefix !== '' || suffix !== '')) ||
-    suffix.split('/').includes('..') ||
-    prefix.split('/').includes('..')
+    (binding.kind === 'background-pid' && !alone)
   ) {
     return null;
   }
 
-  const value = `${prefix}${binding.value}${suffix}`;
+  const { fallback } = fragment;
+  const empty = binding.kind === 'literal' && binding.value === '';
+  const text = fallback?.colon === true && empty ? fallback.value : binding.value;
 
-  if (
-    !quoted &&
-    (/\s/u.test(value) || value.includes('*') || value.includes('?') || value.includes('['))
-  ) {
+  return !fragment.quoted && (/\s/u.test(text) || GLOB_CHARACTERS.test(text))
+    ? null
+    : { text, template: false, binding };
+};
+
+const boundWord = (word: Word, environment: Environment): ShellWord | null => {
+  const fragments = wordFragments(word, environment);
+
+  if (fragments?.some((fragment) => fragment.kind !== 'literal') !== true) {
     return null;
   }
 
-  return { ...binding, source: word.text, value, range: rangeOf(word), quoted, variable };
+  let text = '';
+  let template = false;
+  let quoted = true;
+  let bound: ShellWord | undefined;
+  let name: string | undefined;
+
+  for (const fragment of fragments) {
+    if (fragment.kind === 'literal') {
+      text += fragment.value;
+    } else {
+      quoted &&= fragment.quoted;
+
+      const piece =
+        fragment.kind === 'segment'
+          ? { text: SEGMENT_PLACEHOLDER, template: true }
+          : variablePiece(
+              fragment,
+              environment.bindings.get(fragment.variable),
+              fragments.length === 1,
+            );
+
+      if (piece === null) {
+        return null;
+      }
+
+      template ||= piece.template;
+      text += piece.text;
+
+      if (fragment.kind === 'variable') {
+        name ??= fragment.variable;
+        bound ??= piece.binding;
+      }
+    }
+  }
+
+  const value = resolveDotDots(text, fragments);
+
+  if (value === null) {
+    return null;
+  }
+
+  if (template) {
+    return segmentTemplateIsSafe(value)
+      ? {
+          source: word.text,
+          value: word.value,
+          kind: 'dynamic',
+          range: rangeOf(word),
+          quoted,
+          segmentTemplate: value,
+        }
+      : null;
+  }
+
+  if (bound === undefined) {
+    return null;
+  }
+
+  const { inherited: _inherited, segmentTemplate: _template, ...binding } = bound;
+
+  return {
+    ...binding,
+    source: word.text,
+    value,
+    range: rangeOf(word),
+    quoted,
+    ...(name !== undefined && { variable: name }),
+  };
 };
 
 const backgroundPidWord = (word: Word, environment: Environment): ShellWord | null => {
-  const expansion = scalarExpansion(word);
+  const expansion = scalarExpansion(word, environment);
 
   if (
     !environment.backgroundPidAvailable ||
@@ -525,11 +875,13 @@ const backgroundPidWord = (word: Word, environment: Environment): ShellWord | nu
 
 export {
   DYNAMIC_VALUE,
+  SEGMENT_PLACEHOLDER,
   BACKGROUND_PID_VALUE,
   backgroundPidWord,
   boundWord,
   cloneEnvironment,
   emptyEnvironment,
+  inheritedTemporaryDirectory,
   isQuotedPart,
   isTrustedMktemp,
   staticGeneratedValue,

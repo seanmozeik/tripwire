@@ -2,13 +2,23 @@ import type { ShellProgram, ShellWord } from '../lib/bash';
 import { resolveShellPath } from '../lib/bash/cwd';
 import { type Decision, allow, deny } from '../lib/decision';
 import { fileTransfer } from './file-transfer';
-import { checkShellWritePath } from './shell-write';
+import { checkShellWritePath, checkShellWriteTemplate } from './shell-write';
 
 // Block writes (via shell redirect, tee, cp, mv) that target sensitive
 // Files. Catches the exfil-via-redirect gap that path-protect can't see
 // Because it only watches Edit/Write tool calls.
 
-const checkWord = (word: ShellWord, cwd: string | null): Decision | null => {
+// Redirect targets may hold one guessed path segment: an unquoted split makes the redirect
+// ambiguous, so it writes nothing. Operands that become several arguments need quotes.
+const checkWord = (
+  word: ShellWord,
+  cwd: string | null,
+  splitsIntoArguments = false,
+): Decision | null => {
+  if (word.segmentTemplate !== undefined && (!splitsIntoArguments || word.quoted)) {
+    return checkShellWriteTemplate(word.segmentTemplate, cwd);
+  }
+
   const target = resolveShellPath(word.value, cwd);
 
   return word.kind === 'dynamic' || word.kind === 'background-pid' || target === null
@@ -40,7 +50,7 @@ const bashRedirect = (program: ShellProgram): Decision => {
 
     if (seg.head === 'tee') {
       for (const word of argumentWords) {
-        const decision = checkWord(word, seg.cwd);
+        const decision = checkWord(word, seg.cwd, true);
 
         if (decision !== null) {
           return decision;

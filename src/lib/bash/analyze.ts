@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
@@ -16,6 +17,7 @@ import {
   type WordPart,
 } from 'unbash';
 
+import { hookTemporaryDirectory } from '../environment';
 import {
   assignedNameOf,
   dynamicBinding,
@@ -53,11 +55,13 @@ import type {
 } from './types';
 import {
   DYNAMIC_VALUE,
+  SEGMENT_PLACEHOLDER,
   backgroundPidWord,
   boundWord,
   cloneEnvironment,
   emptyEnvironment,
   type Environment,
+  inheritedTemporaryDirectory,
   isQuotedPart,
   isTrustedMktemp,
   staticGeneratedValue,
@@ -93,6 +97,30 @@ const basename = (value: string): string => {
   const index = value.lastIndexOf('/');
 
   return index === -1 ? value : value.slice(index + 1);
+};
+
+// A loop variable over `dir/*.ext` holds one path segment under a literal directory.
+const globSegmentTemplate = (word: ShellWord | undefined): string | null => {
+  // A glob that cannot be scanned stays a dynamic word that still holds its pattern text.
+  if (
+    word === undefined ||
+    !/^[\w@%+=:,./*?[\]-]*$/u.test(word.value) ||
+    word.value.includes('\0') ||
+    (word.kind !== 'literal' && word.kind !== 'dynamic') ||
+    word.quoted ||
+    word.value.includes('**') ||
+    word.value.includes('{') ||
+    word.value.split('/').includes('..')
+  ) {
+    return null;
+  }
+
+  const slash = word.value.lastIndexOf('/');
+  const directory = word.value.slice(0, slash + 1);
+  const segment = word.value.slice(slash + 1);
+  const guessed = segment.replaceAll(/\[[^\]]*\]|[*?]+/gu, SEGMENT_PLACEHOLDER);
+
+  return !/[*?[]/u.test(directory) && guessed !== segment ? `${directory}${guessed}` : null;
 };
 
 const applyAssignment = (effect: AssignmentEffect, environment: Environment): void => {
@@ -187,6 +215,12 @@ class BashAnalyzer {
 
     if (environment.cwd !== null) {
       bindLiteral('PWD', environment.cwd);
+    }
+
+    const tmpdir = inheritedTemporaryDirectory(this.#options.tmpdir ?? hookTemporaryDirectory());
+
+    if (tmpdir !== null) {
+      environment.bindings.set('TMPDIR', tmpdir);
     }
 
     for (const [index, value] of (this.#options.positionalArguments ?? []).entries()) {
@@ -499,7 +533,9 @@ class BashAnalyzer {
       /^[A-Za-z_][A-Za-z0-9_]*$/u.test(name.value) &&
       values.length > 0 &&
       values.length <= 32 &&
-      values.every((value) => value.kind === 'literal')
+      values.every(
+        (value) => value.kind === 'literal' && !(!value.quoted && /[*?[]/u.test(value.value)),
+      )
     ) {
       for (const value of values) {
         const iteration = cloneEnvironment(environment);
@@ -512,6 +548,23 @@ class BashAnalyzer {
       const iteration = cloneEnvironment(environment);
       iteration.temps.delete(name.value);
       iteration.bindings.delete(name.value);
+
+      const template =
+        node.type === 'For' && node.wordlist?.length === 1 && values.length === 1
+          ? globSegmentTemplate(values[0])
+          : null;
+
+      if (template !== null && name.kind === 'literal') {
+        iteration.bindings.set(name.value, {
+          source: name.value,
+          value: DYNAMIC_VALUE,
+          kind: 'dynamic',
+          range: rangeOf(node),
+          quoted: false,
+          segmentTemplate: template,
+        });
+      }
+
       visitRepeatedBindings(iteration, (repeated) => {
         this.#visitNode(node.body, repeated, context);
       });
@@ -806,7 +859,13 @@ class BashAnalyzer {
 
       return expanded;
     } catch {
-      return [{ ...normalized, kind: 'dynamic' }];
+      // A glob under a missing literal directory matches nothing, so the shell passes it through.
+      const directory = normalized.value.slice(0, normalized.value.lastIndexOf('/') + 1);
+
+      const missing =
+        path.isAbsolute(directory) && !/[*?[]/u.test(directory) && !existsSync(directory);
+
+      return [missing ? normalized : { ...normalized, kind: 'dynamic' }];
     }
   }
 
