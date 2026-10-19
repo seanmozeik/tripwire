@@ -85,6 +85,11 @@ const readAwk = (words: readonly ShellWord[]): AwkProgram => {
     const kind = awkOptionKind(text);
 
     if (!isLiteral(word)) {
+      // After the program text (or a -f script file) a computed word is a data-file operand.
+      if (fromFile || texts.length > 0) {
+        break;
+      }
+
       computed = true;
     } else if (text === '--') {
       const program = words[index + 1];

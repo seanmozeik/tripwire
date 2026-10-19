@@ -209,3 +209,19 @@ bunTest.describe('ruby programs', () => {
     ]);
   });
 });
+
+bunTest.describe('awk script files with computed operands', () => {
+  bunTest.test('allows -f with a variable path and computed data-file operands', () => {
+    allowed([
+      String.raw`D=/srv/example/work; awk -f "$D/filter.awk" "$D/input.txt" "$D/other.txt"`,
+      String.raw`D=/srv/example/work; git diff -U0 | awk -f "$D/lines.awk" > /srv/example/out.txt`,
+    ]);
+  });
+
+  bunTest.test('still denies a computed program text and awk exec constructs', () => {
+    denied([
+      String.raw`P='BEGIN{system("id")}'; awk "$P" data.txt`,
+      String.raw`awk 'BEGIN{system("id")}' data.txt`,
+    ]);
+  });
+});
