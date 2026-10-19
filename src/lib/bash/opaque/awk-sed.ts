@@ -73,6 +73,9 @@ const awkOptionValue = (
   return { word: words[index + 1], width: 1 };
 };
 
+const programSeen = (fromFile: boolean, texts: readonly string[]): boolean =>
+  fromFile || texts.length > 0;
+
 const readAwk = (words: readonly ShellWord[]): AwkProgram => {
   const texts: string[] = [];
   let computed = false;
@@ -86,7 +89,7 @@ const readAwk = (words: readonly ShellWord[]): AwkProgram => {
 
     if (!isLiteral(word)) {
       // After the program text (or a -f script file) a computed word is a data-file operand.
-      if (fromFile || texts.length > 0) {
+      if (programSeen(fromFile, texts)) {
         break;
       }
 
