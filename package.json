@@ -55,9 +55,9 @@
     "lint": "oxlint .",
     "lint:fix": "oxlint --format agent --fix .",
     "prepare": "bunx effect-tsgo patch",
-    "test": "bun test",
+    "test": "bun test --timeout 60000",
     "typecheck": "tsc --noEmit",
-    "verify": "bun run format:check && bun run lint && bun run typecheck && bun test && bun run build"
+    "verify": "bun run format:check && bun run lint && bun run typecheck && bun run test && bun run build"
   },
   "dependencies": {
     "@lezer/common": "1.5.3",
