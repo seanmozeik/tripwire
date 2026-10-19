@@ -1,9 +1,12 @@
+import { statSync } from 'node:fs';
+
 import type { ShellInvocation, ShellWord } from '../lib/bash';
 import { literalGlobPattern } from '../lib/bash/computed-words';
 import { globCandidates, hasGlobCharacters } from '../lib/bash/glob-targets';
 import { deny, type Decision } from '../lib/decision';
 import { resolvePhysicalPath } from '../lib/path-physical';
 import { modeEffect, type ModeEffect } from './chmod-mode';
+import { homeDirectories } from './sensitive-writes';
 import { checkShellWritePath } from './shell-write';
 import { inWriteScope } from './write-scope';
 
@@ -57,19 +60,41 @@ const parseChmod = (words: readonly ShellWord[]): ChmodArguments => {
   return { recursive, mode, targets, unknownOption };
 };
 
+const needsOwnerExecute = (target: string): boolean => {
+  try {
+    const stats = statSync(target);
+
+    return stats.isDirectory() || (stats.mode & 0o111) !== 0;
+  } catch {
+    return false;
+  }
+};
+
+// The home directory, any directory above it, and `/`: a mode change there reaches every file.
+const isHomeOrAncestor = (target: string, home: string | undefined): boolean =>
+  [...homeDirectories(), ...(home === undefined ? [] : [home])].some(
+    (candidate) => target === '/' || target === candidate || candidate.startsWith(`${target}/`),
+  );
+
+// Narrowing a file to owner-only access (600, go-rwx) cannot expose or damage it, as long as the
+// owner keeps read and write, and execute on a directory or an executable file.
+const isNarrowing = (effect: ModeEffect, target: string): boolean =>
+  effect.restrictive &&
+  (effect.ownerBits === null || !needsOwnerExecute(target) || (effect.ownerBits & 1) !== 0);
+
 const targetDecision = (
   target: string,
   effect: ModeEffect,
   recursive: boolean,
   seg: ShellInvocation,
 ): Decision | null => {
-  // Narrowing a file to owner-only access (600, go-rwx) cannot expose or damage it.
-  if (effect.restrictive) {
-    return null;
-  }
-
   const protectedTarget = checkShellWritePath(target);
   const inScope = inWriteScope(target, seg.cwd, seg.home);
+  const reachesWidely = isHomeOrAncestor(target, seg.home);
+
+  if (isNarrowing(effect, target) && !(recursive && (!inScope || reachesWidely))) {
+    return null;
+  }
 
   if (protectedTarget !== null) {
     return chmodDenial(
@@ -77,7 +102,7 @@ const targetDecision = (
     );
   }
 
-  if (recursive && !inScope) {
+  if (recursive && (!inScope || reachesWidely)) {
     return chmodDenial(
       `Recursive chmod on ${target} reaches outside the project and temporary directories. Run it on a path inside the project, without -R elsewhere.`,
     );
@@ -210,4 +235,4 @@ const chmodDecision = (seg: ShellInvocation): Decision | null => {
   return targetsDecision(targets, effect, recursive, seg);
 };
 
-export { chmodDecision };
+export { chmodDecision, chmodDenial, chmodTargets, isHomeOrAncestor, modeDecision };

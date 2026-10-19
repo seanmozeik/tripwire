@@ -10,11 +10,23 @@ import { inWriteScope } from './write-scope';
 // Standard streams and the null device are the only device outputs that dd may write.
 const DEVICE_OUTPUT_ALLOWED = /^\/dev\/(?:null|stdout|stderr|stdin|tty|fd\/\d+)$/u;
 
+// The dd command does not expand `~` itself, but a shell with `magic_equal_subst` does, so `of=~/x` is read
+// as the home directory path.
+const expandOperandTilde = (value: string, home: string | undefined): string => {
+  if (!value.startsWith('~') || home === undefined) {
+    return value;
+  }
+
+  return value === '~' || value.startsWith('~/') ? home + value.slice(1) : value;
+};
+
 const ddOperand = (seg: ShellInvocation, key: string): string | null => {
   const prefix = `${key}=`;
   const word = seg.words.slice(1).find((candidate) => candidate.value.startsWith(prefix));
 
-  return word?.kind === 'literal' ? word.value.slice(prefix.length) : null;
+  return word?.kind === 'literal'
+    ? expandOperandTilde(word.value.slice(prefix.length), seg.home)
+    : null;
 };
 
 // `/dev/./disk2` and `//dev/disk2` name the same device as `/dev/disk2`.

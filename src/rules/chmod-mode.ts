@@ -10,22 +10,33 @@ interface ModeEffect {
   readonly removesOwnerAccess: boolean;
   /** Only adds execute bits. */
   readonly executeOnly: boolean;
-  /** Only narrows access: no special bits, owner keeps read, group and others lose access. */
+  /** Only narrows access: no special bits, group and others lose access, and the owner keeps it. */
   readonly restrictive: boolean;
+  /** The owner's permission bits of an octal mode; null for a symbolic mode that leaves them. */
+  readonly ownerBits: number | null;
 }
 
 const SYMBOLIC_CLAUSE = /^(?<who>[ugoa]*)(?<operations>(?:[-+=][rwxXstugo]*)+)$/u;
 const OPERATION = /(?<operator>[-+=])(?<permissions>[rwxXstugo]*)/gu;
 
+// Five digits are legal: `04755` is `4755`, and `00777` is `777`. A value above 07777 is not a mode
+// any `chmod` accepts, so it counts as a special mode and is refused.
 const numericEffect = (mode: string): ModeEffect => {
-  const [special = 0, owner = 0, , others = 0] = mode.padStart(4, '0').split('').map(Number);
+  const value = Number.parseInt(mode, 8);
+  const special = value > 0o7777 || (value & 0o7000) !== 0;
+  const owner = (value >> 6) & 7;
+  const group = (value >> 3) & 7;
+  const others = value & 7;
 
   return {
-    special: special !== 0,
+    special,
     worldWritable: (others & 2) !== 0,
     removesOwnerAccess: (owner & 4) === 0,
     executeOnly: false,
-    restrictive: special === 0 && (owner & 4) !== 0 && mode.padStart(4, '0').slice(2) === '00',
+    // Owner keeps read and write; group and others lose everything. Modes 400 and 500 take the
+    // owner's write bit away, which can lock a project out of its own files.
+    restrictive: !special && (owner & 6) === 6 && group === 0 && others === 0,
+    ownerBits: owner,
   };
 };
 
@@ -42,6 +53,7 @@ const operationEffect = (who: string, operator: string, permissions: string): Mo
     removesOwnerAccess: reachesOwner && operator !== '+' && losesRead,
     executeOnly: operator === '+' && /^[xX]*$/u.test(permissions),
     restrictive: operator === '-' && /^[go]+$/u.test(who),
+    ownerBits: null,
   };
 };
 
@@ -72,6 +84,7 @@ const symbolicEffect = (mode: string): ModeEffect | null => {
     removesOwnerAccess: effects.some((effect) => effect.removesOwnerAccess),
     executeOnly: effects.every((effect) => effect.executeOnly),
     restrictive: effects.every((effect) => effect.restrictive),
+    ownerBits: null,
   };
 };
 
