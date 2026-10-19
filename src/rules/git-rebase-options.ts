@@ -4,6 +4,7 @@ interface RebaseArguments {
   readonly branch: string | undefined;
   readonly interactive: boolean;
   readonly exec: boolean;
+  readonly autosquash: boolean;
   readonly updateRefs: boolean | undefined;
   readonly operation: string | undefined;
 }
@@ -160,6 +161,9 @@ const parseRebaseArguments = (args: readonly string[]): RebaseArguments => {
     branch: root ? positional[0] : positional[1],
     interactive: options.some((option) => option.name === '--interactive'),
     exec: options.some((option) => option.name === '--exec'),
+    autosquash:
+      options.findLast((option) => ['--autosquash', '--no-autosquash'].includes(option.name))
+        ?.name === '--autosquash',
     updateRefs: updateRefs === undefined ? undefined : updateRefs.name === '--update-refs',
     operation: options.findLast((option) => OPERATIONS.has(option.name))?.name,
   };

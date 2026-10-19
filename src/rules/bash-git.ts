@@ -1,6 +1,27 @@
-import type { ShellInvocation, ShellProgram } from '../lib/bash';
+import path from 'node:path';
+
+import type { ShellInvocation, ShellProgram, ShellWord } from '../lib/bash';
 import type { GitConfig } from '../lib/config';
 import { type Decision, allow, ask, deny, merge, warn } from '../lib/decision';
+import {
+  DEFAULT_TEMP_ROOTS,
+  type Probe,
+  commitOf,
+  containingRefs,
+  createGitProbe,
+  currentBranchRef,
+  discardsNothing,
+  headCommit,
+  isAncestor,
+  isCleanTree,
+  isSafeRevision,
+  isUnderTemp,
+  out,
+  reachableFromRemote,
+  realOrSelf,
+  shortBranch,
+  toplevel,
+} from '../lib/git-state';
 import { applyRuleAction, type RuleActions } from '../lib/rule-actions';
 import { parseMergeArguments } from './git-merge-options';
 import { parseRebaseArguments } from './git-rebase-options';
@@ -50,6 +71,9 @@ interface GitInvocation {
   readonly subArgs: readonly string[];
   readonly configOverrides: ReadonlyMap<string, string | null>;
   readonly bindings: ShellInvocation['bindings'];
+  readonly words: readonly ShellWord[];
+  /** Directory Git runs in after `-C`; null when it cannot be resolved. */
+  readonly repoDir: string | null;
 }
 
 const addConfigOverride = (
@@ -105,6 +129,134 @@ const READ_ONLY: ReadonlySet<string> = new Set([
   'verify-tag',
 ]);
 
+const GIT_LOCATION_VARIABLES: ReadonlySet<string> = new Set([
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_NAMESPACE',
+]);
+
+const resolveRepoDir = (cwd: string | null, chdirs: readonly string[]): string | null => {
+  let current = cwd;
+
+  for (const chdir of chdirs) {
+    if (chdir === '') {
+      return null;
+    }
+
+    if (path.isAbsolute(chdir)) {
+      current = path.normalize(chdir);
+    } else if (current === null) {
+      return null;
+    } else {
+      current = path.resolve(current, chdir);
+    }
+  }
+
+  return current;
+};
+
+// Plumbing and reporting commands that never write the repository, the index,
+// or the working tree under the listed argument shapes.
+const READ_ONLY_PLUMBING: ReadonlySet<string> = new Set([
+  'for-each-ref',
+  'merge-tree',
+  'cherry',
+  'range-diff',
+  'patch-id',
+  'check-attr',
+]);
+
+const APPLY_REPORT_FLAGS = ['--check', '--stat', '--numstat', '--summary'] as const;
+
+const formatPatchOutputDirectory = (args: readonly string[]): string | null | undefined => {
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index] ?? '';
+
+    if (argument === '-o' || argument === '--output-directory') {
+      return args[index + 1] ?? null;
+    }
+
+    if (argument.startsWith('--output-directory=')) {
+      return argument.slice('--output-directory='.length);
+    }
+
+    if (/^-o./u.test(argument)) {
+      return argument.slice(2);
+    }
+  }
+
+  return undefined;
+};
+
+const isReadOnlyPlumbing = (inv: GitInvocation, tempRoots: readonly string[]): boolean => {
+  const { subcommand, subArgs } = inv;
+
+  if (READ_ONLY_PLUMBING.has(subcommand)) {
+    return true;
+  }
+
+  if (subcommand === 'hash-object') {
+    return !subArgs.some((argument) => /^-[a-zA-Z]*w[a-zA-Z]*$/u.test(argument));
+  }
+
+  if (subcommand === 'apply') {
+    return has(subArgs, ...APPLY_REPORT_FLAGS) && !has(subArgs, '--apply');
+  }
+
+  if (subcommand === 'format-patch') {
+    if (inv.words.some((word) => word.kind === 'dynamic')) {
+      return false;
+    }
+
+    if (has(subArgs, '--stdout')) {
+      return true;
+    }
+
+    const directory = formatPatchOutputDirectory(subArgs);
+
+    if (directory === undefined || directory === null || inv.repoDir === null) {
+      return false;
+    }
+
+    return isUnderTemp(path.resolve(inv.repoDir, directory), tempRoots);
+  }
+
+  return false;
+};
+
+// Directory Git works in: the shell directory moved by each `-C`. An explicit
+// repository location (`--git-dir`, `--work-tree`, or a `GIT_DIR` style
+// variable) makes the repository unknown.
+const repositoryDirectory = (seg: ShellInvocation, tokens: readonly string[]): string | null => {
+  if ([...GIT_LOCATION_VARIABLES].some((name) => seg.bindings.has(name))) {
+    return null;
+  }
+
+  const chdirs: string[] = [];
+
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index] ?? '';
+
+    if (token === '-C') {
+      chdirs.push(tokens[index + 1] ?? '');
+      index += 1;
+    } else if (token === '--git-dir' || token === '--work-tree') {
+      return null;
+    } else if (token.startsWith('--git-dir=') || token.startsWith('--work-tree=')) {
+      return null;
+    } else if (token === '-c' || token === '--config-env' || PRE_SUB_FLAG_TAKES_VALUE.has(token)) {
+      index += 1;
+    } else if (!token.startsWith('-')) {
+      break;
+    }
+  }
+
+  return resolveRepoDir(seg.cwd, chdirs);
+};
+
 const parseGit = (seg: ShellInvocation): GitInvocation | null => {
   if (seg.head !== 'git') {
     return null;
@@ -152,6 +304,8 @@ const parseGit = (seg: ShellInvocation): GitInvocation | null => {
         subArgs: toks.slice(i + 1),
         configOverrides,
         bindings: seg.bindings,
+        words: seg.words,
+        repoDir: repositoryDirectory(seg, toks),
       };
     }
   }
@@ -221,7 +375,24 @@ interface HandlerCtx {
   readonly positional: readonly string[];
   readonly config: GitConfig;
   readonly invocation: GitInvocation;
+  readonly state: GitState;
 }
+
+// Read-only repository facts for one Git invocation. `stable` is false when an
+// earlier command in the same shell program could already have changed the
+// repository, so a probe result would describe a stale state.
+interface GitState {
+  readonly probe: Probe;
+  readonly stable: boolean;
+  readonly initDirectories: readonly string[];
+  readonly tempRoots: readonly string[];
+}
+
+const repoDirOf = (ctx: HandlerCtx): string | null =>
+  ctx.state.stable ? ctx.invocation.repoDir : null;
+
+const SAVE_PATCH_ADVICE =
+  'Save the change first with `git diff -- <path> > <patch-file>`, then restore. Undo with `git apply <patch-file>`. Do not use `git stash`: the stash is shared by every worktree on this machine.';
 
 type Handler = (ctx: HandlerCtx) => Decision;
 
@@ -256,7 +427,57 @@ const handleRm: Handler = ({ subArgs }) => {
   );
 };
 
-const handleRestore: Handler = ({ subArgs, positional }) => {
+const RESTORE_PLAIN_FLAGS: ReadonlySet<string> = new Set([
+  '-q',
+  '--quiet',
+  '--progress',
+  '--no-progress',
+  '--overlay',
+  '--no-overlay',
+  '--ignore-unmerged',
+]);
+
+interface RestoreArguments {
+  readonly paths: readonly string[];
+  readonly side: boolean;
+  readonly plain: boolean;
+}
+
+const parseRestore = (subArgs: readonly string[]): RestoreArguments => {
+  const paths: string[] = [];
+  let side = false;
+  let plain = true;
+
+  for (let index = 0; index < subArgs.length; index += 1) {
+    const argument = subArgs[index] ?? '';
+
+    if (argument === '--') {
+      paths.push(...subArgs.slice(index + 1));
+      break;
+    }
+
+    if (argument === '-s' || argument === '--source') {
+      index += 1;
+    } else if (argument === '--ours' || argument === '--theirs') {
+      side = true;
+    } else if (
+      argument.startsWith('--source=') ||
+      ['--staged', '-S', '--worktree', '-W'].includes(argument) ||
+      RESTORE_PLAIN_FLAGS.has(argument)
+    ) {
+      // These choose the source, the target, or output only.
+    } else if (argument.startsWith('-')) {
+      plain = false;
+    } else {
+      paths.push(argument);
+    }
+  }
+
+  return { paths, side, plain };
+};
+
+const handleRestore: Handler = (ctx) => {
+  const { subArgs, positional } = ctx;
   const stagedOnly = has(subArgs, '--staged', '-S') && !has(subArgs, '--worktree', '-W');
 
   if (stagedOnly) {
@@ -264,16 +485,67 @@ const handleRestore: Handler = ({ subArgs, positional }) => {
   }
 
   if (positional.length > 0) {
+    const parsed = parseRestore(subArgs);
+    const dir = repoDirOf(ctx);
+
+    if (
+      parsed.plain &&
+      dir !== null &&
+      discardsNothing(ctx.state.probe, dir, { paths: parsed.paths, conflictSide: parsed.side })
+    ) {
+      return allow('bash-git');
+    }
+
     return deny(
       'git-restore-discard',
-      '`git restore <path>` discards uncommitted changes in the working tree. Refuse — `git diff <path>` to inspect first, or `git stash push <path>` to preserve.',
+      `\`git restore <path>\` discards uncommitted changes in the working tree, and Tripwire could not show that these paths have none. ${SAVE_PATCH_ADVICE}`,
     );
   }
 
   return allow('bash-git');
 };
 
-const handleCheckout: Handler = ({ subArgs, positional }) => {
+const CHECKOUT_PLAIN_FLAGS: ReadonlySet<string> = new Set([
+  '-q',
+  '--quiet',
+  '--progress',
+  '--no-progress',
+  '--overlay',
+  '--no-overlay',
+]);
+
+const checkoutDiscardsNothing = (ctx: HandlerCtx, paths: readonly string[]): boolean => {
+  const dir = repoDirOf(ctx);
+
+  if (dir === null) {
+    return false;
+  }
+
+  const separator = ctx.subArgs.indexOf('--');
+  const before = separator === -1 ? ctx.subArgs : ctx.subArgs.slice(0, separator);
+  const treeish = before.filter((argument) => !argument.startsWith('-'));
+  const optionArgs = before.filter((argument) => argument.startsWith('-'));
+  const side = optionArgs.some((argument) => argument === '--ours' || argument === '--theirs');
+
+  const plain = optionArgs.every(
+    (argument) =>
+      argument === '--ours' || argument === '--theirs' || CHECKOUT_PLAIN_FLAGS.has(argument),
+  );
+
+  if (!plain || treeish.length > 1 || (treeish[0] !== undefined && !isSafeRevision(treeish[0]))) {
+    return false;
+  }
+
+  if (side && treeish.length > 0) {
+    return false;
+  }
+
+  return discardsNothing(ctx.state.probe, dir, { paths, conflictSide: side });
+};
+
+const handleCheckout: Handler = (ctx) => {
+  const { subArgs, positional } = ctx;
+
   if (has(subArgs, '-b', '-B')) {
     return allow('bash-git');
   }
@@ -285,10 +557,16 @@ const handleCheckout: Handler = ({ subArgs, positional }) => {
     );
   }
 
-  if (subArgs.includes('--')) {
+  const separator = subArgs.indexOf('--');
+
+  if (separator !== -1) {
+    if (checkoutDiscardsNothing(ctx, subArgs.slice(separator + 1))) {
+      return allow('bash-git');
+    }
+
     return deny(
       'git-checkout-discard',
-      '`git checkout -- <path>` discards uncommitted working-tree changes. Refuse — use `git stash push <path>` to preserve, or `git diff <path>` to inspect first.',
+      `\`git checkout -- <path>\` discards uncommitted working-tree changes, and Tripwire could not show that these paths have none. ${SAVE_PATCH_ADVICE}`,
     );
   }
 
@@ -299,9 +577,38 @@ const handleCheckout: Handler = ({ subArgs, positional }) => {
     positional.length === 1 &&
     (target === '.' || target.startsWith('./'))
   ) {
+    if (checkoutDiscardsNothing(ctx, [target])) {
+      return allow('bash-git');
+    }
+
     return deny(
       'git-checkout-discard-all',
-      '`git checkout .` discards ALL uncommitted working-tree changes. Refuse — `git stash` to preserve, or `git diff` to inspect first.',
+      `\`git checkout .\` discards ALL uncommitted working-tree changes, and Tripwire could not show that there are none. ${SAVE_PATCH_ADVICE}`,
+    );
+  }
+
+  return allow('bash-git');
+};
+
+const handleApply: Handler = ({ positional, flags }) => {
+  const unsafe = flags.some(
+    (flag) =>
+      flag === '--unsafe-paths' ||
+      flag === '--directory' ||
+      flag.startsWith('--directory=') ||
+      flag === '--include' ||
+      flag.startsWith('--include=') ||
+      flag.startsWith('--exclude') ||
+      flag === '-',
+  );
+
+  const patchFiles = positional.filter((file) => file !== '/dev/stdin');
+  const readsStdin = positional.length === 0 || positional.includes('/dev/stdin');
+
+  if (unsafe || readsStdin || patchFiles.length === 0) {
+    return ask(
+      'git-apply',
+      '`git apply` writes the working tree. Pass a literal patch file path and avoid `--unsafe-paths`, `--directory`, and stdin, or confirm intent. `git apply -R <patch-file>` reverses a saved patch.',
     );
   }
 
@@ -319,11 +626,52 @@ const handleSwitch: Handler = ({ subArgs }) => {
   return allow('bash-git');
 };
 
-const handleReset: Handler = ({ subArgs, flags, positional }) => {
+// A hard reset loses nothing when the tracked tree is clean and either the
+// target is HEAD or the old HEAD stays reachable from another ref.
+const resetHardLosesNothing = (ctx: HandlerCtx): boolean => {
+  const dir = repoDirOf(ctx);
+  const { probe } = ctx.state;
+
+  if (
+    dir === null ||
+    !ctx.subArgs.every(
+      (argument) => argument === '--hard' || argument === '-q' || !argument.startsWith('-'),
+    ) ||
+    ctx.positional.length > 1 ||
+    !isCleanTree(probe, dir)
+  ) {
+    return false;
+  }
+
+  const head = headCommit(probe, dir);
+
+  if (head === null) {
+    return false;
+  }
+
+  const [target] = ctx.positional;
+
+  if (target === undefined || commitOf(probe, dir, target) === head) {
+    return true;
+  }
+
+  const branch = currentBranchRef(probe, dir);
+  const elsewhere = containingRefs(probe, dir, head, ['refs/heads', 'refs/remotes', 'refs/tags']);
+
+  return elsewhere?.some((ref) => ref !== branch) === true;
+};
+
+const handleReset: Handler = (ctx) => {
+  const { subArgs, flags, positional } = ctx;
+
   if (has(subArgs, '--hard')) {
+    if (resetHardLosesNothing(ctx)) {
+      return allow('bash-git');
+    }
+
     return deny(
       'git-reset-hard',
-      '`git reset --hard` discards all uncommitted changes AND moves HEAD. Refuse — describe the intent in chat. If undoing a published commit, `git revert <sha>` is safer.',
+      '`git reset --hard` discards all uncommitted changes AND moves HEAD. Refuse unless the tree is clean and no commit is lost. Save changes first with `git diff > <patch-file>` (not `git stash`, which every worktree shares). If undoing a published commit, `git revert <sha>` is safer.',
     );
   }
 
@@ -388,10 +736,75 @@ const editorOverride = (invocation: GitInvocation): Decision | null => {
     : null;
 };
 
-const handleRebase: Handler = ({ subArgs, config, invocation }) => {
+const NEUTRAL_EDITORS: ReadonlySet<string> = new Set(['true', ':']);
+
+const bindingIsNeutral = (invocation: GitInvocation, key: string): boolean => {
+  const word = invocation.bindings.get(key);
+
+  return word?.kind === 'literal' && NEUTRAL_EDITORS.has(word.value);
+};
+
+const configIsNeutral = (invocation: GitInvocation, key: string): boolean =>
+  NEUTRAL_EDITORS.has(invocation.configOverrides.get(key) ?? '__unset__');
+
+const commitCount = (probe: Probe, dir: string, args: readonly string[]): number | null => {
+  const value = out(probe, dir, ['rev-list', '--count', ...args]);
+
+  return value === null || !/^\d+$/u.test(value) ? null : Number(value);
+};
+
+// An interactive rebase that only autosquashes with the sequence editor
+// neutralised is a non-interactive rewrite. It is safe when it rewrites only
+// unpushed commits of a branch that is not protected.
+const autosquashRewritesOnlyLocal = (
+  ctx: HandlerCtx,
+  args: ReturnType<typeof parseRebaseArguments>,
+): boolean => {
+  const dir = repoDirOf(ctx);
+  const { probe } = ctx.state;
+  const { invocation, subArgs } = ctx;
+
+  if (
+    dir === null ||
+    !args.autosquash ||
+    args.exec ||
+    args.operation !== undefined ||
+    args.branch !== undefined ||
+    has(subArgs, '--root') ||
+    !(
+      bindingIsNeutral(invocation, 'GIT_SEQUENCE_EDITOR') ||
+      configIsNeutral(invocation, 'sequence.editor')
+    )
+  ) {
+    return false;
+  }
+
+  const branch = shortBranch(currentBranchRef(probe, dir));
+
+  if (branch === null || getProtectedBranches(ctx.config).includes(branch)) {
+    return false;
+  }
+
+  const base =
+    args.upstream === undefined
+      ? out(probe, dir, ['rev-parse', '--verify', '--quiet', '@{upstream}^{commit}'])
+      : commitOf(probe, dir, args.upstream);
+
+  if (base === null || base === '') {
+    return false;
+  }
+
+  const all = commitCount(probe, dir, [`${base}..HEAD`]);
+  const local = commitCount(probe, dir, [`${base}..HEAD`, '--not', '--remotes']);
+
+  return all !== null && local !== null && all === local;
+};
+
+const handleRebase: Handler = (ctx) => {
+  const { subArgs, config, invocation } = ctx;
   const args = parseRebaseArguments(subArgs);
 
-  if (args.interactive) {
+  if (args.interactive && !autosquashRewritesOnlyLocal(ctx, args)) {
     return deny(
       'git-rebase-interactive',
       '`git rebase -i` rewrites history interactively. Refuse — too easy to lose commits in the agent loop. If this is genuinely required, do it manually outside the agent.',
@@ -540,26 +953,80 @@ const handleMerge: Handler = ({ subArgs, invocation }) => {
   return ask('git-merge', '`git merge <branch>` may create merge conflicts. Confirm intent.');
 };
 
-const handleCommit: Handler = ({ subArgs, config }) => {
-  if (has(subArgs, '--amend')) {
+const hasFixupOrSquash = (subArgs: readonly string[]): boolean =>
+  subArgs.some((argument) => /^--(?:fixup|squash)(?:=|$)/u.test(argument));
+
+const editorNeutralised = (invocation: GitInvocation): boolean =>
+  bindingIsNeutral(invocation, 'GIT_EDITOR') || configIsNeutral(invocation, 'core.editor');
+
+const isTempRepository = (ctx: HandlerCtx): boolean => {
+  const { repoDir } = ctx.invocation;
+
+  if (repoDir === null) {
+    return false;
+  }
+
+  if (
+    ctx.state.initDirectories.some(
+      (created) => repoDir === created || repoDir.startsWith(`${created}${path.sep}`),
+    )
+  ) {
+    return true;
+  }
+
+  const top = toplevel(ctx.state.probe, repoDir);
+
+  return top !== null && isUnderTemp(realOrSelf(top), ctx.state.tempRoots);
+};
+
+const amendIsLocal = (ctx: HandlerCtx): boolean => {
+  const dir = repoDirOf(ctx);
+  const { probe } = ctx.state;
+
+  if (dir === null) {
+    return false;
+  }
+
+  const head = headCommit(probe, dir);
+  const branch = shortBranch(currentBranchRef(probe, dir));
+
+  if (head === null || (branch !== null && getProtectedBranches(ctx.config).includes(branch))) {
+    return false;
+  }
+
+  return reachableFromRemote(probe, dir, head) === false;
+};
+
+const handleCommit: Handler = (ctx) => {
+  const { subArgs, config, invocation } = ctx;
+
+  if (has(subArgs, '--amend') && !amendIsLocal(ctx)) {
     return deny(
       'git-commit-amend',
-      '`git commit --amend` rewrites the last commit. If it has been pushed, this causes upstream divergence. Refuse — surface the intent.',
+      '`git commit --amend` rewrites the last commit. Refuse when it has been pushed (upstream divergence), when the branch is protected, or when Tripwire cannot read the repository state. Amend works on an unpushed commit of an unprotected branch. Otherwise add a new commit, or surface the intent.',
     );
   }
+
+  const messageIsGenerated =
+    has(subArgs, '--dry-run') || hasFixupOrSquash(subArgs) || isTempRepository(ctx);
 
   const msg = messageOf(subArgs);
   const hasFile = has(subArgs, '-F', '--file', '-c', '-C', '--reuse-message', '--reedit-message');
-  const hasNoEdit = has(subArgs, '--no-edit');
+  const hasNoEdit = has(subArgs, '--no-edit') || editorNeutralised(invocation);
 
-  if (msg === null && !hasFile && !hasNoEdit) {
+  if (msg === null && !hasFile && !hasNoEdit && !messageIsGenerated) {
     return deny(
       'git-commit-no-message',
-      '`git commit` without `-m "..."` opens an editor and hangs the agent. Use `git commit -m "<conventional message>"`.',
+      '`git commit` without `-m "..."` opens an editor and hangs the agent. Use `git commit -m "<conventional message>"`, or neutralise the editor with `GIT_EDITOR=true`.',
     );
   }
 
-  if (msg !== null && config.enforceConventionalCommits === true && !CONVENTIONAL_RE.test(msg)) {
+  if (
+    msg !== null &&
+    !messageIsGenerated &&
+    config.enforceConventionalCommits === true &&
+    !CONVENTIONAL_RE.test(msg)
+  ) {
     return deny(
       'git-commit-non-conventional',
       [
@@ -612,7 +1079,56 @@ const handlePush: Handler = ({ subArgs, flags, positional, config }) => {
   return allow('bash-git');
 };
 
-const handleBranch: Handler = ({ subArgs, flags, positional, config }) => {
+const BRANCH_DELETE_FLAGS = /^(?:-[Ddfq]+|--delete|--force|--quiet)$/u;
+
+// A forced delete loses no commit when each branch tip is reachable from a
+// remote-tracking ref, from HEAD, or from a local protected branch.
+const branchTipsAreSafe = (ctx: HandlerCtx): boolean => {
+  const dir = repoDirOf(ctx);
+  const { probe } = ctx.state;
+
+  if (
+    dir === null ||
+    ctx.positional.length === 0 ||
+    !ctx.flags.every((flag) => BRANCH_DELETE_FLAGS.test(flag))
+  ) {
+    return false;
+  }
+
+  const current = shortBranch(currentBranchRef(probe, dir));
+  const head = headCommit(probe, dir);
+
+  const protectedTips = getProtectedBranches(ctx.config)
+    .map((name) => (isSafeRevision(name) ? commitOf(probe, dir, `refs/heads/${name}`) : null))
+    .filter((tip) => tip !== null);
+
+  return ctx.positional.every((name) => {
+    if (!isSafeRevision(name) || name === current) {
+      return false;
+    }
+
+    const tip = out(probe, dir, [
+      'rev-parse',
+      '--verify',
+      '--quiet',
+      `refs/heads/${name}^{commit}`,
+    ]);
+
+    if (tip === null || tip === '') {
+      return false;
+    }
+
+    return (
+      reachableFromRemote(probe, dir, tip) === true ||
+      (head !== null && isAncestor(probe, dir, tip, head)) ||
+      protectedTips.some((protectedTip) => isAncestor(probe, dir, tip, protectedTip))
+    );
+  });
+};
+
+const handleBranch: Handler = (ctx) => {
+  const { subArgs, flags, positional, config } = ctx;
+
   const deleteFlag = flags.find(
     (f) =>
       f === '-D' ||
@@ -632,9 +1148,13 @@ const handleBranch: Handler = ({ subArgs, flags, positional, config }) => {
     }
 
     if (deleteFlag === '-D' || deleteFlag.includes('D')) {
+      if (branchTipsAreSafe(ctx)) {
+        return allow('bash-git');
+      }
+
       return deny(
         'git-branch-force-delete',
-        `\`git branch -D ${targets.join(' ')}\` force-deletes branches even if unmerged (potential data loss). To delete a merged branch, use \`-d\`. To force, append \` # tripwire-allow: <reason>\`.`,
+        `\`git branch -D ${targets.join(' ')}\` force-deletes branches even if unmerged (potential data loss). Tripwire allows it only when every branch tip is already on a remote-tracking ref or merged into HEAD, and the branch is neither checked out nor protected. To delete a merged branch, use \`-d\`. To force, append \` # tripwire-allow: <reason>\`.`,
       );
     }
 
@@ -778,6 +1298,7 @@ const HANDLERS: ReadonlyMap<string, Handler> = new Map<string, Handler>([
   ['submodule', handleSubmoduleOrWorktree],
   ['worktree', handleSubmoduleOrWorktree],
   ['checkout-index', handleCheckoutIndex],
+  ['apply', handleApply],
   ['write-tree', () => allow('bash-git')],
   [
     'init',
@@ -797,13 +1318,13 @@ const HANDLERS: ReadonlyMap<string, Handler> = new Map<string, Handler>([
   ],
 ]);
 
-const evalGit = (inv: GitInvocation, config: GitConfig): Decision => {
+const evalGit = (inv: GitInvocation, config: GitConfig, state: GitState): Decision => {
   const { subcommand, subArgs } = inv;
   const flags = flagsOf(subArgs);
   const positional = positionalOf(subArgs);
 
   // ── read-only / inspection ───────────────────────────────────────────
-  if (READ_ONLY.has(subcommand)) {
+  if (READ_ONLY.has(subcommand) || isReadOnlyPlumbing(inv, state.tempRoots)) {
     if (subcommand === 'reflog' && (subArgs[0] === 'expire' || has(subArgs, '--expire'))) {
       return deny(
         'git-reflog-expire',
@@ -824,7 +1345,7 @@ const evalGit = (inv: GitInvocation, config: GitConfig): Decision => {
   const handler = HANDLERS.get(subcommand);
 
   if (handler !== undefined) {
-    return handler({ subcommand, subArgs, flags, positional, config, invocation: inv });
+    return handler({ subcommand, subArgs, flags, positional, config, invocation: inv, state });
   }
 
   return warn(
@@ -833,8 +1354,8 @@ const evalGit = (inv: GitInvocation, config: GitConfig): Decision => {
   );
 };
 
-const isReadOnlyInvocation = (invocation: GitInvocation): boolean => {
-  if (READ_ONLY.has(invocation.subcommand)) {
+const isReadOnlyInvocation = (invocation: GitInvocation, tempRoots: readonly string[]): boolean => {
+  if (READ_ONLY.has(invocation.subcommand) || isReadOnlyPlumbing(invocation, tempRoots)) {
     return true;
   }
 
@@ -901,12 +1422,91 @@ const isReadOnlyInvocation = (invocation: GitInvocation): boolean => {
   return operation === undefined || operation === 'get-url' || operation === 'show';
 };
 
+// Commands that cannot change which commits are pushed, which files are dirty,
+// or which refs exist. Anything else makes later state probes stale.
+const STABLE_HEADS: ReadonlySet<string> = new Set([
+  'cd',
+  'pushd',
+  'popd',
+  'echo',
+  'printf',
+  'true',
+  'false',
+  'test',
+  '[',
+  'pwd',
+  'ls',
+  'mkdir',
+  'mktemp',
+]);
+
+const STABLE_GIT: ReadonlySet<string> = new Set(['add', 'commit', 'init', 'status']);
+
+const keepsStateStable = (seg: ShellInvocation, inv: GitInvocation | null): boolean => {
+  if (seg.redirects.length > 0) {
+    return false;
+  }
+
+  if (inv === null) {
+    return STABLE_HEADS.has(seg.head);
+  }
+
+  return (
+    (READ_ONLY.has(inv.subcommand) ||
+      READ_ONLY_PLUMBING.has(inv.subcommand) ||
+      STABLE_GIT.has(inv.subcommand)) &&
+    !has(inv.subArgs, '--amend')
+  );
+};
+
+const INIT_VALUE_FLAGS: ReadonlySet<string> = new Set(['-b', '--initial-branch']);
+
+const createdByInit = (inv: GitInvocation): string | null => {
+  if (inv.subcommand !== 'init' || inv.repoDir === null) {
+    return null;
+  }
+
+  const operands: string[] = [];
+
+  for (let index = 0; index < inv.subArgs.length; index += 1) {
+    const argument = inv.subArgs[index] ?? '';
+
+    if (INIT_VALUE_FLAGS.has(argument)) {
+      index += 1;
+    } else if (argument.startsWith('--') && !argument.includes('=') && argument !== '--bare') {
+      if (!['--quiet'].includes(argument)) {
+        return null;
+      }
+    } else if (!argument.startsWith('-')) {
+      operands.push(argument);
+    }
+  }
+
+  if (operands.length > 1) {
+    return null;
+  }
+
+  return path.resolve(inv.repoDir, operands[0] ?? '.');
+};
+
+interface GitRuleOptions {
+  /** Replaces the Git probe, for tests. */
+  readonly probe?: Probe;
+  /** Replaces the temporary-directory roots, for tests. */
+  readonly tempRoots?: readonly string[];
+}
+
 const bashGit = (
   program: ShellProgram,
   config: GitConfig,
   ruleActions: RuleActions = {},
+  options: GitRuleOptions = {},
 ): Decision => {
   let advisory = allow('bash-git');
+  const probe = options.probe ?? createGitProbe();
+  const tempRoots = options.tempRoots ?? DEFAULT_TEMP_ROOTS;
+  const initDirectories: string[] = [];
+  let stable = true;
 
   for (const seg of program.invocations) {
     const inv = parseGit(seg);
@@ -922,7 +1522,7 @@ const bashGit = (
       }
 
       if (
-        (!isReadOnlyInvocation(inv) ||
+        (!isReadOnlyInvocation(inv, tempRoots) ||
           (inv.subcommand === 'branch' &&
             seg.words.slice(inv.subcommandIndex + 1).some((word) => word.kind === 'dynamic')) ||
           inv.subcommand === 'reflog' ||
@@ -935,17 +1535,28 @@ const bashGit = (
         );
       }
 
-      const decision = applyRuleAction(evalGit(inv, config), ruleActions);
+      const state: GitState = { probe, stable, initDirectories, tempRoots };
+      const decision = applyRuleAction(evalGit(inv, config, state), ruleActions);
 
       if (decision.kind === 'warn') {
         advisory = merge([advisory, decision]);
       } else if (decision.kind !== 'allow') {
         return decision;
       }
+
+      const created = createdByInit(inv);
+
+      if (created !== null) {
+        initDirectories.push(created);
+      }
     }
+
+    stable &&= keepsStateStable(seg, inv);
   }
 
   return advisory;
 };
+
+export type { GitRuleOptions };
 
 export { bashGit };
