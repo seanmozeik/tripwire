@@ -60,6 +60,8 @@ import {
   type Environment,
   isQuotedPart,
   isTrustedMktemp,
+  positionalExpansion,
+  splitBoundCommandString,
   staticGeneratedValue,
   trustedTempWord,
   wordIsStatic,
@@ -617,11 +619,12 @@ class BashAnalyzer {
       return;
     }
 
-    const name = this.#normalizeWord(command.name, environment, context);
+    const { name, rest: nameRest } = this.#expandCommandName(command.name, environment, context);
 
-    const suffix = command.args.flatMap((word) =>
-      this.#normalizeArgument(word, operandEnvironment, context),
-    );
+    const suffix = [
+      ...nameRest,
+      ...command.args.flatMap((word) => this.#normalizeArgument(word, operandEnvironment, context)),
+    ];
 
     if (name.kind === 'literal' && environment.functions.has(name.value)) {
       this.#invokeFunction(name.value, suffix, assignmentEffects, environment, context);
@@ -686,6 +689,34 @@ class BashAnalyzer {
     recordCreatedDirectories(invocation, environment);
   }
 
+  /**
+   * Resolve a command name to its executable plus any words the shell would
+   * split off it: `"$@"` in a local function becomes the call-site argv, and an
+   * unquoted variable holding a plain command string splits on whitespace.
+   * Anything not provably literal stays a single (possibly dynamic) word.
+   */
+  #expandCommandName(
+    word: Word,
+    environment: Environment,
+    context: VisitContext,
+  ): { readonly name: ShellWord; readonly rest: readonly ShellWord[] } {
+    const normalized = this.#normalizeWord(word, environment, context);
+
+    if (normalized.kind === 'literal') {
+      return { name: normalized, rest: [] };
+    }
+
+    const positional = positionalExpansion(word, environment);
+    const expanded = positional ?? splitBoundCommandString(word, environment);
+    const [name, ...rest] = expanded ?? [];
+
+    if (name === undefined || expanded?.every((item) => item.kind === 'literal') !== true) {
+      return { name: normalized, rest: [] };
+    }
+
+    return { name, rest };
+  }
+
   #inspectAssignment(
     assignment: AssignmentPrefix,
     environment: Environment,
@@ -738,7 +769,11 @@ class BashAnalyzer {
     context: VisitContext,
   ): ShellWord[] {
     if (argument.type === 'Word') {
-      return this.#normalizeWordMany(argument, environment, context);
+      const positional = positionalExpansion(argument, environment);
+
+      return positional === null
+        ? this.#normalizeWordMany(argument, environment, context)
+        : [...positional];
     }
 
     const effect = this.#inspectAssignment(argument, environment, context);
@@ -1223,7 +1258,9 @@ class BashAnalyzer {
     if (executable.kind !== 'literal') {
       this.#addDiagnostic(
         'dynamic-executable',
-        'The executable name is computed at runtime.',
+        /^"?\$(?:@|\{@\})"?$/u.test(executable.source)
+          ? 'A wrapper function runs "$@", but a call site passes a command or argument that is not a literal. Call the wrapper with literal words only.'
+          : 'The executable name is computed at runtime.',
         executable.range,
       );
 
@@ -1301,6 +1338,8 @@ class BashAnalyzer {
     for (const [index, word] of arguments_.entries()) {
       callEnvironment.bindings.set(String(index + 1), word);
     }
+
+    callEnvironment.positionalWords = arguments_;
 
     const scope: FunctionScope = { localNames: new Set() };
     this.#functionScopes.push(scope);
@@ -1522,6 +1561,8 @@ class BashAnalyzer {
       return;
     }
 
+    forgetPositionalsAfterShift(invocation, environment);
+
     if (mayMutateHomeIndirectly(invocation)) {
       environment.bindings.delete('HOME');
     }
@@ -1624,6 +1665,23 @@ class BashAnalyzer {
     return /(?<prefix>^|\s)#\s*tripwire-allow:[ \t]*\S[^\r\n]*/u.test(masked.join(''));
   }
 }
+
+const forgetPositionalsAfterShift = (
+  invocation: ShellInvocation,
+  environment: Environment,
+): void => {
+  if (invocation.head !== 'shift' && invocation.head !== 'set') {
+    return;
+  }
+
+  environment.positionalWords = null;
+
+  for (const bindingName of environment.bindings.keys()) {
+    if (/^[0-9]+$/u.test(bindingName)) {
+      environment.bindings.delete(bindingName);
+    }
+  }
+};
 
 const analyzeBash = (source: string, options: BashAnalysisOptions): ShellProgram => {
   try {

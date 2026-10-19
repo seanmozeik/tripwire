@@ -48,6 +48,11 @@ const environmentsAgree = (environments: readonly Environment[]): Environment =>
     ),
     bindings: joinBindings(environments),
     functions: mapsAgree([first.functions, ...rest.map((environment) => environment.functions)]),
+    positionalWords: rest.every(
+      (environment) => environment.positionalWords === first.positionalWords,
+    )
+      ? first.positionalWords
+      : null,
     temps: mapsAgree([first.temps, ...rest.map((environment) => environment.temps)]),
   };
 };
