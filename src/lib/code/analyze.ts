@@ -22,6 +22,7 @@ import { javascriptImport, pythonImport } from './imports';
 import { indexedValue, namedMember } from './members';
 import { recordOperation } from './operations';
 import { recursionKey } from './recursion';
+import { checkResourceBounds } from './resource-bounds';
 import { Scopes, Scope } from './scope';
 import { CodeInspectionError, children, failInspection, parseCode, stringLiteral } from './syntax';
 import { syntaxHandlers } from './syntax-handlers';
@@ -1646,7 +1647,9 @@ const analyzeCode = (
 
   try {
     analyzer = new CodeAnalyzer(source, language, argv, cwd);
-    analyzer.inspect(parseCode(language, source));
+    const root = parseCode(language, source);
+    checkResourceBounds(root, source);
+    analyzer.inspect(root);
 
     return { operations: analyzer.operations, gap: null };
   } catch (cause) {

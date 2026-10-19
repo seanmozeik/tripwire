@@ -22,7 +22,18 @@ const CORE_TOOLS = new Set([
 
 const startupName = (name: string): boolean =>
   STARTUP_VARIABLES.has(name) ||
-  ['PATH', 'HOME', 'SHELL', 'ENV', 'BASH_ENV', 'ZDOTDIR'].includes(name) ||
+  [
+    'PATH',
+    'HOME',
+    'SHELL',
+    'ENV',
+    'BASH_ENV',
+    'ZDOTDIR',
+    'TMPDIR',
+    'TMP',
+    'TEMP',
+    'TMPPATH',
+  ].includes(name) ||
   name.startsWith('MISE_') ||
   name.startsWith('XDG_') ||
   name.startsWith('__MISE');

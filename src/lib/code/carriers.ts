@@ -1,14 +1,21 @@
-import path from 'node:path';
-
 import type { ShellInvocation, ShellWord } from '../bash';
 import { hasScriptOperand, SHELL_WRAPPER_HEADS } from '../bash/wrappers';
+import { denoPlan } from './interpreter/deno';
 import {
   computedFlag,
   flagVerdict,
   mergePaths,
   noPaths,
   type FlagPaths,
-} from './interpreter-flags';
+} from './interpreter/flags';
+import {
+  commandName,
+  familyLanguage,
+  isKnownLauncher,
+  runtimeFamily,
+  type RuntimeFamily,
+} from './interpreter/names';
+import { isInteractiveFlag, isScriptPath, optionKind, pythonOption } from './interpreter/options';
 import type { CodeLanguage } from './types';
 import { uvInvocation, UV_ENVIRONMENT_GUIDANCE } from './uv';
 
@@ -35,21 +42,9 @@ const irrelevant: CodeInput = { kind: 'irrelevant' };
 const blocked = (reason: string): CodeInput => ({ kind: 'blocked', reason });
 
 const interpreterLanguage = (head: string): CodeLanguage | null => {
-  const name = path.posix.basename(head);
+  const family = runtimeFamily(head);
 
-  if (/^(?:python|pypy)(?:[23](?:\.\d+)*t?)?$/u.test(name)) {
-    return 'python';
-  }
-
-  if (['node', 'nodejs'].includes(name)) {
-    return 'javascript';
-  }
-
-  if (['bun', 'deno', 'tsx', 'ts-node'].includes(name)) {
-    return 'typescript';
-  }
-
-  return null;
+  return family === null ? null : familyLanguage(family);
 };
 
 const argumentValues = (words: readonly ShellWord[]): readonly (string | null)[] | null => {
@@ -160,17 +155,14 @@ const STARTUP_OPTIONS = new Set([
   '--env-file-if-exists',
 ]);
 
-const sourceFlag = (token: string, language: CodeLanguage, name: string): string | null => {
-  const flags = language === 'python' ? ['-c'] : ['-e', '-p', '--eval', '--print'];
-
-  if (flags.includes(token) || (name === 'deno' && token === 'eval')) {
+// Node, Bun, and tsx print or evaluate their next word. Python's `-c` is read by pythonOption.
+const sourceFlag = (token: string): string | null => {
+  if (['-e', '-p', '-pe', '--eval', '--print'].includes(token)) {
     return '';
   }
 
-  const prefixes = language === 'python' ? ['-c'] : ['--eval=', '--print=', '-e', '-p'];
-
   return (
-    prefixes.find(
+    ['--eval=', '--print=', '-e', '-p'].find(
       (prefix) => token.startsWith(prefix) && (prefix.length > 2 || !token.startsWith('--')),
     ) ?? null
   );
@@ -210,7 +202,7 @@ const denoEvalOptions = (invocation: CarrierInvocation, index: number): DenoOpti
 };
 
 const isDenoEval = (invocation: CarrierInvocation, index: number): boolean =>
-  path.posix.basename(invocation.head) === 'deno' && invocation.words[index + 1]?.value === 'eval';
+  runtimeFamily(invocation.head) === 'deno' && invocation.words[index + 1]?.value === 'eval';
 
 const sourceInput = (
   invocation: CarrierInvocation,
@@ -287,25 +279,15 @@ const entryInput = (
     return next === '-' ? standardInput(invocation, language) : irrelevant;
   }
 
-  if (language === 'python' && token.startsWith('-m')) {
-    return irrelevant;
-  }
-
-  if (!token.startsWith('-')) {
-    return irrelevant;
-  }
-
-  if (language === 'python' && /^-[^-]*c/u.test(token)) {
-    return blocked('Combined Python source flags require inspection.');
-  }
-
-  return null;
+  return token.startsWith('-') ? null : irrelevant;
 };
 
 // A script operand that starts with a literal path character cannot become an option.
 const hasLiteralOperandPrefix = (word: ShellWord): boolean => /^["']?[\w./~]/u.test(word.source);
 
 interface ScanState {
+  /** An unknown option was followed by a script path, which may be the option's own value. */
+  ambiguous: boolean;
   commandMode: boolean;
   computed: boolean;
   paths: FlagPaths;
@@ -361,50 +343,231 @@ const scanFlag = (
   };
 };
 
-const scanLiteral = (
-  invocation: CarrierInvocation,
-  language: CodeLanguage,
+interface ScanResult {
+  readonly skip: number;
+  readonly input: CodeInput | null;
+}
+
+// An option missing from the interpreter's table may own the next word, so that word cannot be
+// trusted as the script operand. It passes only when it names a source file, and the scan keeps
+// looking for inline source behind it.
+const unknownOption = (
+  token: string,
+  next: ShellWord | undefined,
   state: ScanState,
-  index: number,
-): { readonly skip: number; readonly input: CodeInput | null } => {
-  const name = path.posix.basename(invocation.head);
-  const args = invocation.words.slice(1);
-  const token = args[index]?.value ?? '';
-  const prefix = sourceFlag(token, language, name);
-
-  state.testMode ||= language !== 'python' && token === '--test';
-
-  if (prefix !== null) {
-    return { skip: 0, input: sourceInput(invocation, index, prefix, language, state.startup) };
+): ScanResult => {
+  // The next word is a flag or the end, so nothing is hidden behind this option.
+  if (token.includes('=') || next === undefined || next.value.startsWith('-')) {
+    return { skip: 0, input: null };
   }
 
-  if (name === 'bun' && token === 'run' && !state.commandMode) {
+  if (next.kind === 'literal' && isScriptPath(next.value)) {
+    state.ambiguous = true;
+
+    return { skip: 1, input: null };
+  }
+
+  return {
+    skip: 0,
+    input: blocked(
+      `Interpreter option ${token} is not one Tripwire knows, so inline code could hide behind its value. Use a documented option, write it as ${token}=value, or name the script file right after it.`,
+    ),
+  };
+};
+
+const INTERACTIVE_REASON =
+  'Interactive mode keeps reading code from standard input after the program runs, and that input is not inspected.';
+
+const scanPython = (invocation: CarrierInvocation, state: ScanState, index: number): ScanResult => {
+  const args = invocation.words.slice(1);
+  const token = args[index]?.value ?? '';
+  const next = args[index + 1];
+  const entry = entryResult(invocation, state, token, next, 'python');
+
+  if (entry !== null) {
+    return entry;
+  }
+
+  const option = pythonOption(token);
+
+  if (option.kind === 'source') {
+    const prefix = option.prefix === token ? '' : option.prefix;
+
+    return { skip: 0, input: sourceInput(invocation, index, prefix, 'python', state.startup) };
+  }
+
+  if (option.kind === 'module') {
+    return { skip: 0, input: irrelevant };
+  }
+
+  if (option.kind === 'interactive') {
+    return { skip: 0, input: blocked(INTERACTIVE_REASON) };
+  }
+
+  return option.kind === 'flags'
+    ? { skip: option.takesValue ? 1 : 0, input: null }
+    : unknownOption(token, next, state);
+};
+
+const SUBCOMMANDS: Readonly<Partial<Record<RuntimeFamily, ReadonlySet<string>>>> = {
+  bun: new Set([
+    'run',
+    'test',
+    'check',
+    'x',
+    'repl',
+    'exec',
+    'install',
+    'i',
+    'add',
+    'a',
+    'remove',
+    'rm',
+    'update',
+    'audit',
+    'dedupe',
+    'prune',
+    'outdated',
+    'link',
+    'unlink',
+    'publish',
+    'patch',
+    'pm',
+    'info',
+    'why',
+    'build',
+    'init',
+    'create',
+    'c',
+    'upgrade',
+  ]),
+  node: new Set(['inspect']),
+  tsx: new Set(['watch', 'repl']),
+};
+
+// A word that is neither an option nor a path: no slash, no extension, not a known subcommand.
+const bareWord = (family: RuntimeFamily, token: string): boolean =>
+  family !== 'bun' &&
+  token !== '' &&
+  !token.startsWith('-') &&
+  !/[./~]/u.test(token) &&
+  SUBCOMMANDS[family]?.has(token) !== true;
+
+const OPTIONAL_VALUE = new Set(['--inspect', '--inspect-wait', '--inspect-brk']);
+
+const STDIN_CONTEXT = 'Inline stdin source has unverified interpreter startup options.';
+
+const entryResult = (
+  invocation: CarrierInvocation,
+  state: ScanState,
+  token: string,
+  next: ShellWord | undefined,
+  language: CodeLanguage,
+): ScanResult | null => {
+  const entry = entryInput(invocation, token, next?.value, language);
+
+  return entry === null
+    ? null
+    : { skip: 0, input: withContext(entry, state.startup, STDIN_CONTEXT) };
+};
+
+// `bun run` switches to script mode; `bun repl` reads code that is never shown to the inspector.
+const bunSubcommand = (token: string, state: ScanState): ScanResult | null => {
+  if (state.commandMode) {
+    return null;
+  }
+
+  if (token === 'run') {
     state.commandMode = true;
 
     return { skip: 0, input: null };
   }
 
-  const entry = entryInput(invocation, token, args[index + 1]?.value, language);
+  return token === 'repl'
+    ? { skip: 0, input: blocked('bun repl runs code from standard input, which is not inspected.') }
+    : null;
+};
+
+// How many following words an option owns. A documented value flag owns the next word; Bun's
+// inspector flags take an optional value, so a dash word after them is a flag. An unknown flag
+// may own the next word, so it passes only before a script path.
+const valueSkipFor = (
+  family: RuntimeFamily,
+  token: string,
+  next: ShellWord | undefined,
+  state: ScanState,
+): ScanResult => {
+  const option = token.split('=')[0] ?? '';
+
+  if (token.includes('=')) {
+    return { skip: 0, input: null };
+  }
+
+  const kind = optionKind(family, option);
+
+  if (kind === 'value' || VALUE_OPTIONS.has(option)) {
+    const optional = OPTIONAL_VALUE.has(option);
+
+    state.ambiguous ||= optional && next?.kind === 'literal' && isScriptPath(next.value);
+
+    return { skip: optional && next?.value.startsWith('-') === true ? 0 : 1, input: null };
+  }
+
+  return kind === 'unknown' ? unknownOption(token, next, state) : { skip: 0, input: null };
+};
+
+const scanLiteral = (
+  invocation: CarrierInvocation,
+  family: RuntimeFamily,
+  state: ScanState,
+  index: number,
+): ScanResult => {
+  if (family === 'python') {
+    return scanPython(invocation, state, index);
+  }
+
+  const language = familyLanguage(family);
+  const args = invocation.words.slice(1);
+  const token = args[index]?.value ?? '';
+  const next = args[index + 1];
+  const prefix = sourceFlag(token);
+
+  if (isInteractiveFlag(family, token)) {
+    return { skip: 0, input: blocked(INTERACTIVE_REASON) };
+  }
+
+  state.testMode ||= token === '--test';
+
+  if (prefix !== null) {
+    return { skip: 0, input: sourceInput(invocation, index, prefix, language, state.startup) };
+  }
+
+  const subcommand = family === 'bun' ? bunSubcommand(token, state) : null;
+
+  if (subcommand !== null) {
+    return subcommand;
+  }
+
+  if (bareWord(family, token) && !state.commandMode) {
+    // `node x -e ...`: a word with no path or extension may be the value of an option the table
+    // does not know, so inline source after it is still read.
+    state.ambiguous = true;
+
+    return { skip: 0, input: null };
+  }
+
+  const entry = entryResult(invocation, state, token, next, language);
 
   if (entry !== null) {
-    return {
-      skip: 0,
-      input: withContext(
-        entry,
-        state.startup,
-        'Inline stdin source has unverified interpreter startup options.',
-      ),
-    };
+    return entry;
   }
 
   const option = token.split('=')[0] ?? '';
-  state.startup ||= STARTUP_OPTIONS.has(option) || (name === 'bun' && option === '-c');
+  state.startup ||= STARTUP_OPTIONS.has(option) || (family === 'bun' && option === '-c');
 
-  const valueSkip = VALUE_OPTIONS.has(option) && !token.includes('=') ? 1 : 0;
+  const owned = valueSkipFor(family, token, next, state);
 
-  return language === 'python'
-    ? { skip: valueSkip, input: null }
-    : scanFlag(token, args[index + 1], name, state, valueSkip);
+  return owned.input === null ? scanFlag(token, next, family, state, owned.skip) : owned;
 };
 
 const withPaths = (input: CodeInput, paths: FlagPaths): CodeInput => {
@@ -421,20 +584,8 @@ const withPaths = (input: CodeInput, paths: FlagPaths): CodeInput => {
 
 // `deno test`, `deno run`, and the other subcommands take their flags after the subcommand. Only
 // flags that name output files are inspected; the subcommand runs project code, not inline source.
-const denoSubcommandInput = (invocation: CarrierInvocation): CodeInput | null => {
-  const [, subcommand] = invocation.words;
-
-  if (
-    path.posix.basename(invocation.head) !== 'deno' ||
-    subcommand?.kind !== 'literal' ||
-    subcommand.value.startsWith('-') ||
-    subcommand.value === 'eval'
-  ) {
-    return null;
-  }
-
+const denoFlagPaths = (words: readonly ShellWord[]): CodeInput => {
   let paths = noPaths;
-  const words = invocation.words.slice(2);
 
   for (let index = 0; index < words.length; index += 1) {
     const word = words[index];
@@ -458,16 +609,56 @@ const denoSubcommandInput = (invocation: CarrierInvocation): CodeInput | null =>
   return withPaths(irrelevant, paths);
 };
 
-const directInput = (invocation: CarrierInvocation, language: CodeLanguage): CodeInput => {
-  const denoSubcommand = denoSubcommandInput(invocation);
+const denoInput = (invocation: CarrierInvocation, depth: number): CodeInput => {
+  const plan = denoPlan(invocation.words.slice(1));
 
-  if (denoSubcommand !== null) {
-    return denoSubcommand;
+  if (plan.kind === 'blocked') {
+    return blocked(plan.reason);
   }
 
+  if (plan.kind === 'eval' || plan.kind === 'repl-eval') {
+    return sourceInput(invocation, plan.index, '', 'typescript', false);
+  }
+
+  if (plan.kind === 'stdin') {
+    return standardInput(invocation, 'typescript');
+  }
+
+  // `deno x tsx -e code` runs a package binary the way npx does.
+  const runner = plan.words.findIndex((word) => !word.value.startsWith('-'));
+
+  return plan.words[runner]?.value === 'x'
+    ? (hiddenInterpreter(invocation, plan.words.slice(runner), depth) ?? denoFlagPaths(plan.words))
+    : denoFlagPaths(plan.words);
+};
+
+// Flags that finish without reading a program: help and version output, node's package script
+// runner, and its option listings.
+const NO_PROGRAM_FLAGS = new Set([
+  '--help',
+  '-h',
+  '--version',
+  '-V',
+  '--test',
+  '--run',
+  '--v8-options',
+  '--completion-bash',
+]);
+
+const directInput = (
+  invocation: CarrierInvocation,
+  family: RuntimeFamily,
+  depth: number,
+): CodeInput => {
+  if (family === 'deno') {
+    return denoInput(invocation, depth);
+  }
+
+  const language = familyLanguage(family);
   const args = invocation.words.slice(1);
 
   const state: ScanState = {
+    ambiguous: false,
     commandMode: false,
     computed: false,
     paths: noPaths,
@@ -483,7 +674,7 @@ const directInput = (invocation: CarrierInvocation, language: CodeLanguage): Cod
     }
 
     if (word.kind === 'literal') {
-      const result = scanLiteral(invocation, language, state, index);
+      const result = scanLiteral(invocation, family, state, index);
 
       if (result.input !== null) {
         return withPaths(result.input, state.paths);
@@ -501,9 +692,11 @@ const directInput = (invocation: CarrierInvocation, language: CodeLanguage): Cod
 
   if (
     state.commandMode ||
+    state.ambiguous ||
     args.some(
       (word) =>
-        ['--help', '-h', '--version', '-V', '--test'].includes(word.value) ||
+        NO_PROGRAM_FLAGS.has(word.value) ||
+        word.value.startsWith('--run=') ||
         (language !== 'python' && word.value === '-v'),
     )
   ) {
@@ -525,6 +718,7 @@ const PACKAGE_LAUNCHERS = new Set([
   'pipenv',
   'pipx',
   'npx',
+  'pnpx',
   'bunx',
   'npm',
   'pnpm',
@@ -544,6 +738,10 @@ const LAUNCHER_VALUES = new Set([
   '-C',
   '--prefix',
   '--cwd',
+  '--registry',
+  '--userconfig',
+  '--cache',
+  '--node-options',
 ]);
 
 // Keep shell provenance until the child reaches its own script/source boundary.
@@ -564,7 +762,7 @@ const forwardedInput = (
   };
 
   const input = interpreterInput(child, depth + 1);
-  const head = path.posix.basename(child.head);
+  const head = commandName(child.head);
 
   const requiresContext = SHELL_WRAPPER_HEADS.has(head)
     ? !hasScriptOperand(child)
@@ -652,8 +850,138 @@ const packageCommandKind = (
   return null;
 };
 
+// Commands that take an interpreter name as plain data, not as a program to run. Any other
+// program (a terminal multiplexer, a process supervisor, a task runner) may start it, so a
+// command line that names an interpreter and then gives it inline source is inspected.
+const DATA_COMMANDS = new Set([
+  'echo',
+  'printf',
+  'which',
+  'whereis',
+  'type',
+  'man',
+  'help',
+  'grep',
+  'egrep',
+  'fgrep',
+  'rg',
+  'ag',
+  'fd',
+  'ls',
+  'cat',
+  'head',
+  'tail',
+  'less',
+  'more',
+  'wc',
+  'sort',
+  'uniq',
+  'cut',
+  'tr',
+  'sed',
+  'diff',
+  'cmp',
+  'stat',
+  'file',
+  'brew',
+  'pip',
+  'pip3',
+  'apt',
+  'apt-get',
+  'cargo',
+  'gem',
+  'git',
+  'gh',
+  'open',
+  'code',
+  'vim',
+  'nvim',
+  'nano',
+  'cd',
+  'test',
+  '[',
+  'true',
+  'false',
+  'export',
+  'alias',
+  'unalias',
+  'set',
+  'unset',
+  'read',
+  'mkdir',
+  'touch',
+  'rm',
+  'cp',
+  'mv',
+  'ln',
+  'chmod',
+  'chown',
+  'trash',
+  'kill',
+  'pkill',
+  'pgrep',
+  'ps',
+  'tree',
+  'du',
+  'df',
+  'date',
+  'jq',
+  'yq',
+  'xh',
+  'curl',
+  'wget',
+  'tar',
+  'zip',
+  'unzip',
+  'sleep',
+  'wait',
+  'jobs',
+  'pwd',
+  'lsof',
+  'killall',
+  'top',
+  'htop',
+  'pstree',
+]);
+
+// A launcher option the table does not know can own the next word, which would then look like the
+// command. An interpreter that appears later in the command line, and runs inline source there,
+// is inspected as well.
+const hiddenInterpreter = (
+  invocation: CarrierInvocation,
+  words: readonly ShellWord[],
+  depth: number,
+): CodeInput | null => {
+  for (let index = 1; index < words.length; index += 1) {
+    const word = words[index];
+
+    if (word?.kind === 'literal' && runtimeFamily(word.value) !== null) {
+      const input = forwardedInput(invocation, words.slice(index), depth);
+
+      if (input.kind === 'source') {
+        return input;
+      }
+    }
+  }
+
+  return null;
+};
+
+// `npm exec tsx -- -e code` hands `-e code` to tsx: the `--` belongs to npm.
+const withoutExecSeparator = (words: readonly ShellWord[]): readonly ShellWord[] =>
+  words[1]?.value === '--' ? [...words.slice(0, 1), ...words.slice(2)] : words;
+
+const packageShellCall = (source: ShellWord | undefined, unsafeContext: boolean): CodeInput =>
+  source?.kind === 'literal'
+    ? withContext(
+        { kind: 'command', command: source.value, requiresContext: true },
+        unsafeContext,
+        'Package shell source has an unverified execution context.',
+      )
+    : blocked('Package shell source is unresolved.');
+
 const packageInput = (invocation: CarrierInvocation, depth: number): CodeInput => {
-  const launcher = path.posix.basename(invocation.head);
+  const launcher = commandName(invocation.head);
   let index = launcher === 'bun' ? 2 : 1;
   let unsafeContext = false;
   let subcommand = false;
@@ -689,15 +1017,7 @@ const packageInput = (invocation: CarrierInvocation, depth: number): CodeInput =
       if (launcher === 'pnpm' && ['-c', '--shell-mode'].includes(word.value)) {
         shellMode = true;
       } else if (['-c', '--call'].includes(word.value)) {
-        const source = invocation.words[index + 1];
-
-        return source?.kind === 'literal'
-          ? withContext(
-              { kind: 'command', command: source.value, requiresContext: true },
-              unsafeContext,
-              'Package shell source has an unverified execution context.',
-            )
-          : blocked('Package shell source is unresolved.');
+        return packageShellCall(invocation.words[index + 1], unsafeContext);
       }
 
       const option = word.value.split('=')[0] ?? '';
@@ -709,15 +1029,17 @@ const packageInput = (invocation: CarrierInvocation, depth: number): CodeInput =
     }
   }
 
-  const words = invocation.words.slice(index);
+  const words = withoutExecSeparator(invocation.words.slice(index));
 
-  return words.length === 0
-    ? irrelevant
-    : withContext(
-        shellMode ? packageShellInput(words) : forwardedInput(invocation, words, depth),
-        unsafeContext,
-        'Forwarded inline source or command has an unverified package working directory.',
-      );
+  if (words.length === 0) {
+    return irrelevant;
+  }
+
+  return withContext(
+    shellMode ? packageShellInput(words) : forwardedInput(invocation, words, depth),
+    unsafeContext,
+    'Forwarded inline source or command has an unverified package working directory.',
+  );
 };
 
 const interpreterInput = (invocation: CarrierInvocation, depth = 0): CodeInput => {
@@ -725,7 +1047,8 @@ const interpreterInput = (invocation: CarrierInvocation, depth = 0): CodeInput =
     return blocked('Interpreter wrapper depth exceeded.');
   }
 
-  const name = path.posix.basename(invocation.head);
+  const name = commandName(invocation.head);
+  const family = runtimeFamily(invocation.head);
 
   if (name === 'uv') {
     return uvInput(invocation, depth);
@@ -743,9 +1066,15 @@ const interpreterInput = (invocation: CarrierInvocation, depth = 0): CodeInput =
     return packageInput(invocation, depth);
   }
 
-  const language = interpreterLanguage(invocation.head);
+  if (family !== null) {
+    return directInput(invocation, family, depth);
+  }
 
-  return language === null ? irrelevant : directInput(invocation, language);
+  // Launchers the shell layer already unwraps are inspected there; any other program might start
+  // an interpreter itself.
+  return DATA_COMMANDS.has(name) || isKnownLauncher(invocation.head)
+    ? irrelevant
+    : (hiddenInterpreter(invocation, invocation.words, depth) ?? irrelevant);
 };
 
 export { interpreterInput, interpreterLanguage };
