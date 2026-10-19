@@ -1,4 +1,5 @@
 import type { ShellInvocation, ShellWord } from '../lib/bash';
+import { SAFE_HEADS } from './read/heads';
 
 // Which words of a reader command may name a file the command reads. Extractors over-approximate
 // on purpose: a word only matters when it spells a protected name, so a stray option value is
@@ -162,25 +163,6 @@ const ddOperands = (command: ShellInvocation): ShellWord[] =>
         ? [pseudoWord(word, word.value.slice(3))]
         : [],
     );
-
-const isTarCreate = (words: readonly ShellWord[]): boolean => {
-  const [first] = words;
-
-  if (first !== undefined && /^[A-Za-z]+$/u.test(first.value) && !first.quoted) {
-    return first.value.includes('c');
-  }
-
-  return words.some(
-    (word) =>
-      word.value === '--create' || (/^-[A-Za-z]+$/u.test(word.value) && word.value.includes('c')),
-  );
-};
-
-const tarOperands = (command: ShellInvocation): ShellWord[] => {
-  const words = command.words.slice(1);
-
-  return isTarCreate(words) ? plainOperands(command) : [];
-};
 
 const takeOptionValue = (
   words: readonly ShellWord[],
@@ -411,6 +393,46 @@ const TRANSFER_READERS = new Set([
   '7zz',
 ]);
 
+// Options whose value is a credential or config file for the tool itself, not an operand to read.
+const CONSUMING_OPTION =
+  /^--[A-Za-z-]*(?:env|config|cert|key|identity|credential|token|secret|auth|ssh|profile)/iu;
+
+// An unlisted command that names a protected file as an operand may read it: `iconv`, `shuf`,
+// `sqlite3`, `plutil`, `delta`, `xzcat`, `sh`, `python3`, `node`, `open`. The value of an option
+// that names a config, key, or env file for the tool itself (`--env-file .env`) is not an operand.
+const genericOperands = (command: ShellInvocation): ShellWord[] => {
+  if (SAFE_HEADS.has(command.head)) {
+    return [];
+  }
+
+  const operands: ShellWord[] = [];
+  let options = true;
+  let afterOption = false;
+
+  for (const word of command.words.slice(1)) {
+    const { value } = word;
+
+    if (options && value === '--') {
+      options = false;
+      afterOption = false;
+    } else if (options && isOption(value)) {
+      afterOption = value.startsWith('--') && CONSUMING_OPTION.test(value);
+
+      if (value.includes('=') && !CONSUMING_OPTION.test(value)) {
+        operands.push(...longOptionValues([word]));
+      }
+    } else {
+      if (!afterOption) {
+        operands.push(word);
+      }
+
+      afterOption = false;
+    }
+  }
+
+  return operands;
+};
+
 /** Candidate file operands that `command` would read. An empty list means it reads none. */
 const readOperands = (command: ShellInvocation): ShellWord[] => {
   const { head } = command;
@@ -442,7 +464,8 @@ const readOperands = (command: ShellInvocation): ShellWord[] => {
     }
 
     case 'tar': {
-      return tarOperands(command);
+      // Create mode reads its sources; list and extract modes read the archive, and `-xO` prints it.
+      return plainOperands(command);
     }
 
     case 'curl': {
@@ -458,9 +481,16 @@ const readOperands = (command: ShellInvocation): ShellWord[] => {
     }
 
     default: {
-      return [];
+      return genericOperands(command);
     }
   }
 };
 
-export { readOperands };
+/** File operands of `sed`, `awk`, `perl`, `grep`, and similar: everything but the program text. */
+const scriptFileOperands = (command: ShellInvocation): ShellWord[] => {
+  const script = SCRIPT_HEADS[command.head];
+
+  return script === undefined ? [] : scriptOperands(command, script);
+};
+
+export { readOperands, scriptFileOperands };

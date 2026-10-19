@@ -1,11 +1,15 @@
-import { statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import path from 'node:path';
 
 import type { ShellInvocation, ShellProgram, ShellWord } from '../lib/bash';
 import { resolveShellPath } from '../lib/bash/cwd';
+import { SEGMENT_PLACEHOLDER } from '../lib/bash/values';
 import { type Decision, allow, deny } from '../lib/decision';
 import { classifyReadPath, type ReadClassification } from './read-protect';
+import { SAFE_HEADS } from './read/heads';
+import { pipelineReadDecision } from './read/pipeline';
 import { readOperands } from './shell-read-operands';
+import { collectLinks } from './write/link-context';
 
 // Deny Bash commands that read a file the Read tool refuses. The Read tool never sees `cat .env`,
 // and the output scan only redacts what it can pattern-match. Metadata commands (`ls`, `stat`,
@@ -142,14 +146,7 @@ const DIRECTORY_PROBES: Readonly<Record<string, string>> = {
   '.aws': 'credentials',
   '.docker': 'config.json',
   '.kube': 'config',
-};
-
-const isDirectory = (target: string): boolean => {
-  try {
-    return statSync(target).isDirectory();
-  } catch {
-    return false;
-  }
+  gh: 'hosts.yml',
 };
 
 const classifyDirectory = (directory: string): ReadClassification | null => {
@@ -168,22 +165,12 @@ const classifyDirectory = (directory: string): ReadClassification | null => {
 
 type Aliases = ReadonlyMap<string, string>;
 
-// `ln [-s] TARGET LINK` earlier in the same command makes LINK an alias that does not exist yet.
+// A link made earlier in the same command is an alias for a file that the policy cannot see yet.
 const collectAliases = (program: ShellProgram): Aliases => {
   const aliases = new Map<string, string>();
 
-  for (const command of program.invocations) {
-    const operands = command.words.slice(1).filter((word) => !word.value.startsWith('-'));
-    const [target, link] = operands;
-    const literal = command.words.every((word) => word.kind === 'literal');
-
-    if (command.head === 'ln' && literal && operands.length === 2) {
-      const linkPath = resolveShellPath(link?.value ?? '', command.cwd);
-
-      if (linkPath !== null && target !== undefined) {
-        aliases.set(linkPath, path.resolve(path.dirname(linkPath), target.value));
-      }
-    }
+  for (const [link, alias] of collectLinks(program).aliases) {
+    aliases.set(link, alias.target);
   }
 
   return aliases;
@@ -210,12 +197,11 @@ const classifyResolved = (resolved: string, aliases: Aliases): ReadClassificatio
       return found;
     }
 
-    if (isDirectory(candidate)) {
-      const directory = classifyDirectory(candidate);
+    // A directory that holds protected files is protected as a whole, even before it exists.
+    const directory = classifyDirectory(candidate);
 
-      if (directory !== null) {
-        return directory;
-      }
+    if (directory !== null) {
+      return directory;
     }
   }
 
@@ -246,6 +232,47 @@ const denial = (match: ReadClassification, how: string): Decision =>
     `Refusing to read a ${match.label} through ${how}. ${match.message} Use \`ls -l\` or \`stat\` for metadata, ask the user to paste the value you need, or read a .env.example template.`,
   );
 
+// The literal directory in front of the first computed part of a word, with its trailing slash.
+// `~/.ssh/$f` and `"$HOME"/.ssh/$f` both name a file inside `~/.ssh` whatever `$f` holds.
+const computedPrefixDirectory = (word: ShellWord, home: string): string | null => {
+  if (word.kind !== 'dynamic' && word.segmentTemplate === undefined) {
+    return null;
+  }
+
+  let text = (word.segmentTemplate ?? word.source).replace(/^["']+/u, '');
+
+  text = /^~(?:\/|$)/u.test(text)
+    ? home + text.slice(1)
+    : text.replace(/^\$\{?HOME\}?(?=\/)/u, home);
+
+  const cut = text.search(new RegExp(`[$\`*?[{"'${SEGMENT_PLACEHOLDER}]`, 'u'));
+  const literal = cut === -1 ? text : text.slice(0, cut);
+  const slash = literal.lastIndexOf('/');
+
+  return slash === -1 ? null : literal.slice(0, slash + 1);
+};
+
+const computedPrefixMatch = (
+  command: ShellInvocation,
+  aliases: Aliases,
+): ReadClassification | null => {
+  if (SAFE_HEADS.has(command.head) || command.head === 'git') {
+    return null;
+  }
+
+  for (const word of command.words.slice(1)) {
+    const directory = computedPrefixDirectory(word, command.home ?? homedir());
+    const resolved = directory === null ? null : resolveShellPath(directory, command.cwd);
+    const found = resolved === null ? null : classifyResolved(resolved, aliases);
+
+    if (found !== null) {
+      return found;
+    }
+  }
+
+  return null;
+};
+
 const checkInvocation = (command: ShellInvocation, aliases: Aliases): Decision | null => {
   for (const word of readOperands(command)) {
     const match = classifyWord(word, command.cwd, aliases);
@@ -255,7 +282,9 @@ const checkInvocation = (command: ShellInvocation, aliases: Aliases): Decision |
     }
   }
 
-  return null;
+  const computed = computedPrefixMatch(command, aliases);
+
+  return computed === null ? null : denial(computed, `\`${command.head}\` on a computed file name`);
 };
 
 const bashReadProtect = (program: ShellProgram): Decision => {
@@ -279,7 +308,11 @@ const bashReadProtect = (program: ShellProgram): Decision => {
     }
   }
 
-  return allow(RULE);
+  const piped = pipelineReadDecision(program, {
+    classify: (word, cwd) => classifyWord(word, cwd, aliases),
+  });
+
+  return piped ?? allow(RULE);
 };
 
 export { bashReadProtect };

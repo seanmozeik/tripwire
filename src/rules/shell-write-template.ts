@@ -1,8 +1,10 @@
 import { SEGMENT_PLACEHOLDER } from '../lib/bash/values';
-import { deny, type Decision } from '../lib/decision';
+import type { Decision } from '../lib/decision';
 import { resolvePhysicalPath } from '../lib/path-physical';
 import { PROTECTED_COMPONENT_NAMES } from './protected-names';
 import { checkShellWritePath } from './shell-write';
+import { dynamicTargetDenial } from './write/dynamic-target';
+import { EMPTY_LINKS, type LinkContext } from './write/link-context';
 
 // A guessed segment is the output of a command such as `basename`. It is not trusted to be one
 // path component: `basename /` prints `/`, and an empty result removes the segment. So each
@@ -52,15 +54,11 @@ const segmentCandidates = (before: string, after: string): string[] => {
   return [...candidates];
 };
 
-const unresolvedWriteTarget = (): Decision =>
-  deny(
-    'redirect-dynamic-target',
-    'Redirect or write target is unresolved. Use a literal absolute path or a known working directory.',
-  );
+const unresolvedWriteTarget = (template: string): Decision => dynamicTargetDenial(template);
 
-const ambiguousComponent = (): Decision =>
-  deny(
-    'redirect-dynamic-target',
+const ambiguousComponent = (template: string): Decision =>
+  dynamicTargetDenial(
+    template,
     'A path component of this write target mixes several guessed parts, so it could spell a protected name. Compute one value for the whole file name, or put a literal separator between the guessed parts.',
   );
 
@@ -104,6 +102,7 @@ const checkOccurrence = (
   parts: readonly string[],
   focus: number,
   cwd: string | null,
+  links: LinkContext,
 ): Decision | null => {
   for (const marked of fillings(parts, focus)) {
     const { before, after } = neighbours(marked, marked.indexOf(SEGMENT_PLACEHOLDER));
@@ -114,7 +113,10 @@ const checkOccurrence = (
         cwd,
       );
 
-      const decision = target === null ? unresolvedWriteTarget() : checkShellWritePath(target);
+      const decision =
+        target === null
+          ? unresolvedWriteTarget(parts.join(SEGMENT_PLACEHOLDER))
+          : checkShellWritePath(target, links);
 
       if (decision !== null) {
         return decision;
@@ -128,19 +130,23 @@ const checkOccurrence = (
 // A template has path text with SEGMENT_PLACEHOLDER where a guessed segment goes. Allow one
 // placeholder per path component, and check the path under every fill that could complete a
 // protected name, including an empty fill and a slash.
-const checkShellWriteTemplate = (template: string, cwd: string | null): Decision | null => {
+const checkShellWriteTemplate = (
+  template: string,
+  cwd: string | null,
+  links: LinkContext = EMPTY_LINKS,
+): Decision | null => {
   const parts = template.split(SEGMENT_PLACEHOLDER);
 
   if (parts.length - 1 > MAX_PLACEHOLDERS) {
-    return unresolvedWriteTarget();
+    return unresolvedWriteTarget(template);
   }
 
   if (template.split('/').some((component) => component.split(SEGMENT_PLACEHOLDER).length > 2)) {
-    return ambiguousComponent();
+    return ambiguousComponent(template);
   }
 
   for (let focus = 0; focus < parts.length - 1; focus += 1) {
-    const decision = checkOccurrence(parts, focus, cwd);
+    const decision = checkOccurrence(parts, focus, cwd, links);
 
     if (decision !== null) {
       return decision;

@@ -15,19 +15,45 @@ import { resolveShellPath } from '../lib/bash/cwd';
 import type { SafePathsConfig } from '../lib/config';
 import { type Decision, allow, deny } from '../lib/decision';
 import { resolveWritePath } from './path-protect';
+import { inTempRoots } from './write-scope';
+import {
+  belowHazard,
+  collectLinks,
+  EMPTY_LINKS,
+  throughAliases,
+  type LinkContext,
+} from './write/link-context';
 
 interface Issue {
   readonly kind: 'rm' | 'find -delete';
   readonly targets: readonly string[];
 }
 
-const safeTarget = (
-  target: string,
-  seg: ShellInvocation,
-  relative: readonly string[],
-  absolute: readonly string[],
-  home: string,
-): boolean => {
+interface Scope {
+  readonly relative: readonly string[];
+  readonly absolute: readonly string[];
+  readonly home: string;
+  readonly links: LinkContext;
+}
+
+// A temporary path below an archive, a copy tree, or an unknown link may lead out of /tmp, and a
+// link made earlier in the program leads where its target says.
+const escapesThroughLinks = (actual: string, seg: ShellInvocation, scope: Scope): boolean => {
+  const { relative, absolute, home, links } = scope;
+
+  return (
+    (inTempRoots(actual) && belowHazard(actual, links)) ||
+    throughAliases(actual, links).some(
+      (aliased) =>
+        !isSafePathTarget(aliased, [], absolute) &&
+        !isScopedWithinTree(aliased, seg.cwd, relative, home),
+    )
+  );
+};
+
+const safeTarget = (target: string, seg: ShellInvocation, scope: Scope): boolean => {
+  const { relative, absolute, home } = scope;
+
   if (
     seg.words.some(
       (word) => word.value === target && ['dynamic', 'background-pid'].includes(word.kind),
@@ -59,6 +85,10 @@ const safeTarget = (
     }
   }
 
+  if (escapesThroughLinks(actual, seg, scope)) {
+    return false;
+  }
+
   if (
     seg.cwd !== null &&
     !path.isAbsolute(target) &&
@@ -80,11 +110,7 @@ const safeTarget = (
   );
 };
 
-const analyzeRm = (
-  seg: ShellInvocation,
-  config: SafePathsConfig,
-  home: string,
-): readonly string[] => {
+const analyzeRm = (seg: ShellInvocation, scope: Scope): readonly string[] => {
   // `rm -- foo` ends flag parsing. Treat -- as flag-like and stop after it.
   let endOfFlags = false;
   const targets: string[] = [];
@@ -97,17 +123,10 @@ const analyzeRm = (
     }
   }
 
-  const extraRelative = config.relative ?? [];
-  const extraAbsolute = config.absolute ?? [];
-
-  return targets.filter((t) => !safeTarget(t, seg, extraRelative, extraAbsolute, home));
+  return targets.filter((t) => !safeTarget(t, seg, scope));
 };
 
-const analyzeFindDelete = (
-  seg: ShellInvocation,
-  config: SafePathsConfig,
-  home: string,
-): readonly string[] | null => {
+const analyzeFindDelete = (seg: ShellInvocation, scope: Scope): readonly string[] | null => {
   if (!seg.tokens.includes('-delete')) {
     return null;
   }
@@ -123,10 +142,8 @@ const analyzeFindDelete = (
   }
 
   const checked = paths.length === 0 ? ['.'] : paths;
-  const extraRelative = config.relative ?? [];
-  const extraAbsolute = config.absolute ?? [];
 
-  return checked.filter((p) => !safeTarget(p, seg, extraRelative, extraAbsolute, home));
+  return checked.filter((p) => !safeTarget(p, seg, scope));
 };
 
 // `home` is injectable for tests; the shell's own HOME is never trusted for this decision.
@@ -137,15 +154,22 @@ const bashScopedRm = (
 ): Decision => {
   const issues: Issue[] = [];
 
+  const scope: Scope = {
+    relative: config.relative ?? [],
+    absolute: config.absolute ?? [],
+    home,
+    links: program.invocations.length > 1 ? collectLinks(program) : EMPTY_LINKS,
+  };
+
   for (const seg of program.invocations) {
     if (seg.head === 'rm') {
-      const unsafe = analyzeRm(seg, config, home);
+      const unsafe = analyzeRm(seg, scope);
 
       if (unsafe.length > 0) {
         issues.push({ kind: 'rm', targets: unsafe });
       }
     } else if (seg.head === 'find') {
-      const unsafe = analyzeFindDelete(seg, config, home);
+      const unsafe = analyzeFindDelete(seg, scope);
 
       if (unsafe !== null && unsafe.length > 0) {
         issues.push({ kind: 'find -delete', targets: unsafe });

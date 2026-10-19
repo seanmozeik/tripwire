@@ -8,6 +8,7 @@ import { checkBulkCopySource } from './bulk-copy';
 import { pathProtect } from './path-protect';
 import { readProtect } from './read-protect';
 import { checkShellWritePath } from './shell-write';
+import { EMPTY_LINKS, type LinkContext } from './write/link-context';
 
 const isRsyncInlineOption = (value: string): boolean =>
   value.startsWith('--exclude=') ||
@@ -86,7 +87,7 @@ const transferOperands = (command: ShellInvocation): TransferOperands | null => 
   return optionValue ? null : { operands, listFiles };
 };
 
-const fileTransfer = (command: ShellInvocation): Decision => {
+const fileTransfer = (command: ShellInvocation, links: LinkContext = EMPTY_LINKS): Decision => {
   const parsed = transferOperands(command);
 
   if (
@@ -108,6 +109,7 @@ const fileTransfer = (command: ShellInvocation): Decision => {
       operands.at(-1),
       command.cwd,
       command.home,
+      links,
     ),
   ];
 
@@ -133,6 +135,7 @@ const transferDecision = (
   destination: string | undefined,
   cwd: string | null,
   home?: string,
+  links: LinkContext = EMPTY_LINKS,
 ): Decision => {
   const operands = destination === undefined ? sources : [...sources, destination];
 
@@ -189,7 +192,7 @@ const transferDecision = (
     }
   }
 
-  const protectedTarget = checkShellWritePath(target);
+  const protectedTarget = checkShellWritePath(target, links);
 
   return merge(protectedTarget === null ? decisions : [...decisions, protectedTarget]);
 };

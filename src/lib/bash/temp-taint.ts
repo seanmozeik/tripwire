@@ -58,6 +58,10 @@ const REPLACING_HEADS: ReadonlySet<string> = new Set([
   '7za',
   '7zr',
   'jar',
+  'mkfifo',
+  'mknod',
+  'hdiutil',
+  'mount',
   'source',
   '.',
 ]);
@@ -137,8 +141,14 @@ const tempHazardOf = (invocation: ShellInvocation): 'replace' | 'link' | null =>
     return isHarmlessMove(invocation) ? null : 'replace';
   }
 
-  if (REPLACING_HEADS.has(head)) {
+  if (REPLACING_HEADS.has(head) || head.startsWith('mount_')) {
     return 'replace';
+  }
+
+  if (head === 'zip') {
+    return invocation.flags.some((flag) => /^-[A-Za-z]*y|^--symlinks/u.test(flag))
+      ? 'replace'
+      : null;
   }
 
   if (head === 'cp') {
