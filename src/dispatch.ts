@@ -49,6 +49,7 @@ import { lazyCode } from './rules/lazy-code';
 import { pathProtect } from './rules/path-protect';
 import { postSecretScrub } from './rules/post-secret-scrub';
 import { readProtect } from './rules/read-protect';
+import { bashReadProtect } from './rules/shell-read';
 import { toolPolicy } from './rules/tool-policy';
 
 const readStdin = async (): Promise<string> => {
@@ -279,6 +280,7 @@ const collectBashRules = (
     shellRule('bash-git', () => bashGit(program, config.git, config.ruleActions)),
     shellRule('bash-scoped-rm', () => bashScopedRm(program, config.safePaths)),
     shellRule('bash-redirect', () => bashRedirect(program)),
+    shellRule('bash-read-protect', () => bashReadProtect(program)),
     shellRule('bash-network-install', () => bashNetworkInstall(program)),
     shellRule('bash-tar-explosion', () => bashTarExplosion(program)),
     shellRule('tool-policy', () => toolPolicy(program, config.toolPolicies)),
