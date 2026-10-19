@@ -109,7 +109,7 @@ bunTest.describe('wrapper heads', () => {
       'ssh-agent ls',
       'cmake -E env A=1 ls',
       'cmake -E echo hello',
-      'sops exec-env secrets.env "ls"',
+      'sops exec-env app.enc.env "ls"',
       'ifne ls',
       'numactl -N 0 ls',
       'faketime "2020-01-01" ls',
