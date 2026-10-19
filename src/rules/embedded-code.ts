@@ -13,8 +13,10 @@ import { allow, deny, merge, type Decision } from '../lib/decision';
 import { STARTUP_VARIABLES } from '../lib/interpreter-startup';
 import { applyShellBypass } from './bash-bypass';
 import { transferDecision } from './file-transfer';
+import { listProtect } from './list-protect';
 import { pathProtect } from './path-protect';
 import { readProtect } from './read-protect';
+import { setsTemporaryDirectory } from './temp-environment';
 
 interface CodePolicy {
   readonly safePaths: SafePathsConfig;
@@ -93,10 +95,6 @@ const readOnlyStartupCommand = (command: ShellProgram['invocations'][number]): b
     }
   }
 };
-
-// Python's tempfile module follows these variables. The analyzer models the system
-// temporary directory, so a command that sets one cannot be inspected.
-const TEMP_DIRECTORY_VARIABLES = new Set(['TMPDIR', 'TMP', 'TEMP']);
 
 const checkedStartupContextChanged = (program: ShellProgram): boolean => {
   if (
@@ -284,6 +282,22 @@ const localModuleDecision = (target: string, reviewed: readonly string[]): Decis
   }
 };
 
+const pathDecision = (
+  operation: Extract<CodeOperation, { path: string }>,
+  target: string,
+  cwd: string | null,
+): Decision => {
+  if (operation.kind !== 'read') {
+    return pathProtect({ file_path: target, content: '' });
+  }
+
+  const read = readProtect({ file_path: target });
+
+  return operation.listing === undefined
+    ? read
+    : merge([listProtect(target, operation.listing, cwd), read]);
+};
+
 const operationDecision = (operation: CodeOperation, originalPolicy: CodePolicy): Decision => {
   const policy = { ...originalPolicy, cwd: operation.cwd };
 
@@ -354,9 +368,7 @@ const operationDecision = (operation: CodeOperation, originalPolicy: CodePolicy)
     );
   }
 
-  return operation.kind === 'read'
-    ? readProtect({ file_path: target })
-    : pathProtect({ file_path: target, content: '' });
+  return pathDecision(operation, target, policy.cwd);
 };
 
 const inspectCode = (
@@ -411,7 +423,7 @@ const embeddedCode = (program: ShellProgram, policy: CodePolicy): Decision => {
       if (
         input.language === 'python' &&
         /\btempfile\b/u.test(input.source) &&
-        program.environmentAssignments?.some((name) => TEMP_DIRECTORY_VARIABLES.has(name)) === true
+        setsTemporaryDirectory(program, input.source)
       ) {
         return codeDeny(
           'tempfile follows TMPDIR, TMP, and TEMP, which this command sets, so its directory is not verified.',

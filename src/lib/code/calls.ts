@@ -149,6 +149,32 @@ const pathEffect = (
   return null;
 };
 
+const listPath = (
+  directory: string,
+  member: string,
+  args: readonly Value[],
+  context: CallContext,
+): Value => {
+  if (args.length !== (member === 'iterdir' ? 0 : 1)) {
+    return failInspection('Directory listing options are not inspected.');
+  }
+
+  const [first] = args;
+  const pattern = first === undefined ? undefined : valueString(first);
+
+  recordOperation(context, {
+    kind: 'read',
+    path: directory,
+    range: context.range,
+    listing: {
+      recursive: member === 'rglob' || pattern?.includes('**') === true,
+      pattern: pattern === undefined ? undefined : path.posix.join(directory, pattern),
+    },
+  });
+
+  return data;
+};
+
 const pathCall = (
   receiver: Extract<Value, { kind: 'path' | 'file' }>,
   member: string,
@@ -162,17 +188,7 @@ const pathCall = (
   }
 
   if (receiver.kind === 'path' && ['glob', 'rglob', 'iterdir'].includes(member)) {
-    if (args.length !== (member === 'iterdir' ? 0 : 1)) {
-      return failInspection('Directory listing options are not inspected.');
-    }
-
-    if (args[0] !== undefined) {
-      valueString(args[0]);
-    }
-
-    recordOperation(context, { kind: 'read', path: receiver.path, range: context.range });
-
-    return data;
+    return listPath(receiver.path, member, args, context);
   }
 
   if (receiver.kind === 'file' && member === 'close' && args.length === 0) {
@@ -656,12 +672,9 @@ const transferCommand = (name: string): 'mv' | 'cp' =>
 const transferCall = (name: string, args: readonly Value[], context: CallContext): Value | null => {
   if (
     [
-      'fs.readdirSync',
       'fs.statSync',
       'fs.lstatSync',
       'fs.existsSync',
-      'os.listdir',
-      'os.walk',
       'os.path.exists',
       'os.path.isfile',
       'os.path.isdir',
@@ -672,6 +685,18 @@ const transferCall = (name: string, args: readonly Value[], context: CallContext
   ) {
     requireData(args.slice(1));
     recordOperation(context, { kind: 'read', path: valueString(args[0]), range: context.range });
+
+    return data;
+  }
+
+  if (['fs.readdirSync', 'os.listdir', 'os.walk'].includes(name)) {
+    requireData(args.slice(1));
+    recordOperation(context, {
+      kind: 'read',
+      path: valueString(args[0]),
+      range: context.range,
+      listing: { recursive: name === 'os.walk' || args.length > 1 },
+    });
 
     return data;
   }

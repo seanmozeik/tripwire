@@ -1,4 +1,6 @@
 import { data, requireData, text } from './data';
+import { isBenignEnvironmentName } from './environment-names';
+import { infiniteCall } from './infinite';
 import { failInspection } from './syntax';
 import { transpiler, transpile } from './transpiler';
 import type { Value } from './types';
@@ -409,19 +411,16 @@ const introspectionCall = (name: string, args: readonly Value[]): Value | null =
 const isPureCall = (name: string): boolean =>
   pureCalls.has(name) || conversions.has(name) || builtinExceptions.has(name);
 
-const CREDENTIAL_NAME =
-  /key|token|secret|passw|credential|auth|cookie|session|private|bearer|cert|signature|dsn|jwt|oauth|cred|salt/iu;
-
-// Presence checks and non-secret values only. A computed name or a credential-like name
-// could print a secret, so neither is inspected.
+// Only names on the shared allowlist are read. A computed name or any other name could print
+// a secret, so neither is inspected.
 const environmentName = (name: Value | undefined): void => {
   if (name?.kind !== 'string') {
     return failInspection('Environment reads need a literal variable name.');
   }
 
-  if (CREDENTIAL_NAME.test(name.value)) {
+  if (!isBenignEnvironmentName(name.value)) {
     return failInspection(
-      `Environment variable ${JSON.stringify(name.value)} may hold a credential; its value is not inspected.`,
+      `Environment variable ${JSON.stringify(name.value)} is not on the list of ordinary settings; its value is not inspected.`,
     );
   }
 };
@@ -490,6 +489,12 @@ const objectCall = (name: string, args: readonly Value[]): Value | null => {
 const builtinCall = (name: string, args: readonly Value[]): Value | null => {
   if (name === 'Bun.Transpiler') {
     return transpiler(args);
+  }
+
+  const infinite = infiniteCall(name, args);
+
+  if (infinite !== null) {
+    return infinite;
   }
 
   const object = objectCall(name, args);

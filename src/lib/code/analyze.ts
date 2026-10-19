@@ -80,6 +80,8 @@ class CodeAnalyzer {
   #globals = new Set<string>();
   readonly #module: Scope;
   readonly #active = new Set<string>();
+  // Active calls that a repeat call stopped at. Their body runs once more under joined state.
+  readonly #recursed = new Set<string>();
   readonly #argv: Value;
   #cwd: string | null;
   readonly #startCwd: string | null;
@@ -1395,7 +1397,11 @@ class CodeAnalyzer {
     const key = recursionKey(fn.body, fn.scope, args, this.#cwd);
 
     if (this.#language === 'python' && this.#active.has(key)) {
-      // Identical arguments and state repeat an active call that is already inspected.
+      // Identical arguments and state repeat an active call that is already inspected. The
+      // active call inspects its body again under joined state, because the repeat can run
+      // between the body's own writes and reads.
+      this.#recursed.add(key);
+
       return data;
     }
 
@@ -1431,12 +1437,28 @@ class CodeAnalyzer {
         return repeated ? this.#repeat(fn.body, () => this.#eval(fn.body)) : this.#eval(fn.body);
       }
 
-      if (repeated) {
+      const entry = this.#snapshot();
+
+      const pass = (): void => {
+        if (repeated) {
+          this.#repeat(fn.body, () => {
+            this.#statement(fn.body);
+          });
+        } else {
+          this.#statement(fn.body);
+        }
+      };
+
+      pass();
+
+      if (this.#recursed.has(key)) {
+        // A nested call with this key ran after part of the body, so it saw state that the
+        // body had already changed. Join every changed binding, then inspect the body again.
+        this.#join([entry, this.#snapshot()]);
         this.#repeat(fn.body, () => {
           this.#statement(fn.body);
         });
-      } else {
-        this.#statement(fn.body);
+        this.#join([entry, this.#snapshot()]);
       }
 
       this.#join([...this.#returnStates, this.#snapshot()]);
@@ -1457,6 +1479,7 @@ class CodeAnalyzer {
       this.#nonlocals = nonlocals;
       this.#globals = globals;
       this.#active.delete(key);
+      this.#recursed.delete(key);
       this.#returnStates = returnStates;
       this.#depth -= 1;
     }

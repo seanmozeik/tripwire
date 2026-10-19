@@ -2,6 +2,7 @@ import { resolveShellPath } from '../lib/bash/cwd';
 import { SEGMENT_PLACEHOLDER } from '../lib/bash/values';
 import { deny, type Decision } from '../lib/decision';
 import { classifyProtectedPath, type ProtectedPathSpec } from './path-protect';
+import { sensitiveWriteSpecs } from './sensitive-writes';
 
 const PROTECTED_TARGET_RE: readonly ProtectedPathSpec[] = [
   {
@@ -43,7 +44,10 @@ const PROTECTED_TARGET_RE: readonly ProtectedPathSpec[] = [
 ];
 
 const checkShellWritePath = (target: string): Decision | null => {
-  const protection = classifyProtectedPath(target, 'write', PROTECTED_TARGET_RE);
+  const protection = classifyProtectedPath(target, 'write', [
+    ...PROTECTED_TARGET_RE,
+    ...sensitiveWriteSpecs('redirect-'),
+  ]);
 
   if (protection !== null) {
     return deny(protection.rule, protection.message);

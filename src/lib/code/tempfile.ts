@@ -1,17 +1,26 @@
 import type { CallSignature } from './arguments';
 import { TEMP_DIRECTORY } from './builtins';
-import { data, requireData } from './data';
+import { data } from './data';
 import { recordOperation, type OperationContext } from './operations';
 import { failInspection } from './syntax';
 import type { Value } from './types';
 
-const inert = (value: Value): void => {
-  requireData([value]);
+// Prefix and suffix are joined to the entry name with no separator check at runtime, so a
+// slash or ".." would leave the temporary directory. Only a literal that cannot do that
+// is accepted; anything computed is refused.
+const affix = (value: Value): void => {
+  if (
+    value.kind !== 'string' ||
+    value.value.length > 128 ||
+    /[/\\\0]/u.test(value.value) ||
+    value.value.includes('..')
+  ) {
+    return failInspection('Temporary names accept a literal prefix or suffix without separators.');
+  }
 };
 
-// "dir" would pick another parent directory, so it is not accepted. Prefix and
-// suffix only name the created entry inside the temporary directory.
-const tempOptions: CallSignature = { parameters: [], options: { prefix: inert, suffix: inert } };
+// "dir" would pick another parent directory, so it is not accepted.
+const tempOptions: CallSignature = { parameters: [], options: { prefix: affix, suffix: affix } };
 
 const tempfileSignatures: Readonly<Record<string, CallSignature>> = {
   'tempfile.mkdtemp': tempOptions,

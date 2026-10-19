@@ -15,6 +15,8 @@ type CodeEffect =
       readonly kind: 'read' | 'write' | 'delete' | 'truncate' | 'json-module' | 'local-module';
       readonly path: string;
       readonly range: CodeRange;
+      /** A directory listing or glob: the names it returns can reveal credential files. */
+      readonly listing?: { readonly recursive: boolean; readonly pattern?: string | undefined };
     }
   | {
       /** A bare `require` specifier for package JSON, resolved from the interpreter cwd. */
@@ -85,6 +87,7 @@ type Value =
   | { readonly kind: 'opaque-path' }
   | { readonly kind: 'image'; readonly path: string }
   | { readonly kind: 'counter' }
+  | { readonly kind: 'infinite' }
   | { readonly kind: 'hash' }
   | { readonly kind: 'bun-file'; readonly path: string }
   | { readonly kind: 'data' }
