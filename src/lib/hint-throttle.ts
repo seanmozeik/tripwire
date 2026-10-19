@@ -13,6 +13,7 @@ const THROTTLED_HINT_RULES: ReadonlySet<string> = new Set([
   'consider-dust',
   'consider-bun-info',
   'rg-r-is-replace',
+  'reviewed-module-unpinned',
 ]);
 
 const HINT_TTL_MS = 6 * 60 * 60 * 1000;

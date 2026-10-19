@@ -110,6 +110,7 @@ bunTest.describe('hint throttle', () => {
           'consider-duf',
           'consider-procs',
           'consider-rg',
+          'reviewed-module-unpinned',
           'rg-r-is-replace',
         ].toSorted(),
       );

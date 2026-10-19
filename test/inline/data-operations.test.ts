@@ -20,7 +20,7 @@ const javascript = [
   'const fs=require("fs"); console.log(fs.readdirSync("src").length)',
   'const p=JSON.parse("{}"); for(const [k,v] of Object.entries(p.scripts)) { console.log(k,v) }',
   'try { console.log(1) } catch(e) { console.log(e) }',
-  'console.log(Object.keys(process.env))',
+  'console.log(process.env.HOME, "USER" in process.env)',
   'console.log(require("crypto").createHash("sha256").update("example").digest("hex"))',
   `const x=1; console.log(\`example \${x}\`, x ? 1 : 2, !x, -x, typeof x, /x/g)`,
   'const x=[1]; console.log([...x]); const y={a:1}; console.log({...y})',

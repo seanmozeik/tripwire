@@ -37,7 +37,6 @@ const isData = (value: Value): boolean => {
           'builtin',
           'path',
           'opaque-path',
-          'environment',
         ]).has(current.kind)
       ) {
         return false;

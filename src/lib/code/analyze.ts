@@ -5,7 +5,7 @@ import type { SyntaxNode } from '@lezer/common';
 
 import { callArguments, type CallArguments } from './arguments';
 import { bindPattern } from './bindings';
-import { builtinExceptions, isBuiltinException, TEMP_DIRECTORY } from './builtins';
+import { builtinExceptions, environmentName, isBuiltinException, TEMP_DIRECTORY } from './builtins';
 import { resolveCall } from './calls';
 import { defineClass, invokeContract } from './class-contracts';
 import { inspectComprehension } from './comprehensions';
@@ -63,6 +63,24 @@ const isEnvironmentMembership = (container: Value, operator: string): boolean =>
   container.kind === 'symbol' &&
   container.name === 'os.environ' &&
   ['in', 'not'].includes(operator);
+
+// Membership tests read only whether a name is set, never its value. A JavaScript environment
+// object is judged by name, so only an accepted literal name may be tested.
+const environmentMembership = (key: Value, container: Value, operator: string): Value | null => {
+  if (isEnvironmentMembership(container, operator)) {
+    requireData([key]);
+
+    return data;
+  }
+
+  if (container.kind === 'environment' && operator === 'in') {
+    environmentName(key);
+
+    return data;
+  }
+
+  return null;
+};
 
 class CodeAnalyzer {
   readonly operations: CodeOperation[] = [];
@@ -171,7 +189,10 @@ class CodeAnalyzer {
       ['ExpressionStatement'],
       (_node, parts) => {
         for (const part of parts) {
-          this.#eval(part);
+          // A bare statement can be the printed result (`-p`), so the whole object must not appear.
+          if (this.#eval(part).kind === 'environment') {
+            failInspection('The whole environment object is not inspected. Read named variables.');
+          }
         }
       },
     ],
@@ -1171,11 +1192,10 @@ class CodeAnalyzer {
       this.#join([before, this.#snapshot()]);
     }
 
-    // Membership tests read only whether a name is set, never its value.
-    if (isEnvironmentMembership(b, operator)) {
-      requireData([a]);
+    const membership = environmentMembership(a, b, operator);
 
-      return data;
+    if (membership !== null) {
+      return membership;
     }
 
     if (a.kind === 'string' && b.kind === 'string' && operator === '+') {

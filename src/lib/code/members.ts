@@ -116,7 +116,7 @@ const namedMember = (value: Value, member: string, language: CodeLanguage): Valu
   if (value.kind === 'symbol') {
     const name = `${value.name}.${member}`;
 
-    if (name === 'process.env') {
+    if (name === 'process.env' || name === 'Bun.env') {
       return { kind: 'environment' };
     }
 
