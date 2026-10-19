@@ -1,5 +1,6 @@
 import type { ShellProgram } from '../lib/bash';
 import { type Decision, allow } from '../lib/decision';
+import { sensitiveWriteRuleNames } from './sensitive-writes';
 
 const NON_BYPASSABLE_RULES: ReadonlySet<string> = new Set([
   'unsupported-shell-structure',
@@ -48,6 +49,15 @@ const NON_BYPASSABLE_RULES: ReadonlySet<string> = new Set([
   'git-update-ref',
   'git-reflog-expire',
   'git-symbolic-ref-write',
+  // Protected-path, mode, raw-write, and read rules guard files that a reason string cannot unlock.
+  'chmod-unsafe',
+  'bash-read-protect',
+  'dd-unsafe-target',
+  'bulk-copy-credentials',
+  'redirect-dynamic-protected-target',
+  'redirect-ssh',
+  'ssh-dir',
+  ...sensitiveWriteRuleNames(),
 ]);
 
 const applyShellBypass = (program: ShellProgram, decision: Decision): Decision => {

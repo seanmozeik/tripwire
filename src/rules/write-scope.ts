@@ -53,4 +53,4 @@ const inWriteScope = (physicalPath: string, cwd: string | null, home?: string): 
   return inTempRoots(physicalPath) || (root !== null && within(root, physicalPath));
 };
 
-export { inTempRoots, inWriteScope, projectRoot, within };
+export { inTempRoots, inWriteScope, physicalTempRoots, projectRoot, within };

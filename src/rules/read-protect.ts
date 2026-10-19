@@ -94,6 +94,63 @@ const PROTECTIONS: readonly ReadProtection[] = [
     message: 'Refuse to read a kubeconfig (cluster credentials).',
   },
   {
+    rule: 'read-gh-hosts',
+    label: 'GitHub CLI hosts file',
+    pattern: new RegExp(String.raw`(?<prefix>^|/)\.config/gh/hosts\.ya?ml${BACKUP}$`, 'iu'),
+    message: 'Refuse to read ~/.config/gh/hosts.yml (GitHub tokens).',
+  },
+  {
+    rule: 'read-gnupg',
+    label: '~/.gnupg directory file',
+    pattern: /(?<prefix>^|\/)\.gnupg\//iu,
+    message: 'Refuse to read files inside ~/.gnupg/ (private keys and trust data).',
+  },
+  {
+    rule: 'read-my-cnf',
+    label: '.my.cnf file',
+    pattern: new RegExp(String.raw`(?<prefix>^|/)\.my\.cnf${BACKUP}$`, 'iu'),
+    message: 'Refuse to read ~/.my.cnf (database passwords).',
+  },
+  {
+    rule: 'read-pypirc',
+    label: '.pypirc file',
+    pattern: new RegExp(String.raw`(?<prefix>^|/)\.pypirc${BACKUP}$`, 'iu'),
+    message: 'Refuse to read ~/.pypirc (package index tokens).',
+  },
+  {
+    rule: 'read-shell-history',
+    label: 'shell history file',
+    pattern:
+      /(?<prefix>^|\/)(?:\.(?:bash|zsh|sh|python|psql|mysql|sqlite|node_repl)_history|\.zhistory|nushell\/history\.(?:txt|sqlite3)(?:-shm|-wal)?)$/iu,
+    message: 'Shell history holds pasted secrets and tokens. Refuse to read it.',
+  },
+  {
+    rule: 'read-keychains',
+    label: 'macOS keychain file',
+    pattern: /(?<prefix>^|\/)Library\/Keychains\//iu,
+    message: 'Refuse to read macOS keychain files.',
+  },
+  {
+    rule: 'read-terraform-state',
+    label: 'Terraform state or variable file',
+    pattern:
+      /(?<prefix>^|\/)(?:terraform\.tfstate[^/]*|[^/]*\.tfstate|[^/]*\.tfvars(?:\.json)?)$/iu,
+    message: 'Terraform state and variable files hold secrets in plain text. Refuse to read them.',
+  },
+  {
+    rule: 'read-service-account',
+    label: 'cloud service-account key',
+    pattern:
+      /(?<prefix>^|\/)(?:service[-_]?account[^/]*\.json|[^/]*firebase-adminsdk[^/]*\.json)$/iu,
+    message: 'Refuse to read a cloud service-account key file.',
+  },
+  {
+    rule: 'read-rails-credentials',
+    label: 'Rails credentials file',
+    pattern: /(?<prefix>^|\/)config\/(?:credentials(?:\/[^/]+)?\.yml\.enc|master\.key)$/iu,
+    message: 'Refuse to read Rails encrypted credentials or the master key.',
+  },
+  {
     rule: 'read-credentials',
     label: 'credentials file',
     pattern: new RegExp(
@@ -190,6 +247,9 @@ const NEVER_ALLOWED_RULES: ReadonlySet<string> = new Set([
   'read-aws-credentials',
   'read-git-credentials',
   'read-netrc',
+  'read-gnupg',
+  'read-keychains',
+  'read-shell-history',
 ]);
 
 const NEVER_ALLOWED_DIRECTORY = /(?:^|\/)\.(?:ssh|aws|gnupg)(?:\/|$)/iu;

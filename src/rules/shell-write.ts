@@ -3,6 +3,7 @@ import { resolvePhysicalPath } from '../lib/path-physical';
 import { classifyProtectedPath, pathProtect, type ProtectedPathSpec } from './path-protect';
 import { sensitiveWriteSpecs } from './sensitive-writes';
 import { inTempRoots } from './write-scope';
+import { belowHazard, EMPTY_LINKS, throughAliases, type LinkContext } from './write/link-context';
 
 const PROTECTED_TARGET_RE: readonly ProtectedPathSpec[] = [
   {
@@ -43,7 +44,7 @@ const PROTECTED_TARGET_RE: readonly ProtectedPathSpec[] = [
   },
 ];
 
-const checkShellWritePath = (target: string): Decision | null => {
+const checkResolvedWritePath = (target: string, untrustedTemp: boolean): Decision | null => {
   const protection = classifyProtectedPath(target, 'write', [
     ...PROTECTED_TARGET_RE,
     ...sensitiveWriteSpecs('redirect-'),
@@ -54,14 +55,30 @@ const checkShellWritePath = (target: string): Decision | null => {
   }
 
   // The shared write set also covers names that only the Write and Edit tools listed before.
-  // Scratch files in a temporary tree keep the shell's narrower list, as before.
-  if (inTempRoots(resolvePhysicalPath(target, null) ?? target)) {
+  // Scratch files in a temporary tree keep the shell's narrower list, as before. A path below a
+  // directory that took in an archive or a link is not known to stay in the temporary tree.
+  if (!untrustedTemp && inTempRoots(resolvePhysicalPath(target, null) ?? target)) {
     return null;
   }
 
   const shared = pathProtect({ file_path: target, content: '' });
 
   return shared.kind === 'allow' ? null : shared;
+};
+
+// `links` carries the links and unknown-content copies that earlier commands of the program make.
+const checkShellWritePath = (target: string, links: LinkContext = EMPTY_LINKS): Decision | null => {
+  const untrusted = belowHazard(target, links);
+
+  for (const candidate of [target, ...throughAliases(target, links, ['link'])]) {
+    const decision = checkResolvedWritePath(candidate, untrusted);
+
+    if (decision !== null) {
+      return decision;
+    }
+  }
+
+  return null;
 };
 
 export { checkShellWritePath };

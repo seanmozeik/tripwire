@@ -307,13 +307,31 @@ const SPECS: readonly Spec[] = [
   {
     rule: 'diskutil-destructive',
     action: 'deny',
-    message: 'diskutil eraseDisk / reformat / partitionDisk wipes disks. Refuse.',
+    message: 'diskutil erase, reformat, partition, and APFS delete commands wipe disks. Refuse.',
+    match: (seg) => {
+      const [, verb = '', sub = ''] = seg.tokens.map((token) => token.toLowerCase());
+
+      return (
+        seg.head === 'diskutil' &&
+        (/^(?:erase|partition|reformat|secureerase|zerodisk|randomdisk|repartition|splitpartition|mergepartitions|resizevolume)/u.test(
+          verb,
+        ) ||
+          (['apfs', 'corestorage', 'cs'].includes(verb) && /^(?:delete|erase|resize)/u.test(sub)))
+      );
+    },
+  },
+  {
+    rule: 'mkfs',
+    action: 'deny',
+    message:
+      'newfs, fdisk, gpt, hdiutil erasevolume, and asr restore rewrite disks or volumes. Refuse.',
     match: (seg) =>
-      seg.head === 'diskutil' &&
-      typeof seg.tokens[1] === 'string' &&
-      ['eraseDisk', 'reformat', 'partitionDisk', 'eraseVolume', 'secureErase'].includes(
-        seg.tokens[1],
-      ),
+      /^newfs(?:_[a-z0-9]+)?$/u.test(seg.head) ||
+      ['fdisk', 'gpt', 'sgdisk', 'parted', 'wipefs'].includes(seg.head) ||
+      (seg.head === 'hdiutil' &&
+        seg.tokens.slice(1).some((token) => /^(?:erasevolume|erasedisk)$/iu.test(token))) ||
+      (seg.head === 'asr' &&
+        seg.tokens.slice(1).some((token) => /^(?:restore|erase|partition)$/iu.test(token))),
   },
   {
     rule: 'tmutil-destructive',

@@ -43,9 +43,32 @@ const HOME_FAMILIES: readonly Family[] = [
   },
   {
     rule: 'tool-config-file',
-    below: String.raw`\.(?:gitconfig|npmrc|netrc)$`,
+    below: String.raw`(?:\.(?:gitconfig|npmrc|netrc|pypirc|inputrc|vimrc|tmux\.conf|hushlogin|bunfig\.toml|yarnrc(?:\.yml)?|my\.cnf)|\.docker/config\.json|\.kube/config|\.cargo/config(?:\.toml)?|\.config/zed/settings\.json)$`,
     message:
       'This file sets hooks, registries, or credentials for every project. Refuse to write it directly. Show the proposed lines to the user, or use the owning tool when a policy allows it.',
+  },
+  {
+    rule: 'shell-config-dir',
+    below: String.raw`\.config/(?:fish|nushell|nu)(?:/|$)`,
+    message:
+      'Fish and Nushell configuration runs in every new shell, so a write there persists code. Refuse. Show the proposed lines to the user and let them edit the file.',
+  },
+  {
+    rule: 'agent-hook-config',
+    below: String.raw`(?:\.claude/(?:settings[^/]*\.json|CLAUDE\.md|hooks(?:/|$))|\.codex/(?:hooks\.json|config\.toml)|\.cdx/(?:.*/)?hooks\.json|\.cursor/hooks\.json|\.pi/agent/(?:.*/)?tripwire[^/]*|\.config/tripwire(?:/|$))`,
+    message:
+      'Agent settings, hooks, and the Tripwire configuration decide which safety hooks run. Refuse to write them. Show the proposed change to the user and let them edit the file.',
+  },
+  {
+    rule: 'user-bin',
+    below: String.raw`(?:bin|\.local/bin)/`,
+    message:
+      'Programs in ~/bin and ~/.local/bin run when the user types their name. Refuse to write there. Show the proposed install command to the user.',
+  },
+  {
+    rule: 'preferences-plist',
+    below: String.raw`Library/Preferences/[^/]+\.plist$`,
+    message: 'Application preference files change how apps behave. Refuse to write one.',
   },
   {
     rule: 'credentials-dir',
@@ -71,6 +94,12 @@ const ANYWHERE: readonly ProtectedPathSpec[] = [
     pattern: /(?<prefix>^|\/)\.git\/(?:modules\/.+\/)?(?:hooks\/|config$)/u,
     message:
       'Git hooks and .git/config run commands on later Git operations. Refuse to write them. Use `git config` where the Git rules allow it, or ask the user to add the hook.',
+  },
+  {
+    rule: 'agent-hook-config',
+    pattern: /(?<prefix>^|\/)\.claude\/(?:settings[^/]*\.json$|hooks\/)/u,
+    message:
+      'Agent settings and hooks decide which safety hooks run. Refuse to write them. Show the proposed change to the user and let them edit the file.',
   },
   {
     rule: 'mise-config',
@@ -111,4 +140,8 @@ const sensitiveWriteSpecs = (rulePrefix: string): readonly ProtectedPathSpec[] =
   return [...anchored, ...anywhere];
 };
 
-export { homeDirectories, sensitiveWriteSpecs };
+/** Every rule name the shared write set can produce, with and without the shell prefix. */
+const sensitiveWriteRuleNames = (): readonly string[] =>
+  [...HOME_FAMILIES, ...ANYWHERE].flatMap((entry) => [entry.rule, `redirect-${entry.rule}`]);
+
+export { homeDirectories, sensitiveWriteRuleNames, sensitiveWriteSpecs };

@@ -33,7 +33,13 @@ const denied = (command: string, cwd?: string): void => {
   if (!TRANSFER.test(command)) {
     bunTest
       .expect(
-        ['bash-read-protect', 'read-env', 'read-secrets-file', 'bulk-copy-credentials'],
+        [
+          'bash-read-protect',
+          'read-env',
+          'read-secrets-file',
+          'bulk-copy-credentials',
+          'redirect-ssh',
+        ],
         command,
       )
       .toContain(decision.rule);
