@@ -110,9 +110,37 @@ const benign = (name: string, text: () => string): void => {
   });
 };
 
+// Betterleaks has its own randomness-sensitive floors. A control only tests the allowlist when the
+// stock rule set flags the draw, so draw until it does.
+const baselineDirectory = mkdtempSync(path.join(tmpdir(), 'tripwire-baseline-'));
+const baselineConfig = path.join(baselineDirectory, 'baseline.toml');
+await Bun.write(baselineConfig, '[extend]\nuseDefault = true\n');
+
+bunTest.afterAll(() => {
+  rmSync(baselineDirectory, { recursive: true, force: true });
+});
+
+const flaggedByStockRules = (text: string): boolean => {
+  const result = scanAndRedact(text, { ...scannerConfig, configPath: baselineConfig });
+
+  return result.ok && !('skipped' in result) && result.hits.length > 0;
+};
+
+const drawFlagged = (text: () => string): string => {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const candidate = text();
+
+    if (flaggedByStockRules(candidate)) {
+      return candidate;
+    }
+  }
+
+  throw new Error('no draw was flagged by the stock rules');
+};
+
 const blocked = (name: string, text: () => string, rule?: string): void => {
   bunTest.test.skipIf(skip)(`still blocks ${name}`, () => {
-    const found = hits(text());
+    const found = hits(drawFlagged(text));
     bunTest.expect(found.length).toBeGreaterThan(0);
 
     if (rule !== undefined) {

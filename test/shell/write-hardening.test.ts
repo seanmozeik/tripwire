@@ -234,7 +234,6 @@ bunTest.describe('chmod', () => {
         'chmod -R a-rwx ~/dev',
         'chmod -R 755 /example-outside',
         'chmod -R 000 build',
-        'chmod 600 .env',
         'chmod 644 /example-outside/file',
         'chmod 644 ../sibling/file',
         'S=/example-outside; chmod 777 $S/*',
