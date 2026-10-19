@@ -222,12 +222,24 @@ const splitWord = (value: string, origin: ShellWord): ShellWord => ({
   quoted: true,
 });
 
-const ASSIGNMENT_VALUE = /^(?<name>[A-Za-z_][A-Za-z0-9_]*)=/u;
-const ASSIGNMENT_SOURCE = /^['"]?(?<name>[A-Za-z_][A-Za-z0-9_]*)=/u;
+const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 
-const assignmentName = (word: ShellWord): string | undefined =>
-  ASSIGNMENT_VALUE.exec(word.value)?.groups?.['name'] ??
-  ASSIGNMENT_SOURCE.exec(word.source)?.groups?.['name'];
+// `env` treats every argument that contains `=` before the command as an
+// assignment, whatever the text before the `=` looks like: `env 'A B=1' cmd`
+// runs `cmd`. The name is empty when the word is computed or not a valid
+// variable name, so the caller skips the binding but still skips the word.
+const assignmentName = (word: ShellWord): string | undefined => {
+  const text = word.kind === 'literal' ? word.value : word.source.replace(/^['"]/u, '');
+  const equals = text.indexOf('=');
+
+  if (equals === -1) {
+    return undefined;
+  }
+
+  const name = text.slice(0, equals);
+
+  return IDENTIFIER.test(name) ? name : '';
+};
 
 interface ParseState {
   words: ShellWord[];
@@ -430,7 +442,10 @@ const parseEnvCommand = (
       break;
     }
 
-    state.effects.push({ kind: 'assign', name, word });
+    if (name !== '') {
+      state.effects.push({ kind: 'assign', name, word });
+    }
+
     state.index += 1;
   }
 

@@ -5,6 +5,7 @@ import { ExecutionCarriers } from './carriers';
 import { resolveDirectory } from './cwd';
 import { parseEnvCommand, type EnvCommand } from './env-command';
 import type { ExecutionContext, ExecutionHost } from './execution-types';
+import { inspectLauncher } from './launchers/handlers';
 import { parseParallel } from './parallel';
 import { PipelineInputInspector } from './pipeline-inputs';
 import {
@@ -256,7 +257,8 @@ class ExecutionInspector {
         return true;
       }
 
-      case 'xargs': {
+      case 'xargs':
+      case 'gxargs': {
         this.#inspectXargs(invocation, environment, context);
 
         return true;
@@ -337,6 +339,8 @@ class ExecutionInspector {
       this.#inspectRtk(invocation, environment, context);
     } else if (invocation.head === 'parallel') {
       this.#inspectParallel(invocation, environment, context);
+    } else if (this.#inspectLauncher(invocation, environment, context)) {
+      // The launcher handler judged the inner command.
     } else if (!this.#inspectBuildTool(invocation, environment, context)) {
       const prefix = Object.hasOwn(PREFIX_WRAPPERS, invocation.head)
         ? PREFIX_WRAPPERS[invocation.head]
@@ -437,6 +441,34 @@ class ExecutionInspector {
     for (const source of parsed.sources) {
       this.#host.inspectShellSource(source, environment, context);
     }
+  }
+
+  #inspectLauncher(
+    invocation: ShellInvocation,
+    environment: Environment,
+    context: ExecutionContext,
+  ): boolean {
+    const action = inspectLauncher(invocation);
+
+    if (action === null) {
+      return false;
+    }
+
+    const child = wrapperEnvironment(invocation, environment);
+
+    if (action.kind === 'unresolved') {
+      this.#host.addDiagnostic('dynamic-shell-source', action.message, invocation.range);
+    } else if (action.kind === 'command') {
+      this.#host.emitSynthetic(action.words, invocation, child, context);
+    } else if (action.kind === 'shell') {
+      this.#host.inspectShellSource(action.word, child, context);
+    } else if (action.kind === 'sources') {
+      for (const word of action.words) {
+        this.#host.inspectShellSource(word, child, context);
+      }
+    }
+
+    return true;
   }
 
   #inspectBuildTool(
