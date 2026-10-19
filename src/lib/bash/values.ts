@@ -22,6 +22,8 @@ interface Environment {
   readonly bindings: Map<string, ShellWord>;
   readonly functions: Map<string, BashFunction>;
   readonly temps: Map<string, TrustedTempValue>;
+  /** Call-site words bound to `$@` inside a local function; null outside one or after `shift`/`set`. */
+  positionalWords: readonly ShellWord[] | null;
 }
 
 interface StaticCommand {
@@ -51,6 +53,7 @@ const emptyEnvironment = (): Environment => ({
   bindings: new Map(),
   functions: new Map(),
   temps: new Map(),
+  positionalWords: null,
 });
 
 const cloneEnvironment = (environment: Environment): Environment => ({
@@ -63,6 +66,7 @@ const cloneEnvironment = (environment: Environment): Environment => ({
   bindings: new Map(environment.bindings),
   functions: new Map(environment.functions),
   temps: new Map(environment.temps),
+  positionalWords: environment.positionalWords,
 });
 
 const isQuotedPart = (part: WordPart): boolean =>
@@ -523,6 +527,74 @@ const backgroundPidWord = (word: Word, environment: Environment): ShellWord | nu
   };
 };
 
+const SPLITTABLE_COMMAND_STRING = /^[A-Za-z0-9_@%+=:,./-]+(?:\s+[A-Za-z0-9_@%+=:,./-]+)*$/u;
+
+/**
+ * An unquoted `$NAME` bound to a plain multi-word literal splits on whitespace
+ * like the shell does. Any quote, glob, or expansion character leaves it dynamic.
+ */
+const splitBoundCommandString = (word: Word, environment: Environment): ShellWord[] | null => {
+  const expansion = scalarExpansion(word);
+
+  if (
+    expansion === null ||
+    expansion.quoted ||
+    expansion.prefix !== '' ||
+    expansion.suffix !== ''
+  ) {
+    return null;
+  }
+
+  const binding = environment.bindings.get(expansion.variable);
+
+  if (binding?.kind !== 'literal' || !/\s/u.test(binding.value.trim())) {
+    return null;
+  }
+
+  const value = binding.value.trim();
+
+  if (!SPLITTABLE_COMMAND_STRING.test(value) || value.split(/\s+/u).includes('..')) {
+    return null;
+  }
+
+  return value
+    .split(/\s+/u)
+    .map((piece) => ({
+      source: word.text,
+      value: piece,
+      kind: 'literal',
+      range: rangeOf(word),
+      quoted: false,
+      variable: expansion.variable,
+    }));
+};
+
+const POSITIONAL_EXPANSION = /^(?<quote>"?)\$(?:@|\{@\})\k<quote>$/u;
+
+/**
+ * `"$@"` (or unquoted `$@` when no value needs splitting) inside a local
+ * function expands to the words of its current call site.
+ */
+const positionalExpansion = (word: Word, environment: Environment): readonly ShellWord[] | null => {
+  const match = POSITIONAL_EXPANSION.exec(word.text);
+  const { positionalWords } = environment;
+
+  if (match === null || positionalWords === null) {
+    return null;
+  }
+
+  if (
+    match.groups?.['quote'] === '' &&
+    positionalWords.some(
+      (item) => item.kind !== 'literal' || !/^[A-Za-z0-9_@%+=:,./-]+$/u.test(item.value),
+    )
+  ) {
+    return null;
+  }
+
+  return positionalWords;
+};
+
 export {
   DYNAMIC_VALUE,
   BACKGROUND_PID_VALUE,
@@ -532,6 +604,8 @@ export {
   emptyEnvironment,
   isQuotedPart,
   isTrustedMktemp,
+  positionalExpansion,
+  splitBoundCommandString,
   staticGeneratedValue,
   trustedTempWord,
   wordIsStatic,

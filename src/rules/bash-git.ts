@@ -2,6 +2,7 @@ import type { ShellInvocation, ShellProgram } from '../lib/bash';
 import type { GitConfig } from '../lib/config';
 import { type Decision, allow, ask, deny, merge, warn } from '../lib/decision';
 import { applyRuleAction, type RuleActions } from '../lib/rule-actions';
+import { computedPathspecsAreGuarded, GUARD_HINT } from './git-computed-operands';
 import { parseMergeArguments } from './git-merge-options';
 import { parseRebaseArguments } from './git-rebase-options';
 
@@ -927,11 +928,14 @@ const bashGit = (
             seg.words.slice(inv.subcommandIndex + 1).some((word) => word.kind === 'dynamic')) ||
           inv.subcommand === 'reflog' ||
           inv.subcommand === 'symbolic-ref') &&
-        seg.words.slice(1).some((word) => word.kind === 'dynamic')
+        seg.words.slice(1).some((word) => word.kind === 'dynamic') &&
+        !computedPathspecsAreGuarded(seg, inv.subcommand, inv.subcommandIndex)
       ) {
         return deny(
           'git-dynamic-mutation',
-          `Tripwire cannot prove that computed arguments to \`git ${inv.subcommand}\` preserve Git safety policy.`,
+          `Tripwire cannot prove that computed arguments to \`git ${inv.subcommand}\` preserve Git safety policy.${
+            inv.subcommand === 'add' || inv.subcommand === 'mv' ? ` ${GUARD_HINT}` : ''
+          }`,
         );
       }
 

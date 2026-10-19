@@ -1,4 +1,9 @@
-import type { ShellInvocation, ShellProgram } from '../lib/bash';
+import type { ShellInvocation, ShellProgram, ShellWord } from '../lib/bash';
+import {
+  arithmeticOperand,
+  isPureIntegerArithmetic,
+  literalGlobPattern,
+} from '../lib/bash/computed-words';
 import { ghApiMutates } from '../lib/bash/gh-api';
 import { type Decision, allow, ask, deny, merge } from '../lib/decision';
 import { applyRuleAction, type RuleActions } from '../lib/rule-actions';
@@ -48,11 +53,67 @@ const STATIC_POLICY_ARGUMENTS: ReadonlySet<string> = new Set([
   'gcloud',
 ]);
 
+const DD_NUMERIC_OPERANDS: ReadonlySet<string> = new Set([
+  'bs',
+  'ibs',
+  'obs',
+  'cbs',
+  'skip',
+  'seek',
+  'count',
+  'iseek',
+  'oseek',
+]);
+
+// Integer arithmetic over literal integer variables is a pure value. It cannot
+// Change the dd target, so only numeric operands may be computed this way.
+const ddOperandIsComputedSafely = (seg: ShellInvocation, word: ShellWord): boolean => {
+  if (word.source.startsWith('if=')) {
+    return true;
+  }
+
+  const expression = arithmeticOperand(word, DD_NUMERIC_OPERANDS);
+
+  return expression !== null && isPureIntegerArithmetic(expression, seg.bindings);
+};
+
+const CHMOD_SAFE_MODE = /^(?:0?[0-7]{3}|[ugoa]*[-+=][rwxX]+(?:,[ugoa]*[-+=][rwxX]+)*)$/u;
+
+// A glob under a literal base with a plain mode cannot reach beyond the
+// Matched files. Flags (recursion, symlink handling) and computed modes stay blocked.
+const chmodOperandsAreComputedSafely = (seg: ShellInvocation): boolean => {
+  let mode: string | undefined;
+  let separated = false;
+
+  for (const word of seg.words.slice(1)) {
+    if (word.kind === 'dynamic') {
+      if (mode === undefined || literalGlobPattern(word, seg.bindings) === null) {
+        return false;
+      }
+    } else if (!separated && word.value === '--') {
+      separated = true;
+    } else if (!separated && word.value.startsWith('-')) {
+      return false;
+    } else {
+      mode ??= word.value;
+    }
+  }
+
+  return mode !== undefined && CHMOD_SAFE_MODE.test(mode);
+};
+
 const hasComputedPolicyDiscriminator = (seg: ShellInvocation): boolean => {
   if (seg.head === 'dd') {
     return seg.words
       .slice(1)
-      .some((word) => word.kind === 'dynamic' && !word.source.startsWith('if='));
+      .some((word) => word.kind === 'dynamic' && !ddOperandIsComputedSafely(seg, word));
+  }
+
+  if (seg.head === 'chmod') {
+    return (
+      seg.words.slice(1).some((word) => word.kind === 'dynamic') &&
+      !chmodOperandsAreComputedSafely(seg)
+    );
   }
 
   if (seg.head === 'rsync') {
@@ -91,6 +152,34 @@ const hasComputedPolicyDiscriminator = (seg: ShellInvocation): boolean => {
     STATIC_POLICY_ARGUMENTS.has(seg.head) &&
     seg.words.slice(1).some((word) => word.kind === 'dynamic')
   );
+};
+
+const computedArgumentMessage = (seg: ShellInvocation): string => {
+  if (seg.head === 'kill') {
+    return 'Tripwire cannot classify a computed `kill` target or signal. Read the PID first (for example `cat app.pid` or `lsof -t -i :PORT`), then run `kill <literal pid>` with the value you saw.';
+  }
+
+  if (seg.head === 'chmod') {
+    return 'Tripwire cannot classify computed `chmod` arguments. Use a plain mode (`+x`, `755`, `644`) with a glob under a literal directory (`S=scripts; chmod +x $S/*.sh`); recursion, setuid modes, and unresolved bases stay blocked.';
+  }
+
+  if (seg.head === 'dd') {
+    return 'Tripwire cannot classify computed `dd` arguments. Only `if=` and numeric operands (`bs`, `skip`, `seek`, `count`) may be computed, and only from integer literals or variables assigned an integer literal, for example `off=100; dd if=f bs=1 skip=$((off-50))`.';
+  }
+
+  return `Tripwire cannot classify computed policy arguments to \`${seg.head}\` safely.`;
+};
+
+const diagnosticHint = (reason: string, source: string): string => {
+  if (reason.includes('unterminated backtick')) {
+    return `${reason} A backtick inside double quotes starts a real command substitution and this one never closes. Put text that contains backticks in single quotes, for example 'fn \`name\`'.`;
+  }
+
+  if (reason.includes("unexpected token '('") && /\^\(|[@?*+!]\(|\(#[a-z]/u.test(source)) {
+    return `${reason} This looks like zsh-only syntax (extended glob or glob qualifier), which Tripwire cannot parse. List files with \`fd\` or \`find\` instead.`;
+  }
+
+  return reason;
 };
 
 const SPECS: readonly Spec[] = [
@@ -425,7 +514,11 @@ const bashDeny = (program: ShellProgram, ruleActions: RuleActions = {}): Decisio
   const hits: Decision[] = [];
 
   if (program.diagnostics.length > 0) {
-    const reasons = [...new Set(program.diagnostics.map((diagnostic) => diagnostic.message))];
+    const reasons = [
+      ...new Set(
+        program.diagnostics.map((diagnostic) => diagnosticHint(diagnostic.message, program.source)),
+      ),
+    ];
 
     const decision = deny(
       'unsupported-shell-structure',
@@ -437,10 +530,7 @@ const bashDeny = (program: ShellProgram, ruleActions: RuleActions = {}): Decisio
 
   for (const seg of program.invocations) {
     if (hasComputedPolicyDiscriminator(seg)) {
-      const decision = deny(
-        'unsupported-shell-structure',
-        `Tripwire cannot classify computed policy arguments to \`${seg.head}\` safely.`,
-      );
+      const decision = deny('unsupported-shell-structure', computedArgumentMessage(seg));
 
       hits.push(applyShellBypass(program, decision));
     } else {
