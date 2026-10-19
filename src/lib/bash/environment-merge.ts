@@ -54,6 +54,7 @@ const environmentsAgree = (environments: readonly Environment[]): Environment =>
       ? first.positionalWords
       : null,
     temps: mapsAgree([first.temps, ...rest.map((environment) => environment.temps)]),
+    taint: first.taint,
   };
 };
 
@@ -134,4 +135,4 @@ const propagateFunctionEffects = (
   target.backgroundPidAvailable = source.backgroundPidAvailable;
 };
 
-export { environmentsAgree, propagateFunctionEffects, propagateMap, replaceEnvironment };
+export { environmentsAgree, mapsAgree, propagateFunctionEffects, propagateMap, replaceEnvironment };

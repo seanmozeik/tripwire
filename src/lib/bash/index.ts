@@ -5,6 +5,8 @@
 import { homedir } from 'node:os';
 import path from 'node:path';
 
+import { isProjectCwd } from './project-cwd';
+import { TEMPORARY_ROOTS } from './tmpdir';
 import type { ShellProgram } from './types';
 import { DYNAMIC_VALUE } from './values';
 
@@ -55,14 +57,32 @@ const SAFE_RELATIVE: readonly string[] = [
   '.bun',
 ];
 
-const SAFE_ABSOLUTE: readonly string[] = [
-  '/tmp',
-  '/var/tmp',
-  '/var/folders',
-  '/private/tmp',
-  '/private/var/tmp',
-  '/private/var/folders',
-];
+const SAFE_ABSOLUTE: readonly string[] = TEMPORARY_ROOTS;
+
+// Darwin keeps `/var/folders/<hash>/<hash>/{T,C,0}` per user. Only entries inside those three
+// Directories are scratch space: the two hash levels and the directories themselves are not.
+const FOLDERS_ROOTS: ReadonlySet<string> = new Set(['/var/folders', '/private/var/folders']);
+const PER_USER_DIRECTORIES: ReadonlySet<string> = new Set(['T', 'C', '0']);
+
+// Version-control metadata holds refs and hooks that git rules guard. Scope names never reach it.
+const VCS_DIRECTORIES: ReadonlySet<string> = new Set(['.git', '.jj', '.hg', '.svn']);
+
+const hasVcsSegment = (value: string): boolean =>
+  value.split('/').some((segment) => VCS_DIRECTORIES.has(segment));
+
+const insideBuiltinRoot = (target: string, root: string): boolean => {
+  if (!target.startsWith(`${root}/`)) {
+    return false;
+  }
+
+  if (!FOLDERS_ROOTS.has(root)) {
+    return true;
+  }
+
+  const rest = target.slice(root.length + 1).split('/');
+
+  return rest.length > 3 || (rest.length === 3 && !PER_USER_DIRECTORIES.has(rest[2] ?? ''));
+};
 
 const stripLeadingDotSlash = (value: string): string =>
   value.startsWith('./') ? value.slice(2) : value;
@@ -78,12 +98,26 @@ const isSafePathTarget = (
 
   const target = stripLeadingDotSlash(raw);
 
-  if (target === '..' || target.startsWith('../') || target.includes('/../')) {
+  if (
+    target === '..' ||
+    target.startsWith('../') ||
+    target.includes('/../') ||
+    target.endsWith('/..')
+  ) {
     return false;
   }
 
-  for (const absolute of [...SAFE_ABSOLUTE, ...extraAbsolute]) {
-    if (target === absolute || target.startsWith(`${absolute}/`)) {
+  // A temporary root itself, or a trailing `/.`, never counts: only what lives inside it.
+  const absoluteTarget = target.startsWith('/')
+    ? path.posix.normalize(target).replace(/(?<=.)\/$/u, '')
+    : target;
+
+  if (SAFE_ABSOLUTE.some((root) => insideBuiltinRoot(absoluteTarget, root))) {
+    return true;
+  }
+
+  for (const absolute of extraAbsolute) {
+    if (absoluteTarget === absolute || absoluteTarget.startsWith(`${absolute}/`)) {
       return true;
     }
   }
@@ -110,7 +144,13 @@ const isScopedWithinTree = (
   const within = (root: string, firstSegmentCounts: boolean): boolean => {
     const rel = path.relative(root, resolved);
 
-    if (rel === '' || rel === '..' || rel.startsWith('../') || path.isAbsolute(rel)) {
+    if (
+      hasVcsSegment(root) ||
+      rel === '' ||
+      rel === '..' ||
+      rel.startsWith('../') ||
+      path.isAbsolute(rel)
+    ) {
       return false;
     }
 
@@ -121,6 +161,11 @@ const isScopedWithinTree = (
       const width = scope.split('/').length;
 
       for (let index = start; index + width <= segments.length; index += 1) {
+        // A scope name inside repository metadata is not a build output.
+        if (segments.slice(0, index).some((segment) => VCS_DIRECTORIES.has(segment))) {
+          return false;
+        }
+
         if (segments.slice(index, index + width).join('/') === scope) {
           return true;
         }
@@ -130,12 +175,9 @@ const isScopedWithinTree = (
     });
   };
 
-  // A cwd at the filesystem root, the home directory, or one level deep is not a project.
-  const projectCwd =
-    cwd !== null && cwd !== home && path.resolve(cwd).split('/').filter(Boolean).length >= 2;
-
+  // A project cwd carries a repository or manifest marker and is not a home or system directory.
   return (
-    (projectCwd && within(cwd, true)) ||
+    (isProjectCwd(cwd, home) && within(cwd, true)) ||
     within(path.join(home, 'dev'), false) ||
     within(path.join(home, 'Library', 'Developer'), false)
   );
@@ -215,4 +257,4 @@ export { analyzeBash } from './analyze';
 
 export { DYNAMIC_VALUE } from './values';
 
-export { hasBypass, isSafePathTarget, isScopedWithinTree, safeScopesSummary };
+export { hasBypass, hasVcsSegment, isSafePathTarget, isScopedWithinTree, safeScopesSummary };

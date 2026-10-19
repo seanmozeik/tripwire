@@ -23,6 +23,7 @@ import {
   type AssignmentEffect,
   basename,
   forgetPositionalsAfterShift,
+  forgetsEveryVariable,
   globSegmentTemplate,
   hasAllowBypass,
   isExactAssignmentBinding,
@@ -41,6 +42,7 @@ import {
 import { changeDirectory, recordCreatedDirectories } from './cwd';
 import {
   environmentsAgree,
+  mapsAgree,
   propagateFunctionEffects,
   propagateMap,
   replaceEnvironment,
@@ -53,6 +55,8 @@ import {
   mayChangeHome,
   mayMutateHomeIndirectly,
 } from './state-effects';
+import { noteTempHazard, taintMark } from './temp-taint';
+import { inheritedTemporaryDirectory } from './tmpdir';
 import type {
   BashAnalysisOptions,
   PipelinePosition,
@@ -71,9 +75,8 @@ import {
   cloneEnvironment,
   emptyEnvironment,
   type Environment,
-  inheritedTemporaryDirectory,
   isQuotedPart,
-  isTrustedMktemp,
+  trustedMktempKind,
   positionalExpansion,
   splitBoundCommandString,
   staticGeneratedValue,
@@ -109,6 +112,7 @@ class BashAnalyzer {
   readonly #options: BashAnalysisOptions;
   #nextInvocationId = 1;
   #nextPipelineId = 1;
+  #lastPipeRunsInShell = false;
 
   constructor(source: string, options: BashAnalysisOptions) {
     this.#source = source;
@@ -221,7 +225,26 @@ class BashAnalyzer {
     }
   }
 
+  // A loop body can run again after one of its own commands relinks a trusted temp path, so a
+  // Body that raised the taint counters runs a second time from the entry state.
   #visitNode(node: SyntaxNode, environment: Environment, context: VisitContext): void {
+    if (!['ArithmeticFor', 'While', 'For', 'Select'].includes(node.type)) {
+      this.#visitNodeOnce(node, environment, context);
+
+      return;
+    }
+
+    const before = taintMark(environment.taint);
+    const entry = cloneEnvironment(environment);
+    this.#visitNodeOnce(node, environment, context);
+
+    if (taintMark(environment.taint) !== before) {
+      replaceEnvironment(environment, entry);
+      this.#visitNodeOnce(node, environment, context);
+    }
+  }
+
+  #visitNodeOnce(node: SyntaxNode, environment: Environment, context: VisitContext): void {
     if (
       this.#visitCommandStructure(node, environment, context) ||
       this.#visitControlFlow(node, environment, context) ||
@@ -284,11 +307,17 @@ class BashAnalyzer {
       );
 
       for (const [index, command] of node.commands.entries()) {
-        this.#visitNode(command, cloneEnvironment(environment), {
-          ...context,
-          inspectedPipelineInput: inspectedInputs.has(index),
-          pipeline: { id: pipelineId, index },
-        });
+        const last = index === node.commands.length - 1;
+
+        this.#visitNode(
+          command,
+          last && this.#lastPipeRunsInShell ? environment : cloneEnvironment(environment),
+          {
+            ...context,
+            inspectedPipelineInput: inspectedInputs.has(index),
+            pipeline: { id: pipelineId, index },
+          },
+        );
       }
 
       return true;
@@ -405,6 +434,11 @@ class BashAnalyzer {
         this.#visitArithmetic(node.test, iteration, context);
       });
       propagateMap(environment.bindings, joinBindings([environment, loopEnvironment]), new Set());
+      propagateMap(
+        environment.temps,
+        mapsAgree([environment.temps, loopEnvironment.temps]),
+        new Set(),
+      );
 
       return true;
     }
@@ -423,6 +457,11 @@ class BashAnalyzer {
       });
       environment.cwd = environmentsAgree([environment, loopEnvironment]).cwd;
       propagateMap(environment.bindings, joinBindings([environment, loopEnvironment]), new Set());
+      propagateMap(
+        environment.temps,
+        mapsAgree([environment.temps, loopEnvironment.temps]),
+        new Set(),
+      );
 
       return true;
     }
@@ -476,6 +515,7 @@ class BashAnalyzer {
         iteration.bindings.set(name.value, value);
         this.#visitNode(node.body, iteration, context);
         propagateMap(environment.bindings, joinBindings([environment, iteration]), new Set());
+        propagateMap(environment.temps, mapsAgree([environment.temps, iteration.temps]), new Set());
       }
     } else {
       const iteration = cloneEnvironment(environment);
@@ -502,6 +542,7 @@ class BashAnalyzer {
         this.#visitNode(node.body, repeated, context);
       });
       propagateMap(environment.bindings, joinBindings([environment, iteration]), new Set());
+      propagateMap(environment.temps, mapsAgree([environment.temps, iteration.temps]), new Set());
     }
   }
 
@@ -543,7 +584,13 @@ class BashAnalyzer {
 
     if (node.type === 'Coproc') {
       if (node.name !== undefined) {
-        this.#normalizeWord(node.name, environment, context);
+        const name = this.#normalizeWord(node.name, environment, context);
+
+        // The coprocess name becomes an array variable in the current shell.
+        if (name.kind === 'literal') {
+          environment.temps.delete(name.value);
+          environment.bindings.set(name.value, dynamicBinding(name));
+        }
       }
 
       this.#visitNode(node.body, cloneEnvironment(environment), context);
@@ -726,8 +773,9 @@ class BashAnalyzer {
     const trustedTemp =
       assignment.append !== true &&
       assignment.index === undefined &&
-      assignment.value.type === 'Word' &&
-      isTrustedMktemp(assignment.value, environment);
+      assignment.value.type === 'Word'
+        ? trustedMktempKind(assignment.value, environment)
+        : null;
 
     const exactBinding = isExactAssignmentBinding(assignment, normalizedValue, environment);
 
@@ -1551,20 +1599,14 @@ class BashAnalyzer {
       return;
     }
 
+    noteTempHazard(invocation, environment.taint);
     forgetPositionalsAfterShift(invocation, environment);
 
     if (mayMutateHomeIndirectly(invocation)) {
       environment.bindings.delete('HOME');
     }
 
-    if (invocation.head === 'let') {
-      // The let builtin receives arithmetic source as data; the AST does not expose its destinations.
-      for (const [name, word] of environment.bindings) {
-        environment.bindings.set(name, dynamicBinding(word));
-      }
-
-      environment.temps.clear();
-
+    if (this.#forgetsVariables(invocation, environment)) {
       return;
     }
 
@@ -1613,6 +1655,31 @@ class BashAnalyzer {
         restoreDeclaredBinding(invocation, word, previous, environment);
       }
     }
+  }
+
+  // Builtins that run unread source, fire a trap, or assign through a name reference can change
+  // Any variable; the AST does not expose their destinations.
+  #forgetsVariables(invocation: ShellInvocation, environment: Environment): boolean {
+    if (invocation.head === 'shopt' && invocation.tokens.includes('lastpipe')) {
+      this.#lastPipeRunsInShell = true;
+    }
+
+    if (!forgetsEveryVariable(invocation)) {
+      return false;
+    }
+
+    for (const [name, word] of environment.bindings) {
+      environment.bindings.set(name, dynamicBinding(word));
+    }
+
+    environment.temps.clear();
+
+    if (['source', '.'].includes(invocation.head)) {
+      environment.bindings.delete('HOME');
+    }
+
+    // A name-reference declaration still records its own assignments below.
+    return !['declare', 'typeset', 'local', 'export', 'readonly'].includes(invocation.head);
   }
 
   #applyVariableWrite(invocation: ShellInvocation, environment: Environment): boolean {

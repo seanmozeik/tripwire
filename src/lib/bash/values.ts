@@ -11,6 +11,14 @@ import type {
 } from 'unbash';
 
 import { joinStartup, type StartupState } from './startup';
+import {
+  emptyTaint,
+  isTempStillTrusted,
+  type TempKind,
+  type TempTaint,
+  type TrustedTempValue,
+} from './temp-taint';
+import { isSafeTemporaryTemplate, tmpdirDefaultIsSafe } from './tmpdir';
 import type { ShellWord, SourceRange } from './types';
 
 const SEGMENT_PLACEHOLDER = '\u0001';
@@ -18,10 +26,6 @@ const GLOB_CHARACTERS = /[*?[]/u;
 const DYNAMIC_VALUE = '__tripwire_dynamic_shell_value__';
 const TRUSTED_TEMP_ROOT = '/private/tmp/tripwire-provenance';
 const BACKGROUND_PID_VALUE = '__tripwire_background_pid__';
-
-interface TrustedTempValue {
-  readonly variable: string;
-}
 
 interface Environment {
   cwd: string | null;
@@ -34,6 +38,8 @@ interface Environment {
   readonly bindings: Map<string, ShellWord>;
   readonly functions: Map<string, BashFunction>;
   readonly temps: Map<string, TrustedTempValue>;
+  /** Counters shared by every clone: commands that can replace or relink trusted temp paths. */
+  readonly taint: TempTaint;
   /** Call-site words bound to `$@` inside a local function; null outside one or after `shift`/`set`. */
   positionalWords: readonly ShellWord[] | null;
 }
@@ -65,6 +71,7 @@ const emptyEnvironment = (): Environment => ({
   bindings: new Map(),
   functions: new Map(),
   temps: new Map(),
+  taint: emptyTaint(),
   positionalWords: null,
 });
 
@@ -78,6 +85,7 @@ const cloneEnvironment = (environment: Environment): Environment => ({
   bindings: new Map(environment.bindings),
   functions: new Map(environment.functions),
   temps: new Map(environment.temps),
+  taint: environment.taint,
   positionalWords: environment.positionalWords,
 });
 
@@ -315,51 +323,16 @@ const staticGeneratedValue = (word: Word, environment: Environment): string | nu
   return null;
 };
 
-const isSafeTemporaryTemplate = (value: string): boolean =>
-  [
-    '/tmp',
-    '/private/tmp',
-    '/var/tmp',
-    '/private/var/tmp',
-    '/var/folders',
-    '/private/var/folders',
-  ].some((root) => value === root || value.startsWith(`${root}/`));
-
-// The hook process `TMPDIR` is the only inherited variable that policy trusts, and only when it
-// names a temporary directory.
-const inheritedTemporaryDirectory = (value: string | undefined): ShellWord | null => {
-  if (
-    value === undefined ||
-    !path.isAbsolute(value) ||
-    value.includes('\0') ||
-    value.split('/').includes('..')
-  ) {
-    return null;
-  }
-
-  const directory = path.resolve(value);
-
-  return isSafeTemporaryTemplate(directory)
-    ? {
-        source: directory,
-        value: directory,
-        kind: 'literal',
-        range: { start: 0, end: 0 },
-        quoted: true,
-        variable: 'TMPDIR',
-        inherited: true,
-      }
-    : null;
-};
-
 const mktempArguments = (
   args: readonly string[],
 ): {
+  readonly directory: boolean;
   readonly explicitDirectory: string | null;
   readonly positionals: readonly string[];
   readonly systemTempTemplate: boolean;
 } => {
   let systemTempTemplate = false;
+  let directory = false;
   let explicitDirectory: string | null = null;
   const positionals: string[] = [];
 
@@ -376,13 +349,18 @@ const mktempArguments = (
       explicitDirectory = arg.slice('--tmpdir='.length);
     } else if (arg !== undefined && !arg.startsWith('-')) {
       positionals.push(arg);
+    } else if (
+      arg === '--directory' ||
+      (arg !== undefined && /^-[A-Za-z]*d[A-Za-z]*$/u.test(arg))
+    ) {
+      directory = true;
     }
   }
 
-  return { explicitDirectory, positionals, systemTempTemplate };
+  return { directory, explicitDirectory, positionals, systemTempTemplate };
 };
 
-const isTrustedMktemp = (word: Word, environment: Environment): boolean => {
+const trustedMktempKind = (word: Word, environment: Environment): TempKind | null => {
   const parsed = staticCommandOf(soleCommandExpansion(word));
 
   if (
@@ -394,22 +372,28 @@ const isTrustedMktemp = (word: Word, environment: Environment): boolean => {
         environment.temps.has(name),
     )
   ) {
-    return false;
+    return null;
   }
 
-  const { explicitDirectory, positionals, systemTempTemplate } = mktempArguments(parsed.args);
+  const { directory, explicitDirectory, positionals, systemTempTemplate } = mktempArguments(
+    parsed.args,
+  );
 
   if (explicitDirectory !== null && !isSafeTemporaryTemplate(explicitDirectory)) {
-    return false;
+    return null;
   }
 
+  const kind: TempKind = directory ? 'directory' : 'file';
+
   if (positionals.length === 0 || systemTempTemplate || explicitDirectory !== null) {
-    return true;
+    return kind;
   }
 
   const [template] = positionals;
 
-  return positionals.length === 1 && template !== undefined && isSafeTemporaryTemplate(template);
+  return positionals.length === 1 && template !== undefined && isSafeTemporaryTemplate(template)
+    ? kind
+    : null;
 };
 
 const expansionVariable = (part: WordPart): string | null => {
@@ -650,8 +634,9 @@ const quotedExpansion = (
 
 const trustedTempWord = (word: Word, environment: Environment): ShellWord | null => {
   const expansion = quotedExpansion(word);
+  const temp = expansion === null ? undefined : environment.temps.get(expansion.variable);
 
-  if (expansion === null || !environment.temps.has(expansion.variable)) {
+  if (expansion === null || temp === undefined) {
     return null;
   }
 
@@ -660,7 +645,8 @@ const trustedTempWord = (word: Word, environment: Environment): ShellWord | null
   if (
     (suffix !== '' && !suffix.startsWith('/')) ||
     suffix.split('/').includes('..') ||
-    suffix.includes('\0')
+    suffix.includes('\0') ||
+    !isTempStillTrusted(temp, environment.taint, suffix !== '')
   ) {
     return null;
   }
@@ -767,6 +753,17 @@ const variablePiece = (
   }
 
   const { fallback } = fragment;
+
+  // The hook value stands in for the real shell value, but the default applies when the real
+  // Shell has none. Both must be safe.
+  if (
+    fallback !== undefined &&
+    binding.inherited === true &&
+    !tmpdirDefaultIsSafe(fallback.value)
+  ) {
+    return null;
+  }
+
   const empty = binding.kind === 'literal' && binding.value === '';
   const text = fallback?.colon === true && empty ? fallback.value : binding.value;
 
@@ -950,9 +947,8 @@ export {
   boundWord,
   cloneEnvironment,
   emptyEnvironment,
-  inheritedTemporaryDirectory,
   isQuotedPart,
-  isTrustedMktemp,
+  trustedMktempKind,
   positionalExpansion,
   splitBoundCommandString,
   staticGeneratedValue,

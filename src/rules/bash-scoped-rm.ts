@@ -1,8 +1,10 @@
 import { lstatSync } from 'node:fs';
+import { homedir } from 'node:os';
 import path from 'node:path';
 
 import {
   DYNAMIC_VALUE,
+  hasVcsSegment,
   isSafePathTarget,
   isScopedWithinTree,
   safeScopesSummary,
@@ -24,6 +26,7 @@ const safeTarget = (
   seg: ShellInvocation,
   relative: readonly string[],
   absolute: readonly string[],
+  home: string,
 ): boolean => {
   if (
     seg.words.some(
@@ -56,7 +59,12 @@ const safeTarget = (
     }
   }
 
-  if (seg.cwd !== null && !path.isAbsolute(target) && isSafePathTarget(target, relative, [])) {
+  if (
+    seg.cwd !== null &&
+    !path.isAbsolute(target) &&
+    !hasVcsSegment(resolveWritePath(seg.cwd)) &&
+    isSafePathTarget(target, relative, [])
+  ) {
     return isSafePathTarget(path.relative(resolveWritePath(seg.cwd), actual), relative, []);
   }
 
@@ -64,10 +72,19 @@ const safeTarget = (
     return true;
   }
 
-  return isScopedWithinTree(actual, seg.cwd === null ? null : resolveWritePath(seg.cwd), relative);
+  return isScopedWithinTree(
+    actual,
+    seg.cwd === null ? null : resolveWritePath(seg.cwd),
+    relative,
+    home,
+  );
 };
 
-const analyzeRm = (seg: ShellInvocation, config: SafePathsConfig): readonly string[] => {
+const analyzeRm = (
+  seg: ShellInvocation,
+  config: SafePathsConfig,
+  home: string,
+): readonly string[] => {
   // `rm -- foo` ends flag parsing. Treat -- as flag-like and stop after it.
   let endOfFlags = false;
   const targets: string[] = [];
@@ -83,12 +100,13 @@ const analyzeRm = (seg: ShellInvocation, config: SafePathsConfig): readonly stri
   const extraRelative = config.relative ?? [];
   const extraAbsolute = config.absolute ?? [];
 
-  return targets.filter((t) => !safeTarget(t, seg, extraRelative, extraAbsolute));
+  return targets.filter((t) => !safeTarget(t, seg, extraRelative, extraAbsolute, home));
 };
 
 const analyzeFindDelete = (
   seg: ShellInvocation,
   config: SafePathsConfig,
+  home: string,
 ): readonly string[] | null => {
   if (!seg.tokens.includes('-delete')) {
     return null;
@@ -108,21 +126,26 @@ const analyzeFindDelete = (
   const extraRelative = config.relative ?? [];
   const extraAbsolute = config.absolute ?? [];
 
-  return checked.filter((p) => !safeTarget(p, seg, extraRelative, extraAbsolute));
+  return checked.filter((p) => !safeTarget(p, seg, extraRelative, extraAbsolute, home));
 };
 
-const bashScopedRm = (program: ShellProgram, config: SafePathsConfig): Decision => {
+// `home` is injectable for tests; the shell's own HOME is never trusted for this decision.
+const bashScopedRm = (
+  program: ShellProgram,
+  config: SafePathsConfig,
+  home: string = homedir(),
+): Decision => {
   const issues: Issue[] = [];
 
   for (const seg of program.invocations) {
     if (seg.head === 'rm') {
-      const unsafe = analyzeRm(seg, config);
+      const unsafe = analyzeRm(seg, config, home);
 
       if (unsafe.length > 0) {
         issues.push({ kind: 'rm', targets: unsafe });
       }
     } else if (seg.head === 'find') {
-      const unsafe = analyzeFindDelete(seg, config);
+      const unsafe = analyzeFindDelete(seg, config, home);
 
       if (unsafe !== null && unsafe.length > 0) {
         issues.push({ kind: 'find -delete', targets: unsafe });
