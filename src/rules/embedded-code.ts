@@ -6,8 +6,10 @@ import { UNKNOWN_STARTUP } from '../lib/bash/startup';
 import { skipHeadRenamingPrefix } from '../lib/bash/wrappers';
 import { analyzeCode } from '../lib/code/analyze';
 import { interpreterInput } from '../lib/code/carriers';
-import type { FlagPaths } from '../lib/code/interpreter-flags';
+import type { FlagPaths } from '../lib/code/interpreter/flags';
+import { capitalizedLauncher, commandName, runtimeFamily } from '../lib/code/interpreter/names';
 import { resolvePackageJsonModule } from '../lib/code/package-json-module';
+import { processEnvironmentReason } from '../lib/code/process-environment';
 import type { CodeLanguage, CodeOperation } from '../lib/code/types';
 import type { ReviewedModule, SafePathsConfig } from '../lib/config';
 import { allow, deny, merge, warn, type Decision } from '../lib/decision';
@@ -15,6 +17,7 @@ import { STARTUP_VARIABLES } from '../lib/interpreter-startup';
 import {
   earlierWriter,
   HARMLESS_COMMANDS,
+  miseBenign,
   readOnlyCommand,
   WRITE_REDIRECTS,
 } from '../lib/mise/earlier-commands';
@@ -32,13 +35,15 @@ interface CodePolicy {
   readonly reviewedModules: readonly ReviewedModule[];
   /** Earlier command in the same program that can write files; null when none can. */
   readonly priorWriter?: string | null;
+  /** Any other command in the program that can write files, whether it runs before or after. */
+  readonly concurrentWriter?: string | null;
   readonly cwd: string | null;
   readonly inspectCommand: (command: string, cwd: string | null) => Decision;
   readonly remoteHeads: ReadonlySet<string>;
 }
 
 const startupHarmlessCommand = (command: ShellProgram['invocations'][number]): boolean =>
-  command.head === 'mise' || HARMLESS_COMMANDS.has(command.head) || readOnlyCommand(command);
+  miseBenign(command) || HARMLESS_COMMANDS.has(command.head) || readOnlyCommand(command);
 
 const checkedStartupContextChanged = (program: ShellProgram): boolean => {
   if (program.redirects.some((redirect) => WRITE_REDIRECTS.has(redirect.op))) {
@@ -77,12 +82,14 @@ const uncertainContext = (program: ShellProgram, policy: CodePolicy): boolean =>
   }
 
   return program.invocations.some((command) => {
-    if (['chroot'].includes(command.head) || policy.remoteHeads.has(command.head)) {
+    const name = commandName(command.head);
+
+    if (name === 'chroot' || policy.remoteHeads.has(command.head)) {
       return true;
     }
 
     if (
-      ['env', 'sudo'].includes(command.head) &&
+      ['env', 'sudo'].includes(name) &&
       command.tokens
         .slice(1, skipHeadRenamingPrefix(command))
         .some((token) => /^(?:-C|-D|-R|--chdir(?:=|$)|--chroot(?:=|$))/u.test(token))
@@ -91,7 +98,7 @@ const uncertainContext = (program: ShellProgram, policy: CodePolicy): boolean =>
     }
 
     return (
-      command.head === 'env' &&
+      name === 'env' &&
       command.tokens.some((word) => STARTUP_VARIABLES.has(word.split('=')[0] ?? ''))
     );
   });
@@ -231,6 +238,18 @@ const pathDecision = (
     : merge([listProtect(target, operation.listing, cwd), read]);
 };
 
+const processDecision = (argv: readonly string[], policy: CodePolicy): Decision => {
+  if (policy.cwd === null) {
+    return codeDeny('The process has an unresolved working directory.');
+  }
+
+  const environmentReason = processEnvironmentReason(argv);
+
+  return environmentReason === null
+    ? policy.inspectCommand(argv.map((argument) => quoteArgument(argument)).join(' '), policy.cwd)
+    : codeDeny(environmentReason);
+};
+
 const operationDecision = (operation: CodeOperation, originalPolicy: CodePolicy): Decision => {
   const policy = { ...originalPolicy, cwd: operation.cwd };
 
@@ -239,11 +258,7 @@ const operationDecision = (operation: CodeOperation, originalPolicy: CodePolicy)
   }
 
   if (operation.kind === 'process') {
-    if (policy.cwd === null) {
-      return codeDeny('The process has an unresolved working directory.');
-    }
-
-    return policy.inspectCommand(operation.argv.map(quoteArgument).join(' '), policy.cwd);
+    return processDecision(operation.argv, policy);
   }
 
   if (operation.kind === 'transfer') {
@@ -285,7 +300,7 @@ const operationDecision = (operation: CodeOperation, originalPolicy: CodePolicy)
     return localModuleDecision(
       target,
       originalPolicy.reviewedModules,
-      originalPolicy.priorWriter ?? null,
+      originalPolicy.concurrentWriter ?? originalPolicy.priorWriter ?? null,
     );
   }
 
@@ -378,11 +393,21 @@ const embeddedCode = (program: ShellProgram, policy: CodePolicy): Decision => {
 
   for (const invocation of program.invocations) {
     const input = interpreterInput(invocation);
+    const capitalized = capitalizedLauncher(invocation.head);
+
+    if (capitalized !== null) {
+      decisions.push(
+        codeDeny(
+          `The launcher ${invocation.head} is spelled with capitals, so its child command is not unwrapped for inspection. Write it as ${capitalized}.`,
+        ),
+      );
+    }
 
     const localPolicy = {
       ...policy,
       cwd: invocation.cwd,
       priorWriter: earlierWriter(program, invocation),
+      concurrentWriter: earlierWriter(program, invocation, 'any'),
     };
 
     if (input.kind === 'blocked') {
@@ -414,7 +439,7 @@ const embeddedCode = (program: ShellProgram, policy: CodePolicy): Decision => {
         return codeDeny(UNKNOWN_STARTUP);
       }
 
-      if (path.posix.basename(invocation.head) === 'bun' && localPolicy.priorWriter !== null) {
+      if (runtimeFamily(invocation.head) === 'bun' && localPolicy.priorWriter !== null) {
         return codeDeny(
           `bun loads bunfig.toml before inline source, and ${localPolicy.priorWriter} earlier in the same program can write it. Run the inline source as its own command.`,
         );

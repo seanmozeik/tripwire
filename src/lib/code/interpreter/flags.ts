@@ -1,15 +1,15 @@
-import type { ShellWord } from '../bash';
+import type { ShellWord } from '../../bash';
 
 // Interpreter flags whose value names a file the runtime writes. The value is checked as a write
 // target, and a computed value stays denied because the target cannot be verified.
 const WRITE_FLAG =
-  /^--(?:[\w-]*-prof-(?:dir|name)|trace-event-file-pattern|redirect-warnings|report-(?:filename|directory|dir)|tls-keylog|snapshot-blob|diagnostic-dir|test-reporter-destination|watch-path|title)$/u;
+  /^--(?:[\w-]*-prof-(?:dir|name)|trace-event-file-pattern|redirect-warnings|report-(?:filename|directory|dir)|tls-keylog|snapshot-blob|diagnostic-dir|test-reporter-destination|watch-path|title|localstorage-file|logfile|trace-ignition-dispatches-output-file|trace-turbo-(?:path|file-prefix|cfg-file)|turbo-profiling-output|dump-builtins-hashes-to-file|dump-wasm-module-path|heap-snapshot-path|perf-(?:basic-)?prof-path|redirect-code-traces-to|bench-reporter-destination)$/u;
 
 // Flags that take an optional directory or file only in the `--flag=value` form.
 const INLINE_WRITE_FLAG = /^--(?:coverage|lock|junit-path)$/u;
 
 // Flags that make the runtime build an artifact from the project, which has no safe value.
-const DENIED_FLAG = /^--(?:build-snapshot|experimental-sea-config)$/u;
+const DENIED_FLAG = /^--(?:build-snapshot(?:-config)?|experimental-sea-config)$/u;
 
 // Flags that name code or configuration the runtime loads before the program runs.
 const CODE_FLAG = new Set([
