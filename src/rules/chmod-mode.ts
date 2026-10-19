@@ -10,6 +10,8 @@ interface ModeEffect {
   readonly removesOwnerAccess: boolean;
   /** Only adds execute bits. */
   readonly executeOnly: boolean;
+  /** Only narrows access: no special bits, owner keeps read, group and others lose access. */
+  readonly restrictive: boolean;
 }
 
 const SYMBOLIC_CLAUSE = /^(?<who>[ugoa]*)(?<operations>(?:[-+=][rwxXstugo]*)+)$/u;
@@ -23,6 +25,7 @@ const numericEffect = (mode: string): ModeEffect => {
     worldWritable: (others & 2) !== 0,
     removesOwnerAccess: (owner & 4) === 0,
     executeOnly: false,
+    restrictive: special === 0 && (owner & 4) !== 0 && mode.padStart(4, '0').slice(2) === '00',
   };
 };
 
@@ -38,6 +41,7 @@ const operationEffect = (who: string, operator: string, permissions: string): Mo
     worldWritable: adds && reachesOthers && /[wugo]/u.test(permissions),
     removesOwnerAccess: reachesOwner && operator !== '+' && losesRead,
     executeOnly: operator === '+' && /^[xX]*$/u.test(permissions),
+    restrictive: operator === '-' && /^[go]+$/u.test(who),
   };
 };
 
@@ -67,6 +71,7 @@ const symbolicEffect = (mode: string): ModeEffect | null => {
     worldWritable: effects.some((effect) => effect.worldWritable),
     removesOwnerAccess: effects.some((effect) => effect.removesOwnerAccess),
     executeOnly: effects.every((effect) => effect.executeOnly),
+    restrictive: effects.every((effect) => effect.restrictive),
   };
 };
 

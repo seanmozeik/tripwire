@@ -63,6 +63,11 @@ const targetDecision = (
   recursive: boolean,
   seg: ShellInvocation,
 ): Decision | null => {
+  // Narrowing a file to owner-only access (600, go-rwx) cannot expose or damage it.
+  if (effect.restrictive) {
+    return null;
+  }
+
   const protectedTarget = checkShellWritePath(target);
   const inScope = inWriteScope(target, seg.cwd, seg.home);
 
