@@ -55,8 +55,21 @@ const positionalOperands = (args: readonly string[]): readonly string[] => {
   return operands;
 };
 
+// A forced update of a remote-tracking ref cannot overwrite a local branch or the work tree.
+const forcesRemoteTracking = (refspec: string): boolean => {
+  const destination = refspec.slice(refspec.lastIndexOf(':') + 1);
+
+  return (
+    refspec.includes(':') &&
+    destination.startsWith('refs/remotes/') &&
+    !destination.includes('..') &&
+    refspec.startsWith('+') &&
+    refspec.split('+').length === 2
+  );
+};
+
 const refspecProblem = (refspec: string): string | null => {
-  if (refspec.includes('+')) {
+  if (refspec.includes('+') && !forcesRemoteTracking(refspec)) {
     return `\`${refspec}\` forces the update`;
   }
 

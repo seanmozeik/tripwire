@@ -49,7 +49,10 @@ import { executionDecision } from './git/execution';
 import { handleFetch, handlePull } from './git/fetch';
 import { expandLongOptions } from './git/long-options';
 import { hasShortOption } from './git/option-match';
+import { createPatchLedger, recordPatches } from './git/patch-ledger';
+import { patchRootAllowed } from './git/patch-output';
 import { evalPush } from './git/push';
+import { redirectWritesFile } from './git/redirects';
 import { applyTouchesDirtyTree, branchForceDecision, destructiveRefDecision } from './git/refs';
 import { pullRebaseDecision, upstreamTrackingMissing } from './git/upstream';
 
@@ -507,9 +510,6 @@ const handleApply: Handler = (ctx) => {
       flag === '--unsafe-paths' ||
       flag === '--directory' ||
       flag.startsWith('--directory=') ||
-      flag === '--include' ||
-      flag.startsWith('--include=') ||
-      flag.startsWith('--exclude') ||
       flag === '-',
   );
 
@@ -1176,8 +1176,9 @@ const handleSubmoduleOrWorktree: Handler = ({ subcommand, subArgs }) => {
 
 // Git writes patches to the last `-o` it sees, so a second output directory can
 // hide the real destination behind a harmless first one.
-// A patch directory may be a temporary directory or a directory inside the
-// working tree other than `.git`. Anything else writes files outside the project.
+// A patch directory may be a temporary directory, any project under `~/dev`, a scratch directory
+// of the agent host, or a directory inside the working tree other than `.git`. Anything else
+// writes files outside the project.
 const patchDirectoryAllowed = (ctx: HandlerCtx, directory: string | null): boolean => {
   const { repoDir } = ctx.invocation;
 
@@ -1191,7 +1192,7 @@ const patchDirectoryAllowed = (ctx: HandlerCtx, directory: string | null): boole
 
   const target = realPlanned(path.resolve(repoDir, directory));
 
-  if (isUnderTemp(target, ctx.state.tempRoots)) {
+  if (isUnderTemp(target, ctx.state.tempRoots) || patchRootAllowed(target)) {
     return true;
   }
 
@@ -1217,7 +1218,7 @@ const handleFormatPatch: Handler = (ctx) => {
   if (directories.length === 1 && !patchDirectoryAllowed(ctx, directories[0] ?? null)) {
     return deny(
       'git-format-patch-output',
-      '`git format-patch -o` must write into a temporary directory or a directory inside the working tree other than `.git`. Pass a relative directory inside the project, or use `--stdout`.',
+      '`git format-patch -o` must write into a temporary directory, a project under `~/dev` other than `.git`, an agent scratch directory (`~/.claude/jobs`, `~/.claude/projects`), or a directory inside the working tree other than `.git`. Pass a relative directory inside the project, or use `--stdout`.',
     );
   }
 
@@ -1501,6 +1502,15 @@ const STABLE_HEADS: ReadonlySet<string> = new Set([
   'ls',
   'mkdir',
   'mktemp',
+  // Filters at the end of a pipeline. Their output redirects are checked on their own.
+  'tail',
+  'head',
+  'cat',
+  'wc',
+  'cut',
+  'tr',
+  'uniq',
+  'grep',
 ]);
 
 // `add` and `commit` write the index and move HEAD, so a later probe would
@@ -1520,7 +1530,7 @@ const fetchKeepsRefs = (args: readonly string[]): boolean =>
   );
 
 const keepsStateStable = (seg: ShellInvocation, inv: GitInvocation | null): boolean => {
-  if (seg.redirects.length > 0) {
+  if (seg.redirects.some((redirect) => redirectWritesFile(redirect))) {
     return false;
   }
 
@@ -1528,8 +1538,10 @@ const keepsStateStable = (seg: ShellInvocation, inv: GitInvocation | null): bool
     return STABLE_HEADS.has(seg.head);
   }
 
-  if (inv.subcommand === 'fetch' && !fetchKeepsRefs(inv.subArgs)) {
-    return false;
+  // A fetch without a refspec, prune or force writes remote-tracking refs and FETCH_HEAD only. It
+  // moves no local branch and touches no file of the work tree.
+  if (inv.subcommand === 'fetch') {
+    return fetchKeepsRefs(inv.subArgs);
   }
 
   return (
@@ -1635,6 +1647,7 @@ const bashGit = (
   const tempRoots = options.tempRoots ?? DEFAULT_TEMP_ROOTS;
   const aliasLookup = options.aliasLookup ?? createAliasLookup();
   const initDirectories: string[] = [];
+  const patches = createPatchLedger();
   let stable = true;
 
   for (const seg of program.invocations) {
@@ -1647,7 +1660,7 @@ const bashGit = (
         return dynamicDenial;
       }
 
-      const state: GitState = { probe, stable, initDirectories, tempRoots, aliasLookup };
+      const state: GitState = { probe, stable, initDirectories, tempRoots, aliasLookup, patches };
       const decision = applyRuleAction(evalGit(inv, config, state), ruleActions);
 
       if (decision.kind === 'warn') {
@@ -1661,6 +1674,15 @@ const bashGit = (
       if (created !== null) {
         initDirectories.push(created);
       }
+
+      recordPatches(patches, {
+        seg,
+        subcommand: inv.subcommand,
+        subArgs: inv.subArgs,
+        flags: flagsOf(inv.subArgs),
+        positional: positionalOf(inv.subArgs),
+        repoDir: inv.repoDir,
+      });
     }
 
     stable &&= keepsStateStable(seg, inv);

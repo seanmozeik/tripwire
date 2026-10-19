@@ -296,4 +296,4 @@ const handleSwitch: Handler = (ctx) => {
   return allow('bash-git');
 };
 
-export { handleCheckout, handleSwitch };
+export { branchExists, handleCheckout, handleSwitch };
