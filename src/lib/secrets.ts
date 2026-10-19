@@ -2,10 +2,14 @@
 // scanned content in memory and writes its JSON report to stdout.
 
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
 import { Result, Schema } from 'effect';
 
 import type { SecretScannerConfig } from './config';
+import { renderBetterleaksConfig } from './secret-allowlist';
 
 const BetterleaksFindingSchema = Schema.Struct({
   RuleID: Schema.String,
@@ -26,14 +30,30 @@ interface ScanSuccess {
   readonly redacted: string;
 }
 
-type ScanFailureCategory = 'missing-executable' | 'timeout' | 'non-zero-exit' | 'malformed-json';
+// Output above this size is not scanned. Betterleaks on multi-megabyte output
+// regularly exceeds the process timeout, which blocked the tool result anyway.
+const MAX_SCAN_BYTES = 4 * 1024 * 1024;
+
+interface ScanSkipped {
+  readonly ok: true;
+  readonly skipped: true;
+  readonly bytes: number;
+  readonly limitBytes: number;
+}
+
+type ScanFailureCategory =
+  | 'missing-executable'
+  | 'timeout'
+  | 'non-zero-exit'
+  | 'malformed-json'
+  | 'config-unavailable';
 
 interface ScanFailure {
   readonly ok: false;
   readonly category: ScanFailureCategory;
 }
 
-type ScanResult = ScanSuccess | ScanFailure;
+type ScanResult = ScanSuccess | ScanSkipped | ScanFailure;
 
 interface ScannerInvocation {
   readonly executable: string;
@@ -118,21 +138,74 @@ const summarizeHits = (
 const escapeRegExp = (value: string): string =>
   value.replaceAll(/[.*+?^${}()|[\]\\]/gu, String.raw`\$&`);
 
-// Replace every found secret in the original input with a tagged redaction.
+// Replace every found secret in the original input with a tagged redaction in
+// one pass. Findings are deduplicated by (Secret, RuleID) and one alternation
+// matches the longest secret first, so a tag can never be matched again.
 const redactWith = (input: string, findings: readonly BetterleaksFinding[]): string => {
-  let output = input;
-  // Sort by length descending so shorter matches that are substrings of
-  // Longer ones do not fire first and break the longer match.
-  const sorted = [...findings].toSorted((a, b) => b.Secret.length - a.Secret.length);
+  const ruleBySecret = new Map<string, string>();
 
-  for (const finding of sorted) {
-    if (finding.Secret !== '') {
-      output = output.replaceAll(finding.Secret, `[REDACTED:${finding.RuleID}]`);
+  for (const finding of findings) {
+    if (finding.Secret !== '' && !ruleBySecret.has(finding.Secret)) {
+      ruleBySecret.set(finding.Secret, finding.RuleID);
     }
   }
 
-  return output;
+  if (ruleBySecret.size === 0) {
+    return input;
+  }
+
+  const secrets = [...ruleBySecret.keys()].toSorted((a, b) => b.length - a.length);
+  const pattern = new RegExp(secrets.map((secret) => escapeRegExp(secret)).join('|'), 'gu');
+
+  return input.replaceAll(
+    pattern,
+    (matched) => `[REDACTED:${ruleBySecret.get(matched) ?? 'secret'}]`,
+  );
 };
+
+// The generated config is written once per process into a private directory.
+// The atomic rename means Betterleaks never reads a partial file.
+const generatedConfigs = new Map<string, string>();
+const generatedDirs: string[] = [];
+let cleanupRegistered = false;
+
+const removeGeneratedDirs = (): void => {
+  for (const dir of generatedDirs.splice(0)) {
+    try {
+      rmSync(dir, { force: true, recursive: true });
+    } catch {
+      // Best-effort cleanup of a temporary directory.
+    }
+  }
+};
+
+const generatedConfigPath = (config: SecretScannerConfig): string => {
+  const content = renderBetterleaksConfig(config.allowlists ?? []);
+  const cached = generatedConfigs.get(content);
+
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'tripwire-betterleaks-'));
+  generatedDirs.push(dir);
+
+  if (!cleanupRegistered) {
+    cleanupRegistered = true;
+    process.once('exit', removeGeneratedDirs);
+  }
+
+  const partial = path.join(dir, 'betterleaks.toml.partial');
+  const final = path.join(dir, 'betterleaks.toml');
+  writeFileSync(partial, content, { mode: 0o600 });
+  renameSync(partial, final);
+  generatedConfigs.set(content, final);
+
+  return final;
+};
+
+const scannerConfigPath = (config: SecretScannerConfig): string =>
+  config.configPath ?? generatedConfigPath(config);
 
 const scanAndRedact = (
   input: string,
@@ -143,12 +216,26 @@ const scanAndRedact = (
     return { ok: true, hits: [], redacted: input };
   }
 
+  const bytes = Buffer.byteLength(input, 'utf8');
+
+  if (bytes > MAX_SCAN_BYTES) {
+    return { ok: true, skipped: true, bytes, limitBytes: MAX_SCAN_BYTES };
+  }
+
+  let configPath: string;
+
+  try {
+    configPath = scannerConfigPath(config);
+  } catch {
+    return { ok: false, category: 'config-unavailable' };
+  }
+
   let processResult: ScannerProcessResult;
 
   try {
     processResult = runner({
       executable: config.executable,
-      args: BETTERLEAKS_ARGS,
+      args: [...BETTERLEAKS_ARGS, '--config', configPath],
       input,
       timeoutMs: config.timeoutMs,
     });
@@ -188,6 +275,7 @@ const scanAndRedact = (
 export type {
   BetterleaksFinding,
   ScanFailure,
+  ScanSkipped,
   ScanFailureCategory,
   ScannerInvocation,
   ScannerProcessResult,
@@ -196,4 +284,4 @@ export type {
   ScanSuccess,
 };
 
-export { escapeRegExp, scanAndRedact };
+export { MAX_SCAN_BYTES, escapeRegExp, scanAndRedact };

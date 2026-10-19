@@ -756,6 +756,12 @@ const program = Effect.gen(function* tripwireProgram() {
       return;
     }
 
+    if (decision.kind === 'warn') {
+      writeWarn(firstEvent, decision, host);
+
+      return;
+    }
+
     writeAllow(host);
 
     return;

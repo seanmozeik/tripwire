@@ -67,9 +67,11 @@ On Darwin arm64, the launchers select the optional `@seanmozeik/tripwire-darwin-
 
 ## Betterleaks
 
-Post-tool scanning requires Betterleaks 1.5.0 or later on `PATH`, unless personal config sets an absolute executable path. Tripwire sends tool output on stdin and reads the JSON report from stdout. It does not use a shell or a temporary scan file.
+Post-tool scanning requires Betterleaks 1.5.0 or later on `PATH`, unless personal config sets an absolute executable path. Tripwire sends tool output on stdin and reads the JSON report from stdout. It does not use a shell or a temporary scan file. It does write one generated Betterleaks config per process (`--config`, mode 0600, private temporary directory). The allowlist features were verified on Betterleaks 1.9.0.
 
-Scanner execution has its own process timeout. Missing executables, timeouts, non-zero exits, and malformed reports produce a post-tool denial on hosts that support one.
+Scanner execution has its own process timeout. Missing executables, timeouts, non-zero exits, and malformed reports produce a post-tool denial on hosts that support one. Output above 4 MiB is not scanned and gives a `secret-scanner-skipped` warning instead of a timeout. Claude Code and Codex receive the warning as context. Cursor receives it as `agent_message`.
+
+A secret block gives the redacted output once, in the `reason` field. Claude Code and Codex get `{"continue":true,"decision":"block","reason":...}`. Cursor post-tool hooks cannot replace output, so a block returns the allow shape. If a host shows the reason twice, the host repeats it: Tripwire writes it once.
 
 ## Shell parsing
 

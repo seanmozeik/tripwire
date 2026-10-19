@@ -34,13 +34,49 @@ Library imports always use `dist/index.js` and `dist/types`. They do not load or
 
 Post-tool scanning requires Betterleaks 1.5.0 or later. Install `betterleaks` on `PATH` before you enable a post-tool hook. The default command is `betterleaks`. You can set another executable path in personal config.
 
-Tripwire runs this command without a shell or temporary file:
+Tripwire runs this command without a shell. Tool output goes on stdin:
 
 ```text
-betterleaks stdin --report-format json --report-path -
+betterleaks stdin --report-format json --report-path - --config <generated config>
 ```
 
-Scanner failures are closed failures. If the executable is missing, times out, exits with an error, or returns malformed JSON, Tripwire sends a post-tool denial to hosts that support one. The error does not include scanned text, secret values, or raw scanner stderr.
+Scanner failures are closed failures. If the executable is missing, times out, exits with an error, or returns malformed JSON, Tripwire sends a post-tool denial to hosts that support one. The error does not include scanned text, secret values, or raw scanner stderr. A timeout message names `secretScanner.timeoutMs`; raise it in personal config (the default is 5000).
+
+Tool output larger than 4 MiB is not scanned. The call is allowed with a `secret-scanner-skipped` warning, because a scan of that size usually runs past the timeout. Narrow the output when it may hold credentials.
+
+### Built-in allowlist
+
+Tripwire writes a Betterleaks config once per process into a private temporary directory (mode 0600, atomic rename) and passes it with `--config`. It keeps the full default Betterleaks rule set (`[extend] useDefault = true`) and adds allowlists for shapes that cannot hold a usable credential:
+
+- `generic-password`: a type name after the label (`password: String?`), an identifier passed as a call argument (`password: password)`), and the placeholders `local`, `password`, `changeme`, `pass`, `example`, `test`, and `postgres`.
+- `generic-api-key`: Figma file keys in `figma.com` URLs and `fileKey` fields; 24, 32, and 64 character hex hashes under `cacheKey`, `slot_key`, `sha256`, `hash`, `digest`, `etag`, or `checksum`; hash values keyed by a `.sql` file name; `prompt_cache_key`; and UUIDs under `appAccountToken` or an owner-scoped id field such as `user_id`.
+- `generic-credential-uri`: the hosts `localhost`, `127.0.0.1`, `*.invalid`, `example` or `example.*`, and `your-database-host`, and the passwords `pass`, `password`, `user`, `localpw`, `changeme`, `example`, `test`, and `postgres`.
+- `jwt`: the published Supabase local-demo anon and service-role keys (issuer `supabase-demo`).
+- `curl-auth-header`: placeholders such as `YOUR_TOKEN_HERE` and `<token>`.
+
+A hash or key entry applies only when the whole line holds that one pair and no other long token. A real secret on the same line, as in minified JSON, is still reported. Provider keys, AWS key pairs, npm `_authToken` values, GitHub tokens, private keys, and connection URIs with a real host and password are not allowlisted.
+
+Two optional keys in `secretScanner` change this config:
+
+- `allowlists`: extra entries added after the built-in ones. Each entry has `description`, `rules` (Betterleaks rule IDs), `regexes` (RE2 patterns), and an optional `target` of `secret` (default), `match`, or `line`.
+- `configPath`: an absolute path to your own Betterleaks config. It replaces the generated config, so the built-in allowlist does not apply. It cannot combine with `allowlists`. Run `betterleaks config check -c <path>` first.
+
+```json
+{
+  "secretScanner": {
+    "executable": "betterleaks",
+    "timeoutMs": 8000,
+    "allowlists": [
+      {
+        "description": "Build ids in release logs",
+        "rules": ["generic-api-key"],
+        "target": "line",
+        "regexes": ["^build_id=[0-9a-f]{32}$"]
+      }
+    ]
+  }
+}
+```
 
 ## Install agent hooks
 

@@ -4,6 +4,7 @@
 
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
+import nodePath from 'node:path';
 
 import { Cause, Data, Effect, Schema } from 'effect';
 
@@ -44,10 +45,33 @@ const ToolPolicySchema = Schema.Struct({
   match: Schema.optional(ToolPolicyMatchSchema),
 });
 
+const SecretAllowlistEntrySchema = Schema.Struct({
+  description: Schema.String,
+  rules: Schema.NonEmptyArray(Schema.String),
+  target: Schema.optional(Schema.Literals(['secret', 'match', 'line'])),
+  regexes: Schema.NonEmptyArray(Schema.String),
+});
+
+// `configPath` replaces the built-in Betterleaks config, so it cannot combine
+// with inline allowlists that extend that config.
 const SecretScannerConfigSchema = Schema.Struct({
   executable: Schema.String,
   timeoutMs: Schema.Finite.check(Schema.isGreaterThan(0)),
-});
+  configPath: Schema.optional(
+    Schema.String.check(
+      Schema.makeFilter((value: string) =>
+        nodePath.isAbsolute(value) ? true : 'secretScanner.configPath must be an absolute path',
+      ),
+    ),
+  ),
+  allowlists: Schema.optional(Schema.Array(SecretAllowlistEntrySchema)),
+}).check(
+  Schema.makeFilter((value) =>
+    value.configPath !== undefined && value.allowlists !== undefined
+      ? 'secretScanner.configPath and secretScanner.allowlists cannot be combined'
+      : true,
+  ),
+);
 
 const ConfigSchema = Schema.Struct({
   git: Schema.optional(GitConfigSchema),
