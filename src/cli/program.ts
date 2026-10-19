@@ -80,7 +80,11 @@ const buildToolInput = (
     return { file_path: path ?? '', content: content ?? '' };
   }
 
-  if (tool === 'Edit' || tool === 'MultiEdit') {
+  if (tool === 'MultiEdit') {
+    return { file_path: path ?? '', edits: [{ old_string: '', new_string: content ?? '' }] };
+  }
+
+  if (tool === 'Edit') {
     return { file_path: path ?? '', old_string: '', new_string: content ?? '' };
   }
 

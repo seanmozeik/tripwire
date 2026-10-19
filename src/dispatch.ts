@@ -20,20 +20,17 @@ import { cursorHost, normalizeHookInput, type HookHost } from './lib/cursor';
 import { type Decision, allow, deny, merge } from './lib/decision';
 import {
   type BashInput,
-  type EditInput,
   type HookEvent,
   type ResolvedHookEvent,
   resolveHookEvent,
   HookEventSchema,
   type ReadInput,
-  type WriteInput,
   isBashInput,
-  isEditInput,
   isReadInput,
-  isWriteInput,
   decodeCodeInput,
   decodeExecInput,
 } from './lib/event.ts';
+import { fileWriteTargets } from './lib/file-write-targets';
 import { THROTTLED_HINT_RULES, shouldEmitHint } from './lib/hint-throttle';
 import { logError } from './lib/log';
 import { setReadAllowPaths } from './lib/read-allow-paths';
@@ -407,43 +404,35 @@ const collectPreToolUseRules = (
     return rules;
   }
 
-  const isEdit = (tool === 'Edit' || tool === 'MultiEdit') && isEditInput(input);
-  const isWrite = tool === 'Write' && isWriteInput(input);
+  for (const target of fileWriteTargets(input)) {
+    rules.push({
+      name: 'path-protect',
+      fn: () => pathProtect(target, { projectConfigEditable: true }),
+    });
 
-  if (isEdit) {
-    const i: EditInput = input;
-    rules.push(
-      { name: 'path-protect', fn: () => pathProtect(i, { projectConfigEditable: true }) },
-      { name: 'lazy-code', fn: () => lazyCode(i) },
-    );
-  } else if (isWrite) {
-    const i: WriteInput = input;
-    rules.push(
-      { name: 'path-protect', fn: () => pathProtect(i, { projectConfigEditable: true }) },
-      { name: 'lazy-code', fn: () => lazyCode(i) },
-    );
+    if ('old_string' in target || 'content' in target) {
+      rules.push({ name: 'lazy-code', fn: () => lazyCode(target) });
+    }
   }
 
   return rules;
 };
 
+// Every tool result is scanned. The rule walks the response for string leaves,
+// so a tool with an unknown response shape cannot return a secret unseen.
 const collectPostToolUseRules = (
   tool: string,
   response: unknown,
   secretScanner: SecretScannerConfig,
 ): Rule[] => {
-  if (tool === 'Bash' || tool === 'PowerShell' || tool === 'Read' || tool === 'WebFetch') {
-    const scanTool = tool === 'PowerShell' ? 'Bash' : tool;
+  const scanTool = tool === 'PowerShell' ? 'Bash' : tool;
 
-    return [
-      {
-        name: 'post-secret-scrub',
-        fn: () => postSecretScrub({ toolName: scanTool, response, secretScanner }),
-      },
-    ];
-  }
-
-  return [];
+  return [
+    {
+      name: 'post-secret-scrub',
+      fn: () => postSecretScrub({ toolName: scanTool, response, secretScanner }),
+    },
+  ];
 };
 
 // Repeating advisory hints show once per session. A deny or ask is never

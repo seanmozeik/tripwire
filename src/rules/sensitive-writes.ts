@@ -68,7 +68,7 @@ const HOME_FAMILIES: readonly Family[] = [
 const ANYWHERE: readonly ProtectedPathSpec[] = [
   {
     rule: 'git-hook-config',
-    pattern: /(?<prefix>^|\/)\.git\/(?:hooks\/|config$)/u,
+    pattern: /(?<prefix>^|\/)\.git\/(?:modules\/.+\/)?(?:hooks\/|config$)/u,
     message:
       'Git hooks and .git/config run commands on later Git operations. Refuse to write them. Use `git config` where the Git rules allow it, or ask the user to add the hook.',
   },

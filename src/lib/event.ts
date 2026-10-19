@@ -81,19 +81,70 @@ const isWriteInput = (x: unknown): x is WriteInput =>
 const isReadInput = (x: unknown): x is ReadInput =>
   isRecord(x) && typeof x['file_path'] === 'string';
 
-// Extract any string payload from a tool_response we can scan for secrets.
-// Returns concatenated stdout/stderr for Bash, content for Read, or '' if
-// Nothing is recognizable.
+// Leaves shorter than this cannot hold a credential worth scanning.
+const MIN_LEAF_CHARS = 16;
+const MAX_LEAVES = 2000;
+const MAX_DEPTH = 12;
+
+// Every string leaf of a JSON value above the length floor: text blocks, match
+// lists, file lists, nested results. Keys are not scanned.
+const stringLeaves = (value: unknown): string[] => {
+  const leaves: string[] = [];
+
+  const visit = (node: unknown, depth: number): void => {
+    if (leaves.length >= MAX_LEAVES || depth > MAX_DEPTH) {
+      return;
+    }
+
+    if (typeof node === 'string') {
+      if (node.length > MIN_LEAF_CHARS) {
+        leaves.push(node);
+      }
+
+      return;
+    }
+
+    if (Array.isArray(node)) {
+      const items: readonly unknown[] = node;
+
+      for (const item of items) {
+        visit(item, depth + 1);
+      }
+
+      return;
+    }
+
+    if (isRecord(node)) {
+      for (const item of Object.values(node)) {
+        visit(item, depth + 1);
+      }
+    }
+  };
+
+  visit(value, 0);
+
+  return leaves;
+};
+
+// Extract the string payload of a tool_response for secret scanning. Bash
+// returns stdout and stderr and Read returns content. Every other tool (Grep,
+// Glob, Task, MCP results, WebSearch, WebFetch, notebook cells) has its string
+// leaves joined, so no response shape escapes the scan.
 const extractResponseText = (toolName: string, response: unknown): string => {
+  if (typeof response === 'string') {
+    return response;
+  }
+
   if (!isRecord(response)) {
-    return '';
+    return Array.isArray(response) ? stringLeaves(response).join('\n') : '';
   }
 
   if (toolName === 'Bash') {
     const stdout = typeof response['stdout'] === 'string' ? response['stdout'] : '';
     const stderr = typeof response['stderr'] === 'string' ? response['stderr'] : '';
+    const text = [stdout, stderr].filter((part) => part.length > 0).join('\n');
 
-    return [stdout, stderr].filter((text) => text.length > 0).join('\n');
+    return text.length > 0 ? text : stringLeaves(response).join('\n');
   }
 
   if (toolName === 'Read') {
@@ -103,11 +154,12 @@ const extractResponseText = (toolName: string, response: unknown): string => {
 
     const { file } = response;
 
-    return isRecord(file) && typeof file['content'] === 'string' ? file['content'] : '';
+    if (isRecord(file) && typeof file['content'] === 'string') {
+      return file['content'];
+    }
   }
 
-  // Best-effort fallback: stringify and let the scanner do its thing.
-  return typeof response['content'] === 'string' ? response['content'] : '';
+  return stringLeaves(response).join('\n');
 };
 
 export type {
@@ -127,6 +179,7 @@ export {
   extractResponseText,
   isBashInput,
   isEditInput,
+  isRecord,
   isReadInput,
   isWriteInput,
   decodeCodeInput,

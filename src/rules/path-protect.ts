@@ -1,7 +1,9 @@
+import { homedir } from 'node:os';
 import path from 'node:path';
 
 import { type Decision, allow, deny } from '../lib/decision';
 import type { EditInput, WriteInput } from '../lib/event';
+import type { PathOnlyTarget } from '../lib/file-write-targets';
 import { resolveExistingPath, resolveWritePath } from '../lib/path-resolution';
 import { homeDirectories, sensitiveWriteSpecs } from './sensitive-writes';
 
@@ -58,12 +60,41 @@ const protections: readonly ProtectedPathSpec[] = [
   },
 ];
 
+// The default file systems on macOS and Windows ignore case, so `.ENV` and
+// `.Env` name the same file as `.env`. Every protected pattern is matched
+// without case.
+const caseInsensitive = new WeakMap<RegExp, RegExp>();
+
+const withoutCase = (pattern: RegExp): RegExp => {
+  if (pattern.flags.includes('i')) {
+    return pattern;
+  }
+
+  const cached = caseInsensitive.get(pattern);
+
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const rebuilt = new RegExp(pattern.source, `${pattern.flags}i`);
+  caseInsensitive.set(pattern, rebuilt);
+
+  return rebuilt;
+};
+
+// A host can pass `~/file` without expanding it. Check the home-relative path
+// as well as the literal one.
+const expandTilde = (submittedPath: string): string =>
+  submittedPath === '~' || submittedPath.startsWith('~/')
+    ? path.join(homedir(), submittedPath.slice(1))
+    : submittedPath;
+
 const classifyProtectedPath = (
   submittedPath: string,
   access: PathAccess,
   specs: readonly ProtectedPathSpec[],
 ): ProtectedPathSpec | null => {
-  const absolutePath = path.resolve(submittedPath);
+  const absolutePath = path.resolve(expandTilde(submittedPath));
 
   const resolvedPath =
     access === 'write' ? resolveWritePath(absolutePath) : resolveExistingPath(absolutePath);
@@ -76,7 +107,7 @@ const classifyProtectedPath = (
 
   for (const candidate of candidates) {
     for (const spec of specs) {
-      if (spec.pattern.test(candidate)) {
+      if (withoutCase(spec.pattern).test(candidate)) {
         return spec;
       }
     }
@@ -98,7 +129,10 @@ const isProjectLevel = (filePath: string): boolean => {
   return !homeDirectories().includes(directory);
 };
 
-const pathProtect = (input: EditInput | WriteInput, options: PathProtectOptions = {}): Decision => {
+const pathProtect = (
+  input: EditInput | WriteInput | PathOnlyTarget,
+  options: PathProtectOptions = {},
+): Decision => {
   const specs = [...protections, ...sensitiveWriteSpecs('')];
   const protection = classifyProtectedPath(input.file_path, 'write', specs);
 
