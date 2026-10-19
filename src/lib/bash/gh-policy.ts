@@ -107,7 +107,7 @@ const verdict = (rule: string, action: 'deny' | 'ask', message: string): GhVerdi
 const WRITE_ADVICE: ReadonlyMap<string, string> = new Map([
   [
     'pr',
-    'Pull request writes (merge, close, edit, comment, review, create, ready, reopen) go through `prdr`. Read with `gh pr view|list|status|checks|diff`.',
+    'Pull request writes (merge, close, edit, comment, review, create, ready, reopen) normally go through `prdr`; this one needs confirmation. Read with `gh pr view|list|status|checks|diff`.',
   ],
   [
     'auth',
@@ -180,8 +180,13 @@ const groupVerdict = (seg: ShellInvocation, group: string, sub: string): GhVerdi
     );
   }
 
-  return READ_ONLY.get(group)?.has(sub) === true
-    ? null
+  if (READ_ONLY.get(group)?.has(sub) === true) {
+    return null;
+  }
+
+  // Pull request writes are routine agent work: confirm each one instead of refusing it.
+  return group === 'pr'
+    ? verdict('gh-write', 'ask', writeMessage(group, sub))
     : verdict('gh-write', 'deny', writeMessage(group, sub));
 };
 
