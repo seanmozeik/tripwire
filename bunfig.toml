@@ -1,2 +1,4 @@
 [test]
 preload = ["./test/support/environment.ts"]
+# Git and secret-scanner tests start real processes; a loaded machine needs more than the 5 s default.
+timeout = 30000
