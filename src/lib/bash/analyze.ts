@@ -22,8 +22,6 @@ import {
   applyAssignment,
   type AssignmentEffect,
   basename,
-  forgetPositionalsAfterShift,
-  forgetsEveryVariable,
   globSegmentTemplate,
   hasAllowBypass,
   isExactAssignmentBinding,
@@ -31,12 +29,9 @@ import {
   rangeOf,
 } from './analyze-helpers';
 import {
-  assignedNameOf,
   dynamicBinding,
   invalidateArithmeticBinding,
   joinBindings,
-  restoreDeclaredBinding,
-  variableWriteTargets,
   visitRepeatedBindings,
 } from './bindings';
 import { changeDirectory, recordCreatedDirectories } from './cwd';
@@ -48,15 +43,10 @@ import {
   replaceEnvironment,
 } from './environment-merge';
 import { ExecutionInspector } from './execution';
+import { collectFunctionWrites, defineAliases, removeAliases } from './scope-effects';
 import { joinStartup } from './startup';
-import {
-  isDirectoryChange,
-  mayChangeDirectory,
-  mayChangeHome,
-  forgetSourcedTemporaryDirectory,
-  mayMutateHomeIndirectly,
-} from './state-effects';
-import { noteTempHazard, taintMark } from './temp-taint';
+import { isDirectoryChange, mayChangeDirectory, mayChangeHome } from './state-effects';
+import { taintMark } from './temp-taint';
 import { inheritedTemporaryDirectory } from './tmpdir';
 import type {
   BashAnalysisOptions,
@@ -85,7 +75,7 @@ import {
   trustedTempWord,
   wordIsStatic,
 } from './values';
-import { skipHeadRenamingPrefix } from './wrappers';
+import { applyVariableBuiltin, type VariableBuiltinSink } from './variable-builtins';
 
 interface VisitContext {
   readonly inspectedPipelineInput: boolean;
@@ -114,6 +104,16 @@ class BashAnalyzer {
   readonly #functionWrites = new Map<string, Set<string>>();
   readonly #execution: ExecutionInspector;
   readonly #options: BashAnalysisOptions;
+  readonly #variableSink: VariableBuiltinSink = {
+    addDiagnostic: (kind, message, range) => {
+      this.#addDiagnostic(kind, message, range);
+    },
+    environmentAssignments: this.#environmentAssignments,
+    currentFunctionLocals: () => this.#functionScopes.at(-1)?.localNames,
+    noteLastPipe: () => {
+      this.#lastPipeRunsInShell = true;
+    },
+  };
   #nextInvocationId = 1;
   #nextPipelineId = 1;
   #lastPipeRunsInShell = false;
@@ -692,13 +692,15 @@ class BashAnalyzer {
     }
 
     if (invocation.head === 'alias') {
-      this.#defineAliases(invocation, environment);
+      defineAliases(invocation, environment, (kind, message, range) => {
+        this.#addDiagnostic(kind, message, range);
+      });
 
       return;
     }
 
     if (invocation.head === 'unalias') {
-      this.#removeAliases(invocation, environment);
+      removeAliases(invocation, environment, this.#activeAliases);
 
       return;
     }
@@ -711,7 +713,7 @@ class BashAnalyzer {
     );
 
     this.#execution.inspectWrapper(invocation, executionEnvironment, context, inlineShellSource);
-    this.#applyVariableBuiltin(invocation, environment);
+    applyVariableBuiltin(invocation, environment, this.#variableSink);
 
     if (
       assignmentEffects.some((effect) => effect.name === 'CDPATH') &&
@@ -1421,43 +1423,20 @@ class BashAnalyzer {
         }
       }
 
-      this.#recordFunctionWrites(name, bindingsBefore, callEnvironment, excludedVariables);
+      this.#functionWrites.set(
+        name,
+        collectFunctionWrites(
+          this.#functionWrites.get(name) ?? new Set<string>(),
+          bindingsBefore,
+          callEnvironment,
+          excludedVariables,
+        ),
+      );
       propagateFunctionEffects(environment, callEnvironment, excludedVariables);
     } finally {
       this.#functionScopes.pop();
       this.#activeFunctions.delete(name);
     }
-  }
-
-  #recordFunctionWrites(
-    name: string,
-    before: ReadonlyMap<string, ShellWord>,
-    after: Environment,
-    excluded: ReadonlySet<string>,
-  ): void {
-    const written = this.#functionWrites.get(name) ?? new Set<string>();
-
-    for (const [variable, word] of after.bindings) {
-      const previous = before.get(variable);
-
-      if (
-        !excluded.has(variable) &&
-        !/^[0-9]+$/u.test(variable) &&
-        (previous?.kind !== word.kind ||
-          previous.value !== word.value ||
-          previous.segmentTemplate !== word.segmentTemplate)
-      ) {
-        written.add(variable);
-      }
-    }
-
-    for (const variable of before.keys()) {
-      if (!excluded.has(variable) && !/^[0-9]+$/u.test(variable) && !after.bindings.has(variable)) {
-        written.add(variable);
-      }
-    }
-
-    this.#functionWrites.set(name, written);
   }
 
   #invokeAlias(
@@ -1545,41 +1524,6 @@ class BashAnalyzer {
     }
   }
 
-  #defineAliases(invocation: ShellInvocation, environment: Environment): void {
-    for (const word of invocation.words.slice(1)) {
-      if (word.kind === 'literal') {
-        const equalsIndex = word.value.indexOf('=');
-
-        if (equalsIndex !== -1) {
-          const name = word.value.slice(0, equalsIndex);
-
-          if (/^[A-Za-z_][A-Za-z0-9_]*$/u.test(name)) {
-            environment.aliases.set(name, word.value.slice(equalsIndex + 1));
-          } else {
-            this.#addDiagnostic('alias', `Invalid alias name: ${name}`, word.range);
-          }
-        }
-      } else {
-        this.#addDiagnostic('alias', 'An alias definition is computed at runtime.', word.range);
-      }
-    }
-  }
-
-  #removeAliases(invocation: ShellInvocation, environment: Environment): void {
-    if (invocation.tokens.includes('-a')) {
-      environment.aliases.clear();
-
-      return;
-    }
-
-    for (const word of invocation.words.slice(1)) {
-      if (word.kind === 'literal') {
-        environment.aliases.delete(word.value);
-        this.#activeAliases.delete(word.value);
-      }
-    }
-  }
-
   #emitSynthetic(
     words: readonly ShellWord[],
     parent: ShellInvocation,
@@ -1596,7 +1540,7 @@ class BashAnalyzer {
     );
 
     if (invocation !== null) {
-      this.#applyVariableBuiltin(invocation, environment);
+      applyVariableBuiltin(invocation, environment, this.#variableSink);
       this.#execution.inspectWrapper(
         invocation,
         environment,
@@ -1635,140 +1579,6 @@ class BashAnalyzer {
         word.range,
       );
     }
-  }
-
-  #applyVariableBuiltin(invocation: ShellInvocation, environment: Environment): void {
-    if (
-      invocation.head === 'export' &&
-      invocation.flags.some((flag) => flag === '-f' || /^-[^-]*f/u.test(flag))
-    ) {
-      this.#addDiagnostic(
-        'function',
-        'Exported functions can execute in a nested shell outside the local call binding.',
-        invocation.range,
-      );
-    }
-
-    if (['command', 'builtin'].includes(invocation.head)) {
-      const words = invocation.words.slice(skipHeadRenamingPrefix(invocation));
-      const [head] = words;
-
-      if (head?.kind === 'literal') {
-        this.#applyVariableBuiltin({ ...invocation, head: head.value, words }, environment);
-      }
-
-      return;
-    }
-
-    noteTempHazard(invocation, environment.taint);
-    forgetPositionalsAfterShift(invocation, environment);
-
-    if (mayMutateHomeIndirectly(invocation)) {
-      environment.bindings.delete('HOME');
-    }
-
-    forgetSourcedTemporaryDirectory(invocation, environment);
-
-    if (this.#forgetsVariables(invocation, environment)) {
-      return;
-    }
-
-    if (this.#applyVariableWrite(invocation, environment)) {
-      return;
-    }
-
-    if (invocation.head === 'unset') {
-      for (const word of invocation.words.slice(1)) {
-        if (/^[A-Za-z_][A-Za-z0-9_]*$/u.test(word.value)) {
-          environment.temps.delete(word.value);
-          environment.bindings.delete(word.value);
-        }
-      }
-
-      return;
-    }
-
-    if (!['export', 'readonly', 'declare', 'typeset', 'local'].includes(invocation.head)) {
-      return;
-    }
-
-    const functionScope = this.#functionScopes.at(-1);
-
-    for (const word of invocation.words.slice(1)) {
-      const name = assignedNameOf(word);
-
-      if (name === undefined && word.kind === 'dynamic') {
-        this.#addDiagnostic(
-          'dynamic-shell-source',
-          'A computed environment variable name can change how later commands execute.',
-          word.range,
-        );
-      }
-
-      if (name !== undefined) {
-        this.#environmentAssignments.add(name);
-
-        if (invocation.head === 'local') {
-          functionScope?.localNames.add(name);
-        }
-
-        const previous = environment.bindings.get(name);
-        environment.temps.delete(name);
-        environment.bindings.delete(name);
-        restoreDeclaredBinding(invocation, word, previous, environment);
-      }
-    }
-  }
-
-  // Builtins that run unread source, fire a trap, or assign through a name reference can change
-  // Any variable; the AST does not expose their destinations.
-  #forgetsVariables(invocation: ShellInvocation, environment: Environment): boolean {
-    if (invocation.head === 'shopt' && invocation.tokens.includes('lastpipe')) {
-      this.#lastPipeRunsInShell = true;
-    }
-
-    if (!forgetsEveryVariable(invocation)) {
-      return false;
-    }
-
-    for (const [name, word] of environment.bindings) {
-      environment.bindings.set(name, dynamicBinding(word));
-    }
-
-    environment.temps.clear();
-
-    if (['source', '.'].includes(invocation.head)) {
-      environment.bindings.delete('HOME');
-    }
-
-    // A name-reference declaration still records its own assignments below.
-    return !['declare', 'typeset', 'local', 'export', 'readonly'].includes(invocation.head);
-  }
-
-  #applyVariableWrite(invocation: ShellInvocation, environment: Environment): boolean {
-    const targets = variableWriteTargets(invocation);
-
-    if (targets === null) {
-      return false;
-    }
-
-    for (const target of targets) {
-      const name = assignedNameOf(target);
-
-      if (target.kind !== 'literal' || name !== target.value) {
-        this.#addDiagnostic(
-          'dynamic-shell-source',
-          'A computed environment variable name can change how later commands execute.',
-          target.range,
-        );
-      } else {
-        environment.temps.delete(name);
-        environment.bindings.set(name, dynamicBinding(target));
-        this.#environmentAssignments.add(name);
-      }
-    }
-
-    return true;
   }
 }
 
