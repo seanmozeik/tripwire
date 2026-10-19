@@ -439,7 +439,7 @@ bunTest.describe('plumbing classification', () => {
       .toBe('allow');
     bunTest
       .expect(decide(`git format-patch -o ${top}/patches origin/main`, dir, { tempRoots: [] }).kind)
-      .toBe('warn');
+      .toBe('deny');
   });
 
   bunTest.test('classifies git apply as a write with a literal-path guard', () => {
