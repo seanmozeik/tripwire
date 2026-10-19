@@ -202,6 +202,64 @@ bunTest.test('earlier commands cannot alter checked configuration', () => {
   bunTest.expect(inspect('env MISE_ENV=unknown mise exec --')).toBe('deny');
 });
 
+bunTest.test.each([
+  'rg fictional . | head; mise exec --',
+  'ls; mise exec --',
+  'git status --short; mise exec --',
+  'git diff --name-only | head -5; mise exec --',
+  'cat README.md | wc -l; mise exec --',
+])('read-only earlier commands keep checked startup: %s', (wrapper) => {
+  write('project/mise.toml', '[tools]\npython="3.13"');
+  bunTest.expect(inspect(wrapper)).toBe('allow');
+  bunTest.expect(inspect(wrapper, 'import os; os.remove("/")')).toBe('deny');
+});
+
+bunTest.test.each([
+  'rg --pre ./fictional.sh needle .; mise exec --',
+  'git diff --output=../mise.toml; mise exec --',
+  'git checkout -- .; mise exec --',
+  'fd -x touch ../mise.toml; mise exec --',
+  'sort -o ../mise.toml fictional.toml; mise exec --',
+  'tee ../mise.toml < fictional.toml; mise exec --',
+  'cat fictional.toml > ../mise.toml; mise exec --',
+  'ls; cp fictional.toml ../mise.toml; mise exec --',
+])('mutating earlier commands cannot alter checked configuration: %s', (wrapper) => {
+  write('project/mise.toml', '[tools]\npython="3.13"');
+  bunTest.expect(inspect(wrapper)).toBe('deny');
+});
+
+bunTest.test('mise exec -C accepts a literal-assigned directory variable', () => {
+  write('project/mise.toml', '[tools]\npython="3.13"');
+  mkdirSync(path.join(root, 'project/app'), { recursive: true });
+  const base = path.join(root, 'project');
+
+  bunTest.expect(inspect(`W=${base}; mise exec -C $W/app --`)).toBe('allow');
+  bunTest.expect(inspect(`W=${base}; mise exec -C "$W/app" --`)).toBe('allow');
+  bunTest.expect(inspect('mise exec -C $UNKNOWN/app --')).toBe('deny');
+  write('project/app/mise.toml', '[env]\nPYTHONSTARTUP="payload.py"');
+  bunTest.expect(inspect(`W=${base}; mise exec -C $W/app --`)).toBe('deny');
+});
+
+bunTest.test('mise trust accepts an existing directory or config file only', () => {
+  write('project/mise.toml', '[tools]\npython="3.13"');
+  write('project/package.json', '{}');
+
+  const trust = (target: string): string =>
+    decideBash(`mise trust ${target}`, {}, { cwd: path.join(root, 'project/child') }).kind;
+
+  bunTest.expect(trust(path.join(root, 'project'))).toBe('allow');
+  bunTest.expect(trust(path.join(root, 'project/mise.toml'))).toBe('allow');
+  bunTest.expect(trust('..')).toBe('allow');
+  bunTest.expect(trust('')).toBe('allow');
+  bunTest.expect(trust(path.join(root, 'project/package.json'))).toBe('deny');
+  bunTest.expect(trust(path.join(root, 'missing'))).toBe('deny');
+  bunTest.expect(trust('--all')).toBe('deny');
+  bunTest
+    .expect(trust(`${path.join(root, 'project')} ${path.join(root, 'project/child')}`))
+    .toBe('deny');
+  bunTest.expect(trust('"$TARGET"')).toBe('deny');
+});
+
 bunTest.test.each(['MISE_OVERRIDE_CONFIG_FILENAMES', 'MISE_DEFAULT_CONFIG_FILENAME'])(
   'static config filenames from %s',
   (variable) => {

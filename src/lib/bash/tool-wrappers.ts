@@ -1,4 +1,5 @@
 import { miseStartupSafe } from '../mise/startup';
+import { miseTrustIsSafe } from '../mise/trust';
 import { resolveDirectory } from './cwd';
 import type { ExecutionContext, ExecutionHost } from './execution-types';
 import { joinStartup, UNKNOWN_STARTUP } from './startup';
@@ -254,6 +255,10 @@ const inspectToolWrapper = (
   const spec = Object.hasOwn(specs, invocation.head) ? specs[invocation.head] : undefined;
 
   if (spec === undefined) {
+    return false;
+  }
+
+  if (miseTrustIsSafe(invocation, environment.cwd)) {
     return false;
   }
 
