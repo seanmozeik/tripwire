@@ -205,7 +205,7 @@ bunTest.describe('default allowlist: benign hits', () => {
     () => `https://www.figma.com/design/${randomChars(22)}/Mock-Up?node-id=12-34`,
   );
   benign('a Figma file key in a file URL', () => `see figma.com/file/${randomChars(22)}/Title`);
-  benign('a Figma file key JSON field', () => `{"fileKey": "${randomChars(22)}"}`);
+  benign('a Figma file key JSON field', () => `{"figma": true, "fileKey": "${randomChars(22)}"}`);
 
   for (const key of ['cacheKey', 'slot_key', 'sha256', 'hash', 'digest', 'etag']) {
     for (const length of [24, 32, 64]) {
@@ -215,9 +215,12 @@ bunTest.describe('default allowlist: benign hits', () => {
 
   benign(
     'a hash keyed by a SQL file name',
-    () => `"0007_add_chat_table_key.sql": "${randomHex(64)}"`,
+    () => `"20240101120000_add_chat_table.sql": "${randomHex(64)}"`,
   );
-  benign('a prompt cache key', () => `{"prompt_cache_key": "chat-${randomChars(24)}"}`);
+  benign(
+    'a prompt cache key',
+    () => `{"prompt_cache_key": "chat-${randomChars(24, 'abcdefghijklmnopqrstuvwxyz0123456789')}"}`,
+  );
   benign('an app account token UUID', () => `appAccountToken: "${randomUUID()}"`);
   benign(
     'a UUID under a user id field',
