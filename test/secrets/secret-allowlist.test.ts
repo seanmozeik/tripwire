@@ -1,5 +1,5 @@
 import * as bunTest from 'bun:test';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -73,15 +73,23 @@ const hits = (text: string): readonly string[] => {
   return result.hits.map((hit) => hit.rule);
 };
 
-// A published demo token from the Supabase local stack. It is built from the
-// public header and issuer, with a random signature, so the test holds no
-// literal key.
+// The published demo tokens from the Supabase local stack. `supabase start`
+// signs them with a public secret, so the test rebuilds them with an HMAC and
+// holds no literal key.
+const DEMO_SECRET = 'super-secret-jwt-token-with-at-least-32-characters-long';
+
+const signedJwt = (payload: string, secret: string): string => {
+  const unsigned = `${base64Url('{"alg":"HS256","typ":"JWT"}')}.${base64Url(payload)}`;
+  const signature = createHmac('sha256', secret).update(unsigned).digest('base64url');
+
+  return `${unsigned}.${signature}`;
+};
+
 const demoJwt = (role: string): string =>
-  [
-    base64Url('{"alg":"HS256","typ":"JWT"}'),
-    base64Url(`{"iss":"supabase-demo","role":"${role}","exp":1983812996}`),
-    randomChars(43, `${ALNUM}-_`),
-  ].join('.');
+  signedJwt(`{"iss":"supabase-demo","role":"${role}","exp":1983812996}`, DEMO_SECRET);
+
+// A token that keeps the demo issuer but is signed with a private secret.
+const forgedDemoJwt = (payload: string): string => signedJwt(payload, randomChars(40));
 
 const otherJwt = (): string =>
   [
@@ -198,8 +206,12 @@ bunTest.describe('default allowlist: benign hits', () => {
   benign('an invalid-TLD URI', () => 'http://user:password@db.invalid/app');
   benign('an example-host URI', () => 'postgres://user:localpw@db.example.com/app');
   benign(
-    'a URI with a placeholder host',
-    () => `postgres://app:${randomChars(14)}@your-database-host:5432/db`,
+    'a URI with a placeholder password on a real host',
+    () => 'postgres://user:pass@db.corp.net/app',
+  );
+  benign(
+    'a password identifier argument',
+    () => 'login(host: h, password: userPassword, port: 1)\nopen(d, password: db_password)',
   );
 
   benign('the Supabase demo anon JWT', () => `SUPABASE_ANON_KEY=${demoJwt('anon')}`);
@@ -284,4 +296,195 @@ bunTest.describe('default allowlist: true positives', () => {
     () => `secret_key: ${randomHex(64)}`,
     'generic-api-key',
   );
+});
+
+const redact = (text: string): string => {
+  const result = scanAndRedact(text, scannerConfig);
+
+  if (!result.ok || 'skipped' in result) {
+    throw new Error('scan failed in test');
+  }
+
+  return result.redacted;
+};
+
+const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+
+// Betterleaks cannot tell two findings on one line apart for a key-name entry,
+// so the entry fails closed: the real secret beside an allowed value is always
+// redacted. The allowed value may be redacted with it.
+const pairBlocked = (
+  name: string,
+  length: number,
+  build: (kept: string, secret: string) => string,
+): void => {
+  bunTest.test.skipIf(skip)(`redacts the second secret for ${name}`, () => {
+    const kept = name.startsWith('fileKey') ? randomChars(22) : randomHex(32);
+    let secret = randomChars(length);
+
+    // Regenerate until Betterleaks reports the secret on its own.
+    while (hits(build('0', secret)).length === 0) {
+      secret = randomChars(length);
+    }
+
+    const out = redact(build(kept, secret));
+    bunTest.expect(out).not.toContain(secret);
+  });
+};
+
+bunTest.describe('allowlist hardening', () => {
+  bunTest.describe('B1 exact Supabase demo tokens', () => {
+    benign('the demo anon token in an env line', () => `SUPABASE_ANON_KEY=${demoJwt('anon')}`);
+    benign(
+      'the demo service-role token',
+      () => `SUPABASE_SERVICE_ROLE_KEY=${demoJwt('service_role')}`,
+    );
+    blocked(
+      'a demo-issuer service-role token with a private signature',
+      () =>
+        `SUPABASE_SERVICE_ROLE_KEY=${forgedDemoJwt('{"iss":"supabase-demo","role":"service_role","exp":1983812996}')}`,
+      'jwt',
+    );
+    blocked(
+      'a demo-issuer anon token with an extra claim',
+      () =>
+        `key: ${signedJwt(`{"iss":"supabase-demo","role":"anon","exp":1983812996,"ref":"${randomChars(12)}"}`, DEMO_SECRET)}`,
+      'jwt',
+    );
+    blocked(
+      'a token with the issuer supabase-demo-prod',
+      () =>
+        `key: ${forgedDemoJwt(`{"iss":"supabase-demo-prod","role":"service_role","ref":"${randomChars(10)}"}`)}`,
+      'jwt',
+    );
+    blocked(
+      'a token with a longer payload that starts like the demo payload',
+      () =>
+        `key: ${signedJwt(`{"iss":"supabase-demo","role":"service_role","exp":1983812996,"sub":"${randomChars(16)}"}`, DEMO_SECRET)}`,
+      'jwt',
+    );
+  });
+
+  bunTest.describe('B2 anchored hash key names', () => {
+    const names = [
+      'HASH_SECRET',
+      'HASH_KEY',
+      'SECRET_HASH',
+      'PASSWORD_HASH_KEY',
+      'API_HASH_TOKEN',
+      'api_secret_hash',
+      'webhook_hash_secret',
+      'jwt_secret_hash',
+      'encryption_hash_key',
+      'signing_key_digest',
+      'etag_secret',
+      'SECRET_KEY_HASH_',
+      'sha256_token',
+      'checksum_key',
+      'prompt_cache_key_token',
+      'api_cache_key',
+      'cacheKeyToken',
+    ];
+
+    for (const name of names) {
+      blocked(`a hex value under ${name}`, () => `${name}=${randomHex(32)}`, 'generic-api-key');
+      blocked(
+        `a quoted hex value under ${name}`,
+        () => `{"${name}": "${randomHex(64)}"}`,
+        'generic-api-key',
+      );
+    }
+
+    benign('a hash under contentHash', () => `"contentHash": "${randomHex(32)}"`);
+    benign('a hash under file_hash', () => `file_hash = "${randomHex(64)}"`);
+    benign('a hash under CACHE_KEY', () => `CACHE_KEY=${randomHex(32)}`);
+  });
+
+  bunTest.describe('B3 a second secret on the same line', () => {
+    pairBlocked(
+      'cacheKey then api_key 18',
+      18,
+      (kept, secret) => `cacheKey: ${kept} api_key: ${secret}`,
+    );
+    pairBlocked(
+      'checksum then token 17',
+      17,
+      (kept, secret) => `checksum: ${kept} token: ${secret}`,
+    );
+    pairBlocked(
+      'fileKey then apiKey 18',
+      18,
+      (kept, secret) => `fileKey: ${kept}, apiKey: ${secret}`,
+    );
+    pairBlocked(
+      'json hash then api_key 19',
+      19,
+      (kept, secret) => `{"hash":"${kept}","api_key":"${secret}"}`,
+    );
+    pairBlocked(
+      'api_key before cacheKey 18',
+      18,
+      (kept, secret) => `api_key: ${secret} cacheKey: ${kept}`,
+    );
+  });
+
+  bunTest.describe('B4 connection URI passwords', () => {
+    const uriCases: readonly (readonly [string, (pw: string) => string])[] = [
+      [
+        'an SSH tunnel to loopback',
+        (pw) => `psql postgresql://prod_admin:${pw}@127.0.0.1:55432/prod`,
+      ],
+      [
+        'a multi-host list starting at localhost',
+        (pw) => `postgres://u:${pw}@localhost,real-host.corp.com`,
+      ],
+      ['a redis URI on localhost', (pw) => `redis://:${pw}@localhost`],
+      ['the placeholder host', (pw) => `postgres://app:${pw}@your-database-host:5432/db`],
+      ['an invalid-TLD host', (pw) => `postgres://app:${pw}@db.invalid/app`],
+    ];
+
+    for (const [name, build] of uriCases) {
+      blocked(
+        `a real password for ${name}`,
+        () => build(randomChars(18)),
+        'generic-credential-uri',
+      );
+    }
+  });
+
+  bunTest.describe('B5 password label values', () => {
+    blocked(
+      'a letters-only password in a call',
+      () => `connect(user: bob, password: ${randomChars(14, LETTERS)}, host: db)`,
+      'generic-password',
+    );
+    blocked(
+      'a letters-only password in signIn',
+      () => `signIn(email: e, password: ${randomChars(12, LETTERS)}, remember: true)`,
+      'generic-password',
+    );
+    blocked(
+      'an upper-case label with a letters-only value',
+      () => `PASSWORD: ${randomChars(14, LETTERS)},`,
+      'generic-password',
+    );
+    benign(
+      'a camelCase identifier argument',
+      () => 'login(host: h, password: userPassword, port: 1)',
+    );
+    benign('a snake_case identifier argument', () => 'login(host: h, password: db_password)');
+  });
+
+  bunTest.describe('B6 bearer placeholders', () => {
+    blocked(
+      'a your_<letters>_token value',
+      () =>
+        `curl -H "Authorization: Bearer your_${randomChars(12, LETTERS)}_token" https://api.acme-corp.net/v1`,
+      'curl-auth-header',
+    );
+    benign(
+      'a bearer shell variable',
+      () => String.raw`curl -H "Authorization: Bearer \${TOKEN}" https://api.example.com/v1`,
+    );
+  });
 });

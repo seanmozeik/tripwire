@@ -1,9 +1,12 @@
 // Built-in Betterleaks allowlist. Betterleaks keeps its maintained rule set
-// (`[extend] useDefault`). Each entry below narrows one noisy rule to a shape
-// that cannot hold a usable credential: a type label, a placeholder value, a
-// content hash under a hash-like key, or a published demo token. Every
-// context-dependent entry matches the whole line, so a secret that sits next
-// to an allowed value on the same line is still reported.
+// (`[extend] useDefault`). Each entry narrows one noisy rule to a shape that
+// cannot hold a usable credential. A `secret` or `match` entry tests the
+// finding's own value. A `line` entry is used only when the key name decides
+// the case, because the match drops the start of the key (`cacheKey` becomes
+// `Key`). It needs exactly one pair on the line and no other token of ten
+// characters or more, which Betterleaks could report as a second secret.
+
+import { createHmac } from 'node:crypto';
 
 type AllowlistTarget = 'secret' | 'match' | 'line';
 
@@ -18,14 +21,19 @@ interface AllowlistEntry {
 const TOKEN = String.raw`[A-Za-z0-9_.+/=-]`;
 const NOT_TOKEN = String.raw`[^A-Za-z0-9_.+/=-]`;
 
-// A line that holds only short words and punctuation. A long token on the
-// line other than the key and value pair under test defeats the match.
-const SHORT_TOKENS = `(?:${NOT_TOKEN}|${TOKEN}{1,19}(?:${NOT_TOKEN}|$))*`;
+// A line that holds only words of nine characters or fewer and punctuation.
+// Betterleaks needs ten characters for a generic value, so any other token of
+// that length defeats the match.
+const SHORT_TOKENS = `(?:${NOT_TOKEN}|${TOKEN}{1,9}(?:${NOT_TOKEN}|$))*`;
 
+// The key pattern is anchored at both ends: it starts after a non-token
+// character (or the line start) and must be followed by a quote or separator.
+// A key such as `HASH_SECRET` or `api_cache_key` therefore never matches `hash`
+// or `cache_key`.
 const lineWithPair = (keyPattern: string, valuePattern: string): string =>
   [
-    `(?i)^${SHORT_TOKENS}[A-Za-z0-9_.-]{0,12}(?:${keyPattern})[A-Za-z0-9_.-]{0,10}`,
-    String.raw`["'\x60]?\s*(?::=|=>|:|=)\s*["'\x60]?`,
+    `^${SHORT_TOKENS}(?:${keyPattern})`,
+    String.raw`["'\x60]?[ \t]*(?::=|=>|:|=)[ \t]*["'\x60]?`,
     `(?:${valuePattern})(?:${NOT_TOKEN}${SHORT_TOKENS})?$`,
   ].join('');
 
@@ -85,9 +93,55 @@ const OWNER_WORDS = [
 ] as const;
 
 const OWNER_ALTERNATION = OWNER_WORDS.join('|');
-const CAMEL_OWNERS = OWNER_WORDS.map((word) => `${word[0]?.toUpperCase() ?? ''}${word.slice(1)}`);
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
-const HEX_HASH = '[0-9a-f]{24}|[0-9a-f]{32}|[0-9a-f]{64}';
+const HEX_HASH = '(?i:[0-9a-f]{24}|[0-9a-f]{32}|[0-9a-f]{64})';
+
+// Exact key names for content hashes. A name is allowed only when it is one of
+// these or `<neutral word>Hash`. Betterleaks RE2 has no negative lookahead, so
+// the neutral words are listed instead of rejecting secret, token, key, pass,
+// salt, pepper, auth, and credential names.
+const NEUTRAL_HASH_WORDS = [
+  'content',
+  'file',
+  'blob',
+  'tree',
+  'commit',
+  'chunk',
+  'body',
+  'image',
+  'layer',
+  'asset',
+  'bundle',
+  'source',
+  'build',
+  'input',
+  'output',
+  'lock',
+  'manifest',
+  'schema',
+  'migration',
+  'prompt',
+  'message',
+  'state',
+  'config',
+  'doc',
+  'document',
+  'text',
+  'payload',
+  'archive',
+  'tarball',
+] as const;
+
+const HASH_KEYS = [
+  'cache_?key',
+  'slot_?key',
+  'sha-?(?:1|256|512)',
+  'hash',
+  'digest',
+  'etag',
+  'checksum',
+  `(?:${NEUTRAL_HASH_WORDS.join('|')})_?(?:hash|digest|checksum)`,
+].join('|');
 
 const PLACEHOLDER_PASSWORDS = [
   'local',
@@ -117,7 +171,58 @@ const TYPE_LABELS = [
   'bytearray',
 ];
 
-const PLACEHOLDER_HOST = String.raw`(?:localhost|127\.0\.0\.1|your-database-host|[a-z0-9.-]+\.invalid|(?:[a-z0-9-]+\.)*example(?:\.[a-z]{2,})?)`;
+// An identifier that names a password but cannot be one: `password` itself,
+// camelCase such as `userPassword`, or snake_case such as `db_password`. A
+// letters-only value that holds no password word never matches, so a real
+// password written in the same label form stays reported.
+
+const PASSWORD_WORD = '(?:Password|Passwd|Pwd)';
+
+const PASSWORD_IDENTIFIER = [
+  '(?i:password|passwd|pwd)',
+  `(?:[a-z][a-z0-9]{0,15}${PASSWORD_WORD}|(?:password|passwd|pwd)[A-Z])[A-Za-z0-9]{0,15}`,
+  '[a-z0-9]{1,15}_(?:password|passwd|pwd)(?:_[a-z0-9]{1,15})?',
+  '(?:password|passwd|pwd)_[a-z0-9]{1,15}',
+].join('|');
+
+// The public Supabase local-development JWT secret and the two keys that
+// `supabase start` derives from it. Both keys are rebuilt from the header, the
+// payload, and the HMAC, so the source holds no token literal and the
+// allowlist matches each full token and nothing else.
+const SUPABASE_DEMO_JWT_SECRET = 'super-secret-jwt-token-with-at-least-32-characters-long';
+
+const base64Url = (value: string): string => Buffer.from(value).toString('base64url');
+
+const supabaseDemoJwt = (role: 'anon' | 'service_role'): string => {
+  const unsigned = [
+    base64Url('{"alg":"HS256","typ":"JWT"}'),
+    base64Url(`{"iss":"supabase-demo","role":"${role}","exp":1983812996}`),
+  ].join('.');
+
+  const signature = createHmac('sha256', SUPABASE_DEMO_JWT_SECRET)
+    .update(unsigned)
+    .digest('base64url');
+
+  return `${unsigned}.${signature}`;
+};
+
+const escapeRegex = (value: string): string =>
+  value.replaceAll(/[$()*+.?[\\\]^{|}]/gu, String.raw`\$&`);
+
+const SUPABASE_DEMO_JWTS = (['anon', 'service_role'] as const).map((role) => supabaseDemoJwt(role));
+
+// Placeholder bearer values that Betterleaks can read as a token.
+const BEARER_PLACEHOLDERS = [
+  'YOUR_TOKEN_HERE',
+  'YOUR-TOKEN-HERE',
+  'YOUR_API_KEY_HERE',
+  'YOUR-API-KEY-HERE',
+  'YOUR_API_TOKEN_HERE',
+  'YOUR_ACCESS_TOKEN_HERE',
+  '<token>',
+  `\${TOKEN}`,
+  '$TOKEN',
+];
 
 const DEFAULT_ALLOWLIST: readonly AllowlistEntry[] = [
   {
@@ -131,39 +236,28 @@ const DEFAULT_ALLOWLIST: readonly AllowlistEntry[] = [
     regexes: [`(?i)^(?:${TYPE_LABELS.join('|')})[?!]?$`],
   },
   {
-    description: 'An identifier passed as a call argument (openOrFail(d, password: password))',
+    description:
+      'A password identifier passed as a call argument (openOrFail(d, password: password))',
     rules: ['generic-password'],
     target: 'match',
     regexes: [
-      String.raw`(?i)^passw(?:or)?d[ \t]*:[ \t]*[A-Za-z_]+(?:\.[A-Za-z_]+)*[?!]?[ \t]*[,)]$`,
+      String.raw`^(?i:passw(?:or)?d)[ \t]*:[ \t]*(?:[A-Za-z_][A-Za-z0-9_]{0,31}\.){0,3}(?:${PASSWORD_IDENTIFIER})[?!]?[ \t]*[,)]$`,
     ],
   },
   {
-    description: 'Placeholder passwords in connection URIs',
+    description: 'Placeholder passwords in connection URIs, on any host',
     rules: ['generic-credential-uri'],
-    regexes: ['(?i)^(?:pass|password|user|localpw|changeme|example|test|postgres)$'],
+    regexes: ['(?i)^(?:pass|password|user|localpw|changeme|example|test|postgres|local)$'],
   },
   {
-    description: 'Placeholder hosts in connection URIs',
-    rules: ['generic-credential-uri'],
-    target: 'match',
-    regexes: [
-      String.raw`(?i)^[a-z][a-z0-9+.-]*://[^:/@\s]*:[^/@\s]*@${PLACEHOLDER_HOST}(?::[0-9]{1,5})?(?:[/?#\s'"\x60,;)]|$)`,
-    ],
-  },
-  {
-    description: 'Published Supabase local-demo anon and service-role JWTs (issuer supabase-demo)',
+    description: 'Published Supabase local-demo anon and service-role JWTs (exact tokens)',
     rules: ['jwt'],
-    regexes: [
-      String.raw`^eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJpc3MiOiJzdXBhYmFzZS1kZW1v[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{20,}$`,
-    ],
+    regexes: SUPABASE_DEMO_JWTS.map((token) => `^${escapeRegex(token)}$`),
   },
   {
-    description: 'Placeholder bearer tokens in curl examples',
+    description: 'Placeholder bearer tokens in curl examples (exact values)',
     rules: ['curl-auth-header'],
-    regexes: [
-      String.raw`(?i)^(?:your[_-][a-z_-]*(?:token|key)[a-z_-]*|<[^<>\s]{1,40}>|\[[a-z_ -]{1,40}\]|x{3,})$`,
-    ],
+    regexes: [`(?i)^(?:${BEARER_PLACEHOLDERS.map((value) => escapeRegex(value)).join('|')})$`],
   },
   {
     description: 'Figma file keys in figma.com URLs',
@@ -175,38 +269,31 @@ const DEFAULT_ALLOWLIST: readonly AllowlistEntry[] = [
     description: 'Figma file keys in fileKey fields',
     rules: ['generic-api-key'],
     target: 'line',
-    regexes: [lineWithPair('file_?key', '[A-Za-z0-9]{22}')],
+    regexes: [lineWithPair('(?i:file_?key)', '[A-Za-z0-9]{22}')],
   },
   {
-    description: 'Content hashes under hash-like keys',
+    description: 'Content hashes under exact hash-like keys',
     rules: ['generic-api-key'],
     target: 'line',
-    regexes: [
-      lineWithPair('cache_?key|slot_?key|sha-?(?:1|256|512)|hash|digest|etag|checksum', HEX_HASH),
-    ],
+    regexes: [lineWithPair(`(?i:${HASH_KEYS})`, HEX_HASH)],
   },
   {
-    description: 'Hash values keyed by a SQL file name',
+    description: 'Hash values keyed by a SQL migration file name',
     rules: ['generic-api-key'],
     target: 'line',
-    regexes: [lineWithPair(String.raw`[A-Za-z0-9_.-]{1,80}\.sql`, HEX_HASH)],
+    regexes: [lineWithPair(String.raw`[0-9]{1,14}[_-][A-Za-z0-9_.-]{1,80}\.sql`, HEX_HASH)],
   },
   {
     description: 'Prompt cache keys',
     rules: ['generic-api-key'],
     target: 'line',
-    regexes: [lineWithPair('prompt_cache_key', String.raw`[\w.:-]{10,150}`)],
+    regexes: [lineWithPair('(?i:prompt_?cache_?key)', String.raw`[\w.:-]{10,150}`)],
   },
   {
     description: 'UUIDs under appAccountToken or owner-scoped id fields',
     rules: ['generic-api-key'],
     target: 'line',
-    regexes: [
-      lineWithPair(
-        `appAccountToken|(?:${OWNER_ALTERNATION})_id|(?:${CAMEL_OWNERS.join('|')})Id`,
-        UUID,
-      ),
-    ],
+    regexes: [lineWithPair(`(?i:app_?account_?token|(?:${OWNER_ALTERNATION})_?id)`, UUID)],
   },
 ];
 
