@@ -12,6 +12,7 @@ import {
   ghApiUnknownFlag,
 } from '../lib/bash/gh-api';
 import { classifyGh } from '../lib/bash/gh-policy';
+import { classifyOpaqueProgram } from '../lib/bash/opaque';
 import { type Decision, allow, ask, deny, merge } from '../lib/decision';
 import { applyRuleAction, type RuleActions } from '../lib/rule-actions';
 import { applyShellBypass } from './bash-bypass';
@@ -584,6 +585,7 @@ const bashDeny = (program: ShellProgram, ruleActions: RuleActions = {}): Decisio
       }
 
       const spec =
+        classifyOpaqueProgram(seg) ??
         SPECS.find((candidate) => candidate.match(seg, program.source)) ??
         classifyGh(seg) ??
         undefined;
