@@ -88,7 +88,7 @@ const fetchRefspecDenial = (subcommand: string, args: readonly string[]): Decisi
   if (hasLongOption(options, 'update-head-ok') || hasShortOption(options, 'u', VALUE_LETTERS)) {
     return deny(
       'git-fetch-update-head',
-      `\`git ${subcommand} --update-head-ok / -u\` lets a fetch overwrite the checked-out branch. Drop the flag. ${advice}`,
+      `\`git ${subcommand} -u\` is \`--update-head-ok\`, which lets a fetch overwrite the checked-out branch; it does not set an upstream. Drop the flag. To set an upstream use \`git push -u <remote> <branch>\` or \`git branch --set-upstream-to=<remote>/<branch>\`. ${advice}`,
     );
   }
 

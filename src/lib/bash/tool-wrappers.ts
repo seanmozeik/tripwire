@@ -31,10 +31,27 @@ interface WrapperSpec {
     args: WrapperArguments,
   ) => StartupResult;
   readonly shell?: boolean;
+  /** The wrapper may run without a command, as `ssh-agent -s` does. */
+  readonly commandOptional?: boolean;
 }
 
 const specs: Readonly<Record<string, WrapperSpec>> = {
   corepack: { subcommands: [] },
+  coreutils: { subcommands: [], ordinarySubcommands: ['--version', '--help', '--list', '-V'] },
+  dotenvx: {
+    subcommands: ['run'],
+    values: ['-f', '--env-file', '-fk', '--env-keys-file', '--env', '-e'],
+    flags: ['--overload', '-o', '--strict', '--quiet', '-q', '--verbose', '--debug'],
+    delimiter: true,
+    startup: true,
+  },
+  'ssh-agent': {
+    subcommands: [],
+    values: ['-a', '-E', '-P', '-t', '-O'],
+    flags: ['-c', '-s', '-d', '-D', '-x', '-k', '-u', '-v'],
+    commandOptional: true,
+    startup: true,
+  },
   busybox: { subcommands: [] },
   toybox: { subcommands: [] },
   uvx: {
@@ -164,6 +181,18 @@ const optionValue = (
   return true;
 };
 
+// A word such as `mise ls` or `coreutils --version` that runs no inner command.
+const isOrdinaryWord = (
+  spec: WrapperSpec,
+  cursor: WrapperCursor,
+  ordinary: ReadonlySet<string>,
+  value: string,
+): boolean => (!cursor.subcommand || spec.subcommands.length === 0) && ordinary.has(value);
+
+// The words ran out before a command appeared.
+const exhausted = (spec: WrapperSpec): 'ordinary-command' | null =>
+  spec.commandOptional === true ? 'ordinary-command' : null;
+
 const wrapperCommand = (
   invocation: ShellInvocation,
   spec: WrapperSpec,
@@ -193,7 +222,7 @@ const wrapperCommand = (
 
     const { value } = word;
 
-    if (!cursor.subcommand && ordinarySubcommands.has(value)) {
+    if (isOrdinaryWord(spec, cursor, ordinarySubcommands, value)) {
       return 'ordinary-command';
     }
 
@@ -216,7 +245,7 @@ const wrapperCommand = (
     }
   }
 
-  return null;
+  return exhausted(spec);
 };
 
 const wrapperOperand = (

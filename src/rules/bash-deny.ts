@@ -4,8 +4,15 @@ import {
   isPureIntegerArithmetic,
   literalGlobPattern,
 } from '../lib/bash/computed-words';
-import { ghApiComputed, ghApiMutates, ghApiUnknownFlag } from '../lib/bash/gh-api';
+import {
+  ghApiComputed,
+  ghApiCredentialHeader,
+  ghApiForeignHost,
+  ghApiMutates,
+  ghApiUnknownFlag,
+} from '../lib/bash/gh-api';
 import { classifyGh } from '../lib/bash/gh-policy';
+import { classifyOpaqueProgram } from '../lib/bash/opaque';
 import { type Decision, allow, ask, deny, merge } from '../lib/decision';
 import { applyRuleAction, type RuleActions } from '../lib/rule-actions';
 import { applyShellBypass } from './bash-bypass';
@@ -520,6 +527,20 @@ const SPECS: readonly Spec[] = [
     match: ghApiComputed,
   },
   {
+    rule: 'gh-api-credential-header',
+    action: 'deny',
+    message:
+      '`gh api` with an `Authorization` header replaces the credential that gh sends, and a literal token lands in shell history. Drop the header and use the credentials gh already has.',
+    match: ghApiCredentialHeader,
+  },
+  {
+    rule: 'gh-api-foreign-host',
+    action: 'deny',
+    message:
+      '`gh api --hostname` sends the request, and the credential for that host, to another server. Only `github.com` is allowed.',
+    match: ghApiForeignHost,
+  },
+  {
     rule: 'gh-api-unknown-flag',
     action: 'deny',
     message:
@@ -582,6 +603,7 @@ const bashDeny = (program: ShellProgram, ruleActions: RuleActions = {}): Decisio
       }
 
       const spec =
+        classifyOpaqueProgram(seg) ??
         SPECS.find((candidate) => candidate.match(seg, program.source)) ??
         classifyGh(seg) ??
         undefined;

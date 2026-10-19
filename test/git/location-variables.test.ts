@@ -29,7 +29,7 @@ bunTest.describe('PATH and HOME overrides on Git commands', () => {
 
   bunTest.test('does not report HOME when branches only joined its default binding', () => {
     for (const command of [
-      'git commit -m x && while read l; do echo $l; done < f; git push',
+      'git commit -m x && while read l; do echo $l; done < f; git push origin branch',
       'if a; then for i in 1; do export X=1; done; fi; git push origin branch',
     ]) {
       bunTest.expect(gitDecision(command).kind, command).toBe('allow');

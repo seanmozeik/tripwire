@@ -315,10 +315,9 @@ bunTest.describe('G2 fetch and pull', () => {
       [
         'git pull',
         'git pull origin main',
-        'git pull --rebase',
+        'git pull --no-rebase',
         'git pull --ff-only',
         'git pull --no-edit -s ort origin main',
-        'git pull --rebase origin main',
         'git pull -Xours',
       ],
       'allow',
@@ -326,6 +325,7 @@ bunTest.describe('G2 fetch and pull', () => {
     );
 
     bunTest.expect(decide('git pull -s custom origin main', dir).kind).toBe('ask');
+    bunTest.expect(decide('git pull --rebase', dir).kind).toBe('ask');
   });
 
   bunTest.test('denies programs and helpers on other transport commands', () => {
