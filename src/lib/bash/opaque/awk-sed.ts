@@ -1,5 +1,8 @@
 import type { ShellInvocation, ShellWord } from '../types';
+import { awkProgramRisky } from './awk-program';
+import { sedScriptRisky, EXPANSION } from './sed-script';
 import { type OpaqueVerdict, refuse } from './verdict';
+import { wordTemplate } from './word-template';
 
 // `awk` programs can pipe to commands and write files; `sed` scripts can run
 // programs (`e`) and write files (`w`). Script files (`-f`) are not inspected.
@@ -24,12 +27,6 @@ const AWK_VALUE_OPTIONS: ReadonlySet<string> = new Set([
   '--load',
   '--exec',
 ]);
-
-const STD_STREAMS = />>?\s*["']\/dev\/(?:stderr|stdout)["']/gu;
-const STRING_LITERAL = /"(?:[^"\\]|\\.)*"/gu;
-
-const AWK_RISK =
-  /\bsystem\s*\(|\bgetline\b|\bprint[f]?\b[^};\n]*(?:\|(?!\|)|>)|\bfflush\b|\bclose\s*\(|@load|@include|\bENVIRON\b|\bPROCINFO\b|\|&/u;
 
 const awkUnresolved = (head: string): OpaqueVerdict =>
   refuse(
@@ -135,11 +132,7 @@ const awkVerdict = (seg: ShellInvocation): OpaqueVerdict | null => {
     return awkUnresolved(seg.head);
   }
 
-  const risky = program.texts.some((text) =>
-    AWK_RISK.test(text.replaceAll(STD_STREAMS, '').replaceAll(STRING_LITERAL, '""')),
-  );
-
-  return risky
+  return program.texts.some((text) => awkProgramRisky(text))
     ? refuse(
         'opaque-inline-code',
         `\`${seg.head}\` program text can run commands (\`system()\`, \`| "cmd"\`, \`getline\`) or write files (\`print > file\`). Tripwire does not inspect it. Write a script file and review it, or use a redirect outside awk.`,
@@ -148,89 +141,6 @@ const awkVerdict = (seg: ShellInvocation): OpaqueVerdict | null => {
 };
 
 // ── sed ──────────────────────────────────────────────────────────────────
-interface Substitution {
-  readonly next: number;
-  readonly flags: string;
-}
-
-// Reads the two delimited parts of an `s` or `y` command and its flags.
-const skipSubstitution = (script: string, from: number): Substitution | null => {
-  const delimiter = script[from];
-
-  if (delimiter === undefined || delimiter === '\\' || delimiter === '\n') {
-    return null;
-  }
-
-  let position = from + 1;
-
-  for (let part = 0; part < 2; part += 1) {
-    while (position < script.length && script[position] !== delimiter) {
-      position += script[position] === '\\' ? 2 : 1;
-    }
-
-    if (position >= script.length) {
-      return null;
-    }
-
-    position += 1;
-  }
-
-  const start = position;
-
-  while (position < script.length && !/[\s;}]/u.test(script[position] ?? '')) {
-    position += 1;
-  }
-
-  return { next: position, flags: script.slice(start, position) };
-};
-
-const skipAddress = (script: string, from: number): number => {
-  const open = script[from] === '\\' ? from + 1 : from;
-  const delimiter = script[open] ?? '/';
-  let position = open + 1;
-
-  while (position < script.length && script[position] !== delimiter) {
-    position += script[position] === '\\' ? 2 : 1;
-  }
-
-  return position + 1;
-};
-
-const TEXT_COMMANDS = 'aicrR:btTlLqQ';
-
-// Finds the commands that run a program or write a file: `e`, `w`, `W`, and the
-// `e` and `w` flags of `s`. GNU `--sandbox` rejects them, so it is allowed.
-const sedScriptRisky = (script: string): boolean => {
-  let position = 0;
-
-  while (position < script.length) {
-    const character = script[position] ?? '';
-
-    if (/[\s;{}!,~+$\d]/u.test(character)) {
-      position += 1;
-    } else if (character === '/' || character === '\\') {
-      position = skipAddress(script, position);
-    } else if (character === 'e' || character === 'w' || character === 'W') {
-      return true;
-    } else if (character === 's' || character === 'y') {
-      const result = skipSubstitution(script, position + 1);
-
-      if (result === null || /[ewW]/u.test(result.flags)) {
-        return true;
-      }
-
-      position = result.next;
-    } else if (TEXT_COMMANDS.includes(character)) {
-      const end = script.indexOf('\n', position);
-      position = end === -1 ? script.length : end + 1;
-    } else {
-      position += 1;
-    }
-  }
-
-  return false;
-};
-
 interface SedScripts {
   readonly texts: readonly string[];
   readonly computed: boolean;
@@ -238,6 +148,29 @@ interface SedScripts {
 
 const SED_LONG_SCRIPT = /^--(?:expression|file)(?:=|$)/u;
 const SED_SHORT_SCRIPT = /^-[a-zA-Z]*[ef]/u;
+const SED_VALUE_OPTION = /^(?:-l|--line-length)$/u;
+const SED_DETACHED_SUFFIX = /^-[a-zA-Z]*i$/u;
+
+const UNQUOTED_EXPANSION = '\uE001';
+const NUMBER_ADDRESS = /^[\d\uE000\uE001,+~]*[pdq]$/u;
+
+// The script text of one word: the literal value, or the word read as a template.
+const scriptText = (word: ShellWord | undefined): string | null => {
+  if (word === undefined) {
+    return null;
+  }
+
+  if (word.kind === 'literal') {
+    return word.value;
+  }
+
+  const text = wordTemplate(word.source, EXPANSION, UNQUOTED_EXPANSION);
+
+  // An unquoted expansion can split into words, so it may stand only for a line number.
+  return text !== null && text.includes(UNQUOTED_EXPANSION) && !NUMBER_ADDRESS.test(text)
+    ? null
+    : (text?.replaceAll(UNQUOTED_EXPANSION, EXPANSION) ?? null);
+};
 
 const sedScriptOption = (
   words: readonly ShellWord[],
@@ -254,53 +187,83 @@ const sedScriptOption = (
     return { text: attached, width: 0, file };
   }
 
-  const next = words[index + 1];
-
-  return { text: isLiteral(next) ? next.value : null, width: 1, file };
+  return { text: scriptText(words[index + 1]), width: 1, file };
 };
 
+// BSD `sed -i '' script file` gives the in-place suffix as a separate empty word.
+const hasDetachedSuffix = (words: readonly ShellWord[], index: number): boolean => {
+  const next = words[index + 1];
+
+  return (
+    SED_DETACHED_SUFFIX.test(words[index]?.value ?? '') &&
+    isLiteral(next) &&
+    next.value === '' &&
+    words[index + 2] !== undefined
+  );
+};
+
+const isScriptOption = (value: string): boolean =>
+  SED_LONG_SCRIPT.test(value) || (!value.startsWith('--') && SED_SHORT_SCRIPT.test(value));
+
+interface SedState {
+  readonly texts: string[];
+  operand: string | null | undefined;
+  computed: boolean;
+  hasScript: boolean;
+}
+
+// Reads one option word and returns how many words after it belong to the option.
+const readSedOption = (words: readonly ShellWord[], index: number, state: SedState): number => {
+  const value = words[index]?.value ?? '';
+
+  if (isScriptOption(value)) {
+    const found = sedScriptOption(words, index);
+    state.hasScript = true;
+    state.computed ||= found.text === null;
+
+    if (!found.file && found.text !== null) {
+      state.texts.push(found.text);
+    }
+
+    return found.width;
+  }
+
+  if (SED_VALUE_OPTION.test(value)) {
+    return 1;
+  }
+
+  return hasDetachedSuffix(words, index) ? 1 : 0;
+};
+
+// Every script word is read: each `-e` value, or the first operand when no `-e` or `-f` is given.
+// A word that is not literal is read as a template. A word that cannot be read makes the command
+// unreadable. File operands after the script are not scripts.
 const readSed = (words: readonly ShellWord[]): SedScripts => {
-  const texts: string[] = [];
-  let computed = false;
-  let hasScript = false;
+  const state: SedState = { texts: [], operand: undefined, computed: false, hasScript: false };
+  let literalOptions = true;
 
   for (let index = 1; index < words.length; index += 1) {
     const word = words[index];
     const value = word?.value ?? '';
+    const literal = isLiteral(word);
 
-    if (!isLiteral(word)) {
-      computed = true;
-    } else if (value === '--') {
-      const operand = words[index + 1];
-
-      if (!hasScript && operand !== undefined) {
-        texts.push(operand.value);
-      }
-
-      break;
-    } else if (
-      SED_LONG_SCRIPT.test(value) ||
-      (!value.startsWith('--') && SED_SHORT_SCRIPT.test(value))
-    ) {
-      const option = sedScriptOption(words, index);
-      hasScript = true;
-      computed ||= option.text === null;
-
-      if (!option.file && option.text !== null) {
-        texts.push(option.text);
-      }
-
-      index += option.width;
-    } else if (!value.startsWith('-')) {
-      if (!hasScript) {
-        texts.push(value);
-      }
-
-      break;
+    if (literalOptions && literal && value === '--') {
+      literalOptions = false;
+    } else if (literalOptions && literal && value.startsWith('-') && value !== '-') {
+      index += readSedOption(words, index, state);
+    } else if (state.operand === undefined) {
+      state.operand = scriptText(word);
     }
   }
 
-  return { texts, computed };
+  if (!state.hasScript) {
+    state.computed = state.operand === null;
+    state.texts.push(
+      ...(state.operand === null || state.operand === undefined ? [] : [state.operand]),
+    );
+  }
+
+  return { texts: state.texts, computed: state.computed };
 };
 
 const sedVerdict = (seg: ShellInvocation): OpaqueVerdict | null => {
@@ -320,7 +283,7 @@ const sedVerdict = (seg: ShellInvocation): OpaqueVerdict | null => {
   return scripts.texts.some((script) => sedScriptRisky(script))
     ? refuse(
         'opaque-inline-code',
-        '`sed` script commands `e`, `w`, `W` and the `s///e` and `s///w` flags run programs or write files. Tripwire does not inspect them. Use `--sandbox`, or write a script file and review it.',
+        '`sed` script commands `e`, `w`, `W`, `r`, `R` and the `s///e` and `s///w` flags run programs or touch files. Tripwire does not inspect them. Use `--sandbox`, or write a script file and review it.',
       )
     : null;
 };

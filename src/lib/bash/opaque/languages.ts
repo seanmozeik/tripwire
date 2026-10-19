@@ -1,4 +1,6 @@
 import type { ShellInvocation, ShellWord } from '../types';
+import { perlCode } from './perl-program';
+import { rubyCode } from './ruby-program';
 import { INLINE_ADVICE, type OpaqueVerdict, refuse } from './verdict';
 
 // Interpreters with a code flag (`-e`, `-r`, `--eval`). The code word is read
@@ -15,6 +17,8 @@ interface InlineLanguage {
   readonly attached: ReadonlySet<string>;
   readonly longCode: readonly string[];
   readonly dangerous: RegExp;
+  /** Reduces the code to what the denylist should read, or null when it cannot be read. */
+  readonly prepare?: ((code: string) => string | null) | undefined;
 }
 
 const PERL_RISK =
@@ -41,13 +45,18 @@ const EMACS_RISK =
 const ELIXIR_RISK =
   /\b(?:System|Port|File|IO|Code|Mix|Node|Application|Module|Kernel|spawn|apply|cmd|rm_rf)\b|:(?:os|erlang|file|code|init|inet|gen_tcp)\b/u;
 
+interface LanguageExtras {
+  readonly longCode?: readonly string[];
+  readonly prepare?: (code: string) => string | null;
+}
+
 const language = (
   name: string,
   code: string,
   separate: string,
   attached: string,
   dangerous: RegExp,
-  longCode: readonly string[] = [],
+  extras: LanguageExtras = {},
 ): [string, InlineLanguage] => [
   name,
   {
@@ -55,27 +64,24 @@ const language = (
     code: new Set(code),
     separate: new Set(separate),
     attached: new Set(attached),
-    longCode,
+    longCode: extras.longCode ?? [],
     dangerous,
+    prepare: extras.prepare,
   },
 ];
 
 const LANGUAGES: ReadonlyMap<string, InlineLanguage> = new Map([
-  language('perl', 'eE', 'I', 'iMmFdDxCVlA0', PERL_RISK),
-  language('ruby', 'e', 'rIC', 'iFEKWx0l', RUBY_RISK),
+  language('perl', 'eE', 'I', 'iMmFdDxCVlA0', PERL_RISK, { prepare: perlCode }),
+  language('ruby', 'e', 'rIC', 'iFEKWx0l', RUBY_RISK, { prepare: rubyCode }),
   language('lua', 'e', 'l', '', LUA_RISK),
   language('luajit', 'e', 'l', '', LUA_RISK),
   language('php', 'rRBE', 'cdfzn', '', PHP_RISK),
-  language('julia', 'eE', 'pJtCLiHM', '', JULIA_RISK, ['--eval', '--print']),
+  language('julia', 'eE', 'pJtCLiHM', '', JULIA_RISK, { longCode: ['--eval', '--print'] }),
   language('Rscript', 'e', '', '', R_RISK),
   language('R', 'e', '', '', R_RISK),
-  language('emacs', '', 'lfLq', '', EMACS_RISK, [
-    '--eval',
-    '--execute',
-    '--funcall',
-    '--load',
-    '--script',
-  ]),
+  language('emacs', '', 'lfLq', '', EMACS_RISK, {
+    longCode: ['--eval', '--execute', '--funcall', '--load', '--script'],
+  }),
   language('elixir', 'e', 'rp', '', ELIXIR_RISK),
 ]);
 
@@ -147,6 +153,9 @@ const scanLong = (words: readonly ShellWord[], start: number, name: string): Cod
 const longName = (text: string, spec: InlineLanguage): string | undefined =>
   spec.longCode.find((name) => text === name || text.startsWith(`${name}=`));
 
+const operandLike = (word: ShellWord | undefined): boolean =>
+  word !== undefined && (word.quoted || !/^[-$`]/u.test(word.source));
+
 // Collects every code word: `-e a -e b`, `-ne a`, `-eCODE`, `--eval=code`. A
 // flag that should carry code but has no literal word counts as computed.
 const scanCode = (words: readonly ShellWord[], spec: InlineLanguage): CodeScan => {
@@ -158,6 +167,12 @@ const scanCode = (words: readonly ShellWord[], spec: InlineLanguage): CodeScan =
     const text = word?.value ?? '';
 
     if (!isLiteral(word)) {
+      // Once code is known, a quoted word or a glob is a file operand; the interpreter stops
+      // reading options at the first operand. An unquoted expansion could still be an option.
+      if (code.length > 0 && operandLike(word)) {
+        break;
+      }
+
       computed = true;
     } else if (text === '--' || !text.startsWith('-')) {
       break;
@@ -188,7 +203,13 @@ const inlineVerdict = (seg: ShellInvocation, spec: InlineLanguage): OpaqueVerdic
     );
   }
 
-  return code.some((word) => spec.dangerous.test(word.value))
+  const risky = code.some((word) => {
+    const text = spec.prepare === undefined ? word.value : spec.prepare(word.value);
+
+    return text === null || spec.dangerous.test(text);
+  });
+
+  return risky
     ? refuse(
         'opaque-inline-code',
         `Inline code in ${spec.name} can run commands, write files or load code, and Tripwire does not inspect ${spec.name}. ${INLINE_ADVICE}`,
