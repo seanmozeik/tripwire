@@ -18,6 +18,7 @@ import { readProtect } from './read-protect';
 
 interface CodePolicy {
   readonly safePaths: SafePathsConfig;
+  readonly reviewedModules: readonly string[];
   readonly cwd: string | null;
   readonly inspectCommand: (command: string, cwd: string | null) => Decision;
   readonly remoteHeads: ReadonlySet<string>;
@@ -32,6 +33,66 @@ const CHECKED_STARTUP_HARMLESS_COMMANDS = new Set([
   'true',
   'false',
 ]);
+
+// Search and listing commands cannot rewrite the mise config that startup inspection read.
+// Redirects are checked separately. Flags that run another program or write a file stay unsafe.
+const READ_ONLY_STARTUP_COMMANDS = new Set([
+  'ls',
+  'head',
+  'tail',
+  'wc',
+  'cat',
+  'grep',
+  'rg',
+  'fd',
+  'cut',
+  'tr',
+  'test',
+  '[',
+  'sleep',
+  'which',
+  'git',
+]);
+
+const GIT_READ_ONLY_SUBCOMMANDS = new Set([
+  'status',
+  'diff',
+  'log',
+  'show',
+  'rev-parse',
+  'ls-files',
+]);
+
+const readOnlyStartupCommand = (command: ShellProgram['invocations'][number]): boolean => {
+  if (!READ_ONLY_STARTUP_COMMANDS.has(command.head)) {
+    return false;
+  }
+
+  const options = command.tokens.slice(1);
+
+  switch (command.head) {
+    case 'rg': {
+      return !options.some((token) => /^--(?:pre|hostname-bin)(?:=|$)/u.test(token));
+    }
+
+    case 'fd': {
+      return !options.some((token) =>
+        /^(?:-[a-zA-Z]*[xX][a-zA-Z]*|--exec(?:-batch)?(?:=|$))/u.test(token),
+      );
+    }
+
+    case 'git': {
+      return (
+        GIT_READ_ONLY_SUBCOMMANDS.has(options[0] ?? '') &&
+        !options.some((token) => /^--(?:output|ext-diff|textconv)(?:=|$)/u.test(token))
+      );
+    }
+
+    default: {
+      return true;
+    }
+  }
+};
 
 const checkedStartupContextChanged = (program: ShellProgram): boolean => {
   if (
@@ -57,7 +118,10 @@ const checkedStartupContextChanged = (program: ShellProgram): boolean => {
   for (const command of program.invocations) {
     if (interpreterInput(command).kind === 'source') {
       sources += 1;
-    } else if (!CHECKED_STARTUP_HARMLESS_COMMANDS.has(command.head)) {
+    } else if (
+      !CHECKED_STARTUP_HARMLESS_COMMANDS.has(command.head) &&
+      !readOnlyStartupCommand(command)
+    ) {
       // Another executable can change configuration before mise reads it.
       return true;
     }
@@ -188,6 +252,34 @@ const jsonModuleDecision = (target: string): Decision => {
   }
 };
 
+// Only an exact, real regular file named in config may load as an inspected-by-review module.
+// Compare real paths so a symlink cannot point a listed name at another script.
+const localModuleDecision = (target: string, reviewed: readonly string[]): Decision => {
+  try {
+    const resolved = realpathSync(target);
+
+    if (!lstatSync(resolved).isFile()) {
+      return codeDeny('Local module imports must resolve to a regular file.');
+    }
+
+    const listed = reviewed.some((entry) => {
+      try {
+        return realpathSync(entry) === resolved;
+      } catch {
+        return false;
+      }
+    });
+
+    return listed
+      ? allow('embedded-code')
+      : codeDeny(
+          `Module ${JSON.stringify(target)} can execute code that was not inspected. List its absolute path in the inlineImports.reviewedModules config to allow it.`,
+        );
+  } catch {
+    return codeDeny('Local module import target could not be verified.');
+  }
+};
+
 const operationDecision = (operation: CodeOperation, originalPolicy: CodePolicy): Decision => {
   const policy = { ...originalPolicy, cwd: operation.cwd };
 
@@ -242,6 +334,10 @@ const operationDecision = (operation: CodeOperation, originalPolicy: CodePolicy)
 
   if (operation.kind === 'json-module') {
     return jsonModuleDecision(target);
+  }
+
+  if (operation.kind === 'local-module') {
+    return localModuleDecision(target, originalPolicy.reviewedModules);
   }
 
   if (

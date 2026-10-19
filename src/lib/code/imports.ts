@@ -109,6 +109,7 @@ const javascriptImport = (
   parts: readonly SyntaxNode[],
   text: (node: SyntaxNode) => string,
   language: CodeLanguage,
+  resolveModule: (specifier: string) => string = (specifier) => moduleName(specifier, language),
 ): ReadonlyMap<string, Value> => {
   const source = parts.find((part) => part.name === 'String');
 
@@ -116,14 +117,15 @@ const javascriptImport = (
     return failInspection('Import source is unresolved.');
   }
 
-  const module = moduleName(stringLiteral(text(source)), language);
+  const module = resolveModule(stringLiteral(text(source)));
   const group = parts.find((part) => part.name === 'ImportGroup');
 
   if (group === undefined) {
     const binding = parts.find((part) => part.name === 'VariableDefinition');
 
     if (binding === undefined) {
-      return failInspection('Unsupported JavaScript import.');
+      // A side-effect import binds nothing. Its module was already resolved or rejected above.
+      return new Map();
     }
 
     return new Map([[text(binding), symbol(module)]]);

@@ -24,7 +24,11 @@ const changedPaths = (operation: CodeOperation): readonly string[] | null => {
     return [];
   }
 
-  return operation.kind === 'read' || operation.kind === 'json-module' ? [] : [operation.path];
+  return operation.kind === 'read' ||
+    operation.kind === 'json-module' ||
+    operation.kind === 'local-module'
+    ? []
+    : [operation.path];
 };
 
 const resolvePathCall = (

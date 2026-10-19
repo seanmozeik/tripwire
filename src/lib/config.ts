@@ -49,6 +49,15 @@ const SecretScannerConfigSchema = Schema.Struct({
   timeoutMs: Schema.Finite.check(Schema.isGreaterThan(0)),
 });
 
+// Reviewed local scripts that inline JavaScript imports may load. Entries are absolute paths.
+const InlineImportsConfigSchema = Schema.Struct({
+  reviewedModules: Schema.optional(
+    Schema.Array(
+      Schema.String.check(Schema.isPattern(/^\/[^\0]+$/u), Schema.isMaxLength(4096)),
+    ).check(Schema.isMaxLength(256)),
+  ),
+});
+
 const ConfigSchema = Schema.Struct({
   git: Schema.optional(GitConfigSchema),
   safePaths: Schema.optional(SafePathsConfigSchema),
@@ -58,6 +67,7 @@ const ConfigSchema = Schema.Struct({
   ruleActions: Schema.optional(RuleActionsSchema),
   secretScanner: Schema.optional(SecretScannerConfigSchema),
   shell: Schema.optional(ShellConfigSchema),
+  inlineImports: Schema.optional(InlineImportsConfigSchema),
 });
 
 const CONFIG_PATH = `${homedir()}/.config/tripwire/config.json`;
@@ -98,6 +108,7 @@ const getDefaultConfig = (): ResolvedConfig => ({
   ruleActions: {},
   secretScanner: { executable: 'betterleaks', timeoutMs: 5000 },
   shell: { executionCarrierAliases: [] },
+  inlineImports: { reviewedModules: [] },
 });
 
 const mergeWithDefaults = (partial: Config): ResolvedConfig => {
@@ -118,6 +129,10 @@ const mergeWithDefaults = (partial: Config): ResolvedConfig => {
     shell: {
       executionCarrierAliases:
         partial.shell?.executionCarrierAliases ?? defaults.shell.executionCarrierAliases,
+    },
+    inlineImports: {
+      reviewedModules:
+        partial.inlineImports?.reviewedModules ?? defaults.inlineImports.reviewedModules,
     },
   };
 };
@@ -172,6 +187,8 @@ export type ToolPolicy = typeof ToolPolicySchema.Type;
 
 export type SecretScannerConfig = typeof SecretScannerConfigSchema.Type;
 
+export type InlineImportsConfig = typeof InlineImportsConfigSchema.Type;
+
 export type { ExecutionCarrierAlias, ShellConfig } from './bash/config';
 
 export type Config = typeof ConfigSchema.Type;
@@ -188,6 +205,7 @@ export interface ResolvedConfig {
   readonly ruleActions: RuleActions;
   readonly secretScanner: SecretScannerConfig;
   readonly shell: { readonly executionCarrierAliases: readonly ExecutionCarrierAlias[] };
+  readonly inlineImports: { readonly reviewedModules: readonly string[] };
 }
 
 export type { ConfigLoad };
