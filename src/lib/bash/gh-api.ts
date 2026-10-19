@@ -68,15 +68,12 @@ const graphqlMutates = (
   method: string | null,
   unresolved: boolean,
 ): boolean =>
-  unresolved ||
-  (method !== null && !['GET', 'POST'].includes(method)) ||
-  query === null ||
-  !readOnlyGraphql(query);
+  unresolved || (method !== null && method !== 'GET') || query === null || !readOnlyGraphql(query);
 
 const readOption = (
   invocation: ShellInvocation,
   index: number,
-): { name: string; value: string; nextIndex: number } | null => {
+): { name: string; value: string; nextIndex: number } | 'unknown' | 'unresolved' => {
   const token = invocation.words[index]?.value ?? '';
   const equals = token.indexOf('=');
   const attachedShort = !token.startsWith('--') && token.length > 2;
@@ -91,7 +88,7 @@ const readOption = (
   }
 
   if (!VALUE_FLAGS.has(name)) {
-    return null;
+    return 'unknown';
   }
 
   if (attachedShort || equals !== -1) {
@@ -100,14 +97,40 @@ const readOption = (
 
   const next = invocation.words[index + 1];
 
-  return next?.kind === 'literal' ? { name, value: next.value, nextIndex: index + 1 } : null;
+  return next?.kind === 'literal'
+    ? { name, value: next.value, nextIndex: index + 1 }
+    : 'unresolved';
+};
+
+// `gh` only reads `query`, but `q=` is accepted too so a short key is judged by
+// its text rather than blocked as an unknown shape.
+const queryText = (name: string, value: string): string | null => {
+  const key = FIELD_FLAGS.has(name) ? ['query=', 'q='].find((k) => value.startsWith(k)) : undefined;
+
+  return key === undefined ? null : value.slice(key.length);
+};
+
+const verdict = (
+  graphql: boolean,
+  body: boolean,
+  method: string | null,
+  query: string | null,
+  unresolved: boolean,
+): boolean => {
+  if (graphql && body) {
+    return graphqlMutates(query, method, unresolved);
+  }
+
+  // Preserve ordinary unparameterized endpoint lookups. The explicit-GET
+  // exception requires literal argument boundaries throughout the command.
+  return method === null ? body : unresolved || !['GET', 'HEAD'].includes(method);
 };
 
 // GH changes its default to POST for fields/body input. An explicit method
 // overrides that default; fields on GET are query parameters, not mutations.
-const ghApiMutates = (invocation: ShellInvocation): boolean => {
+const classifyGhApi = (invocation: ShellInvocation): 'safe' | 'mutates' | 'unknown-flag' => {
   if (invocation.head !== 'gh' || invocation.tokens[1] !== 'api') {
-    return false;
+    return 'safe';
   }
 
   let method: string | null = null;
@@ -115,12 +138,13 @@ const ghApiMutates = (invocation: ShellInvocation): boolean => {
   let graphql = false;
   let unresolved = false;
   let query: string | null = null;
+  let unknownFlag = false;
 
   for (let index = 2; index < invocation.words.length; index += 1) {
     const word = invocation.words[index];
 
     if (word === undefined) {
-      return true;
+      return 'mutates';
     }
 
     unresolved ||= word.kind !== 'literal';
@@ -131,41 +155,51 @@ const ghApiMutates = (invocation: ShellInvocation): boolean => {
     } else if (!FLAGS.has(token)) {
       const option = readOption(invocation, index);
 
-      if (option === null) {
-        return true;
+      if (option === 'unresolved') {
+        return 'mutates';
       }
 
-      // Typed fields can read @file or stdin. Explicit GET must not turn an
-      // uninspected local file into an allowed outbound query parameter.
-      if (outboundFile(option.name, option.value)) {
-        return true;
-      }
-
-      if (['--method', '-X'].includes(option.name)) {
-        method = option.value;
-      }
-
-      body ||= BODY_FLAGS.has(option.name);
-
-      if (FIELD_FLAGS.has(option.name) && option.value.startsWith('query=')) {
-        if (query !== null) {
-          return true;
+      if (option === 'unknown') {
+        // Gh rejects unknown flags itself (for example `-o`, which does not
+        // exist). Report that instead of claiming a mutation.
+        unknownFlag = true;
+      } else {
+        // Typed fields can read @file or stdin. Explicit GET must not turn an
+        // uninspected local file into an allowed outbound query parameter.
+        if (outboundFile(option.name, option.value)) {
+          return 'mutates';
         }
 
-        query = option.value.slice('query='.length);
-      }
+        if (['--method', '-X'].includes(option.name)) {
+          method = option.value;
+        }
 
-      index = option.nextIndex;
+        body ||= BODY_FLAGS.has(option.name);
+
+        const text = queryText(option.name, option.value);
+
+        if (text !== null && query !== null) {
+          return 'mutates';
+        }
+
+        query = text ?? query;
+
+        index = option.nextIndex;
+      }
     }
   }
 
-  if (graphql && body) {
-    return graphqlMutates(query, method, unresolved);
+  if (verdict(graphql, body, method, query, unresolved)) {
+    return 'mutates';
   }
 
-  // Preserve ordinary unparameterized endpoint lookups. The new explicit-GET
-  // exception requires literal argument boundaries throughout the command.
-  return method === null ? body : unresolved || !['GET', 'HEAD'].includes(method);
+  return unknownFlag ? 'unknown-flag' : 'safe';
 };
 
-export { ghApiMutates };
+const ghApiMutates = (invocation: ShellInvocation): boolean =>
+  classifyGhApi(invocation) === 'mutates';
+
+const ghApiUnknownFlag = (invocation: ShellInvocation): boolean =>
+  classifyGhApi(invocation) === 'unknown-flag';
+
+export { ghApiMutates, ghApiUnknownFlag };

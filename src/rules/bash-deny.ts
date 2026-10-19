@@ -1,5 +1,5 @@
 import type { ShellInvocation, ShellProgram } from '../lib/bash';
-import { ghApiMutates } from '../lib/bash/gh-api';
+import { ghApiMutates, ghApiUnknownFlag } from '../lib/bash/gh-api';
 import { type Decision, allow, ask, deny, merge } from '../lib/decision';
 import { applyRuleAction, type RuleActions } from '../lib/rule-actions';
 import { applyShellBypass } from './bash-bypass';
@@ -401,6 +401,13 @@ const SPECS: readonly Spec[] = [
     message:
       '`gh api` with a mutating HTTP method can change shared GitHub state and bypass Git workflow protections. Refuse the inline mutation.',
     match: ghApiMutates,
+  },
+  {
+    rule: 'gh-api-unknown-flag',
+    action: 'deny',
+    message:
+      '`gh api` received a flag Tripwire does not recognise. gh has no `-o` or `--output` flag; write the output with shell redirection instead. This is not a mutation verdict. Remove the flag or fix its spelling.',
+    match: ghApiUnknownFlag,
   },
   {
     rule: 'flyctl-destroy',
