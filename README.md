@@ -188,6 +188,15 @@ Tripwire does not read HEAD to determine the current branch. Allowing `git-cherr
 - `argumentsStartWith`
 - `shortFlagsIncludeAll`
 
+A tool policy also accepts these optional keys:
+
+- `unlessProject`: a list of `bun`, `npm`, `pnpm`, or `yarn`. The policy is skipped (allow, no warning) when the project the command runs in declares one of these managers. Tripwire resolves the command's working directory, applies `--dir`, `-C`, `--prefix`, or `--cwd`, walks up to the nearest `package.json`, and reads its `packageManager` field. Without the field it uses the nearest lockfile (`bun.lock`, `bun.lockb`, `pnpm-lock.yaml`, `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`) next to or above that file. When the key is absent, a policy for `npm`, `npx`, `pnpm`, or `yarn` skips projects that declare `npm`, `pnpm`, or `yarn`. Set `[]` to turn this off. An unresolved directory (for example `-C "$DIR"`) never skips the policy.
+- `exemptSubcommands`: a list of subcommand names the policy ignores, such as `["audit"]`. The entry `pack:remote` exempts `pack` only when every argument is a registry spec and not a path. When the key is absent, `npm` exempts `view`, `info`, `pack:remote`, `config`, `ping`, and `whoami`, because they read the registry or configuration. `npm view` and `npm info` still emit the `consider-bun-info` hint, which suggests `bun info <package>`. Set `[]` to turn this off.
+
+The advisory hints `consider-rg`, `consider-fd`, `consider-duf`, `consider-procs`, `consider-dust`, `consider-bun-info`, and `rg-r-is-replace` show once for each session and rule. Tripwire keys on `session_id` and falls back to the working directory and tool name. It keeps a small state file in the OS temporary directory, expires entries after six hours, caps it at 500 entries, and shows the hint again when the file cannot be read or written. A deny or ask is never throttled.
+
+The lazy-code warning ignores `fallback` when it is an identifier in code (`fallback` parameter, `x ?? fallback`). It still flags `fallback` in comments and string literals. The warning lists only the lines that matched.
+
 Custom blocked commands can use `requiresFlags` and `forbidsFlagValues`. Patterns are parsed as shell tokens, so `git push` matches that command path and does not match `git push-mirror`.
 
 ## Rule bypass

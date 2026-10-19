@@ -34,6 +34,7 @@ import {
   decodeCodeInput,
   decodeExecInput,
 } from './lib/event.ts';
+import { THROTTLED_HINT_RULES, shouldEmitHint } from './lib/hint-throttle';
 import { logError } from './lib/log';
 import { applyShellBypass } from './rules/bash-bypass';
 import { bashDeny } from './rules/bash-deny';
@@ -437,7 +438,20 @@ const collectPostToolUseRules = (
   return [];
 };
 
-const runRules = (rules: readonly Rule[], timeoutMs: number): Effect.Effect<Decision> =>
+// Repeating advisory hints show once per session. A deny or ask is never
+// throttled, and a state-file problem lets the hint through.
+const throttleHint = (decision: Decision, event: ResolvedHookEvent, tool: string): Decision =>
+  decision.kind === 'warn' &&
+  THROTTLED_HINT_RULES.has(decision.rule) &&
+  !shouldEmitHint(decision.rule, { sessionId: event.session_id, cwd: event.cwd, tool })
+    ? allow(decision.rule)
+    : decision;
+
+const runRules = (
+  rules: readonly Rule[],
+  timeoutMs: number,
+  afterRule: (decision: Decision) => Decision = (decision) => decision,
+): Effect.Effect<Decision> =>
   Effect.gen(function* runRulesEffect() {
     if (rules.length === 0) {
       return allow('no-rules');
@@ -446,7 +460,7 @@ const runRules = (rules: readonly Rule[], timeoutMs: number): Effect.Effect<Deci
     const decisions: Decision[] = [];
 
     for (const r of rules) {
-      decisions.push(yield* runRule(r.name, r.fn, timeoutMs));
+      decisions.push(afterRule(yield* runRule(r.name, r.fn, timeoutMs)));
     }
 
     return merge(decisions);
@@ -714,6 +728,7 @@ const program = Effect.gen(function* tripwireProgram() {
         yield* runRules(
           collectPreToolUseRules(tool, event.tool_input, configLoad.config, event.cwd),
           RULE_TIMEOUT_MS,
+          (decision) => throttleHint(decision, event, tool),
         ),
       );
     }

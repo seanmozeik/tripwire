@@ -18,7 +18,6 @@ const STUB_RE: readonly RegExp[] = [
   /\bnot implemented\b/iu,
   /\bNotImplementedError\b/u,
   /\btemp fix\b/iu,
-  /\bfallback\b/iu,
   /\bplaceholder\b/iu,
   /\bbackwards?[ -]?compat(?<ibility>ibility)?\b/iu,
   /\bfor later\b/iu,
@@ -40,9 +39,60 @@ const TEST_PATH_RE =
 // `;`, `%`, etc.
 const BYPASS_RE = /tripwire-allow:[ \t]*\S/u;
 
+// `fallback` is a normal identifier (`fallback` parameter, `x ?? fallback`).
+// It signals deferred work only in prose, so it is checked in comments and
+// string literals and ignored in code.
+const FALLBACK_RE = /\bfallback\b/iu;
+
+const COMMENT_START_RE = /^(?:\/\/|\/\*|\*(?!\/)|<!--|--(?=\s|$)|#(?=\s|$))/u;
+
+const proseSegments = (line: string): string[] => {
+  const trimmed = line.trimStart();
+
+  if (COMMENT_START_RE.test(trimmed)) {
+    return [trimmed];
+  }
+
+  const segments: string[] = [];
+  let index = 0;
+
+  while (index < line.length) {
+    const char = line[index] ?? '';
+    const rest = line.slice(index);
+
+    if (char === '"' || char === "'" || char === '`') {
+      let end = index + 1;
+
+      while (end < line.length && line[end] !== char) {
+        end += line[end] === '\\' ? 2 : 1;
+      }
+
+      segments.push(line.slice(index + 1, end));
+      index = end + 1;
+    } else if (
+      rest.startsWith('//') ||
+      rest.startsWith('/*') ||
+      rest.startsWith('<!--') ||
+      (/^(?:#|--)(?=\s|$)/u.test(rest) && (index === 0 || /\s/u.test(line[index - 1] ?? '')))
+    ) {
+      segments.push(rest);
+
+      break;
+    } else {
+      index += 1;
+    }
+  }
+
+  return segments;
+};
+
 const matches = (line: string): boolean => {
   if (BYPASS_RE.test(line)) {
     return false;
+  }
+
+  if (proseSegments(line).some((segment) => FALLBACK_RE.test(segment))) {
+    return true;
   }
 
   for (const re of STUB_RE) {
