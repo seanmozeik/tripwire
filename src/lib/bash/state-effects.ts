@@ -73,6 +73,19 @@ const mayMutateHomeIndirectly = (invocation: ShellInvocation): boolean => {
   return false;
 };
 
+// Sourced or evaluated text can reassign the temporary directory, so its trust ends there.
+const forgetSourcedTemporaryDirectory = (
+  invocation: ShellInvocation,
+  environment: Environment,
+): void => {
+  if (['source', '.', 'eval'].includes(invocation.head)) {
+    for (const name of ['TMPDIR', 'TMP', 'TEMP']) {
+      environment.bindings.delete(name);
+      environment.temps.delete(name);
+    }
+  }
+};
+
 const HOME_MUTATION_WORDS = new Set([
   'HOME',
   'source',
@@ -121,4 +134,10 @@ const mayChangeHome = (node: SyntaxNode, environment: Environment): boolean => {
   return false;
 };
 
-export { mayChangeDirectory, isDirectoryChange, mayMutateHomeIndirectly, mayChangeHome };
+export {
+  forgetSourcedTemporaryDirectory,
+  mayChangeDirectory,
+  isDirectoryChange,
+  mayMutateHomeIndirectly,
+  mayChangeHome,
+};

@@ -53,6 +53,7 @@ import {
   isDirectoryChange,
   mayChangeDirectory,
   mayChangeHome,
+  forgetSourcedTemporaryDirectory,
   mayMutateHomeIndirectly,
 } from './state-effects';
 import { noteTempHazard, taintMark } from './temp-taint';
@@ -78,6 +79,7 @@ import {
   isQuotedPart,
   trustedMktempKind,
   positionalExpansion,
+  SPLITTABLE_ARGUMENT_STRING,
   splitBoundCommandString,
   staticGeneratedValue,
   trustedTempWord,
@@ -108,6 +110,8 @@ class BashAnalyzer {
   readonly #activeAliases = new Set<string>();
   readonly #activeFunctions = new Set<string>();
   readonly #functionScopes: FunctionScope[] = [];
+  // Variables each function changed on an earlier call. A later call may start from that state.
+  readonly #functionWrites = new Map<string, Set<string>>();
   readonly #execution: ExecutionInspector;
   readonly #options: BashAnalysisOptions;
   #nextInvocationId = 1;
@@ -828,6 +832,11 @@ class BashAnalyzer {
   #normalizeWordMany(word: Word, environment: Environment, context: VisitContext): ShellWord[] {
     const normalized = this.#normalizeWord(word, environment, context);
 
+    if (normalized.kind === 'dynamic') {
+      // An unquoted variable bound to several plain words becomes several arguments.
+      return splitBoundCommandString(word, environment, SPLITTABLE_ARGUMENT_STRING) ?? [normalized];
+    }
+
     if (normalized.kind !== 'literal' || normalized.quoted || !/[*?[]/u.test(normalized.value)) {
       return [normalized];
     }
@@ -1362,6 +1371,26 @@ class BashAnalyzer {
     this.#activeFunctions.add(name);
     const callEnvironment = cloneEnvironment(environment);
     const prefixNames = new Set(assignments.map((assignment) => assignment.name));
+    const bindingsBefore = new Map(environment.bindings);
+
+    // A background, piped, or repeated call can run after an earlier call changed these variables.
+    for (const written of this.#functionWrites.get(name) ?? []) {
+      const known = callEnvironment.bindings.get(written);
+
+      callEnvironment.bindings.set(
+        written,
+        dynamicBinding(
+          known ?? {
+            source: written,
+            value: DYNAMIC_VALUE,
+            kind: 'dynamic',
+            range: rangeOf(definition),
+            quoted: false,
+          },
+        ),
+      );
+      callEnvironment.temps.delete(written);
+    }
 
     for (const assignment of assignments) {
       applyAssignment(assignment, callEnvironment);
@@ -1392,11 +1421,43 @@ class BashAnalyzer {
         }
       }
 
+      this.#recordFunctionWrites(name, bindingsBefore, callEnvironment, excludedVariables);
       propagateFunctionEffects(environment, callEnvironment, excludedVariables);
     } finally {
       this.#functionScopes.pop();
       this.#activeFunctions.delete(name);
     }
+  }
+
+  #recordFunctionWrites(
+    name: string,
+    before: ReadonlyMap<string, ShellWord>,
+    after: Environment,
+    excluded: ReadonlySet<string>,
+  ): void {
+    const written = this.#functionWrites.get(name) ?? new Set<string>();
+
+    for (const [variable, word] of after.bindings) {
+      const previous = before.get(variable);
+
+      if (
+        !excluded.has(variable) &&
+        !/^[0-9]+$/u.test(variable) &&
+        (previous?.kind !== word.kind ||
+          previous.value !== word.value ||
+          previous.segmentTemplate !== word.segmentTemplate)
+      ) {
+        written.add(variable);
+      }
+    }
+
+    for (const variable of before.keys()) {
+      if (!excluded.has(variable) && !/^[0-9]+$/u.test(variable) && !after.bindings.has(variable)) {
+        written.add(variable);
+      }
+    }
+
+    this.#functionWrites.set(name, written);
   }
 
   #invokeAlias(
@@ -1605,6 +1666,8 @@ class BashAnalyzer {
     if (mayMutateHomeIndirectly(invocation)) {
       environment.bindings.delete('HOME');
     }
+
+    forgetSourcedTemporaryDirectory(invocation, environment);
 
     if (this.#forgetsVariables(invocation, environment)) {
       return;

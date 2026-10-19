@@ -9,6 +9,8 @@ import { classifyGh } from '../lib/bash/gh-policy';
 import { type Decision, allow, ask, deny, merge } from '../lib/decision';
 import { applyRuleAction, type RuleActions } from '../lib/rule-actions';
 import { applyShellBypass } from './bash-bypass';
+import { chmodDdDecision } from './chmod-dd';
+import { dynamicFlagDecision } from './dynamic-flags';
 
 interface Spec {
   readonly rule: string;
@@ -549,6 +551,18 @@ const bashDeny = (program: ShellProgram, ruleActions: RuleActions = {}): Decisio
 
       hits.push(applyShellBypass(program, decision));
     } else {
+      const optionWord = dynamicFlagDecision(seg);
+
+      if (optionWord !== null) {
+        hits.push(applyShellBypass(program, optionWord));
+      }
+
+      const modeOrDevice = chmodDdDecision(seg);
+
+      if (modeOrDevice !== null) {
+        hits.push(applyShellBypass(program, modeOrDevice));
+      }
+
       const spec =
         SPECS.find((candidate) => candidate.match(seg, program.source)) ??
         classifyGh(seg) ??
