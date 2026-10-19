@@ -68,7 +68,10 @@ const graphqlMutates = (
   method: string | null,
   unresolved: boolean,
 ): boolean =>
-  unresolved || (method !== null && method !== 'GET') || query === null || !readOnlyGraphql(query);
+  unresolved ||
+  (method !== null && !['GET', 'POST'].includes(method)) ||
+  query === null ||
+  !readOnlyGraphql(query);
 
 const readOption = (
   invocation: ShellInvocation,

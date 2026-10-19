@@ -63,7 +63,6 @@ bunTest.test.each([
   "gh api graphql -f q='query { a }' -F v=@vars.json",
   'gh api graphql -f q=\'query { a }\' -f v="$(cat vars.txt)"',
   "gh api graphql -f q='query { a }' --input body.json",
-  "gh api graphql -f q='query { a }' -X POST",
   "gh api graphql -f q='query { a }' --method PATCH",
   "gh api graphql -f q='query { a }' -XDELETE",
   'gh api repos/example/project/issues -f state=open',
