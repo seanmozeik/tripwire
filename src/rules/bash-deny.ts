@@ -4,7 +4,8 @@ import {
   isPureIntegerArithmetic,
   literalGlobPattern,
 } from '../lib/bash/computed-words';
-import { ghApiMutates, ghApiUnknownFlag } from '../lib/bash/gh-api';
+import { ghApiComputed, ghApiMutates, ghApiUnknownFlag } from '../lib/bash/gh-api';
+import { classifyGh } from '../lib/bash/gh-policy';
 import { type Decision, allow, ask, deny, merge } from '../lib/decision';
 import { applyRuleAction, type RuleActions } from '../lib/rule-actions';
 import { applyShellBypass } from './bash-bypass';
@@ -492,6 +493,13 @@ const SPECS: readonly Spec[] = [
     match: ghApiMutates,
   },
   {
+    rule: 'gh-api-computed',
+    action: 'deny',
+    message:
+      '`gh api` has a computed endpoint, method or flag, so Tripwire cannot tell whether it mutates. Write the endpoint and flags as literals, or bind them first (`E=repos/o/r; gh api "$E"`). Command substitution and unset variables stay blocked.',
+    match: ghApiComputed,
+  },
+  {
     rule: 'gh-api-unknown-flag',
     action: 'deny',
     message:
@@ -541,7 +549,10 @@ const bashDeny = (program: ShellProgram, ruleActions: RuleActions = {}): Decisio
 
       hits.push(applyShellBypass(program, decision));
     } else {
-      const spec = SPECS.find((candidate) => candidate.match(seg, program.source));
+      const spec =
+        SPECS.find((candidate) => candidate.match(seg, program.source)) ??
+        classifyGh(seg) ??
+        undefined;
 
       if (spec !== undefined) {
         const decision =

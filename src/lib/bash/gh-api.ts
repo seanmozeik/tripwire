@@ -1,6 +1,6 @@
 import { parse } from 'graphql/language/parser';
 
-import type { ShellInvocation } from './types';
+import type { ShellInvocation, ShellWord } from './types';
 
 const readOnlyGraphql = (source: string): boolean => {
   if (source.length > 65_536) {
@@ -56,12 +56,29 @@ const FLAGS = new Set([
   '--allow-escape-sequences',
 ]);
 
+const JQ_FLAGS = new Set(['--jq', '-q', '--template', '-t']);
+
+// Headers that make GitHub treat a POST as another method.
+const METHOD_OVERRIDE_HEADER = /^\s*x-(?:http-)?method(?:-override)?\s*:/iu;
+
 const BODY_FLAGS = new Set(['--field', '-F', '--raw-field', '-f', '--input']);
 const FIELD_FLAGS = new Set(['--field', '-F', '--raw-field', '-f']);
 
 const outboundFile = (name: string, value: string): boolean =>
   name === '--input' ||
   (['-F', '--field'].includes(name) && value.slice(value.indexOf('=') + 1).startsWith('@'));
+
+const pick = (next: string | null, current: string | null): string | null => next ?? current;
+
+// A quoted endpoint such as "repos/o/r/commits/$sha" has a literal path head and an
+// unknown tail. It is one word, so it cannot add a flag or change the method.
+const LITERAL_PATH_HEAD = /^[A-Za-z][^\s$`]*\//u;
+
+const isComputed = (word: ShellWord): boolean =>
+  word.kind !== 'literal' && !(word.quoted && LITERAL_PATH_HEAD.test(word.value));
+
+const overridesMethod = (option: { name: string; value: string }): boolean =>
+  ['-H', '--header'].includes(option.name) && METHOD_OVERRIDE_HEADER.test(option.value);
 
 const graphqlMutates = (
   query: string | null,
@@ -100,6 +117,11 @@ const readOption = (
 
   const next = invocation.words[index + 1];
 
+  // A computed jq filter or template only shapes local output.
+  if (JQ_FLAGS.has(name) && next !== undefined) {
+    return { name, value: next.kind === 'literal' ? next.value : '', nextIndex: index + 1 };
+  }
+
   return next?.kind === 'literal'
     ? { name, value: next.value, nextIndex: index + 1 }
     : 'unresolved';
@@ -131,7 +153,9 @@ const verdict = (
 
 // GH changes its default to POST for fields/body input. An explicit method
 // overrides that default; fields on GET are query parameters, not mutations.
-const classifyGhApi = (invocation: ShellInvocation): 'safe' | 'mutates' | 'unknown-flag' => {
+const classifyGhApi = (
+  invocation: ShellInvocation,
+): 'safe' | 'mutates' | 'unknown-flag' | 'computed' => {
   if (invocation.head !== 'gh' || invocation.tokens[1] !== 'api') {
     return 'safe';
   }
@@ -139,7 +163,7 @@ const classifyGhApi = (invocation: ShellInvocation): 'safe' | 'mutates' | 'unkno
   let method: string | null = null;
   let body = false;
   let graphql = false;
-  let unresolved = false;
+  let computed = false;
   let query: string | null = null;
   let unknownFlag = false;
 
@@ -150,7 +174,7 @@ const classifyGhApi = (invocation: ShellInvocation): 'safe' | 'mutates' | 'unkno
       return 'mutates';
     }
 
-    unresolved ||= word.kind !== 'literal';
+    computed ||= isComputed(word);
     const token = word.value;
 
     if (!token.startsWith('-')) {
@@ -159,7 +183,7 @@ const classifyGhApi = (invocation: ShellInvocation): 'safe' | 'mutates' | 'unkno
       const option = readOption(invocation, index);
 
       if (option === 'unresolved') {
-        return 'mutates';
+        return 'computed';
       }
 
       if (option === 'unknown') {
@@ -169,31 +193,36 @@ const classifyGhApi = (invocation: ShellInvocation): 'safe' | 'mutates' | 'unkno
       } else {
         // Typed fields can read @file or stdin. Explicit GET must not turn an
         // uninspected local file into an allowed outbound query parameter.
-        if (outboundFile(option.name, option.value)) {
+        if (outboundFile(option.name, option.value) || overridesMethod(option)) {
           return 'mutates';
         }
 
         if (['--method', '-X'].includes(option.name)) {
-          method = option.value;
+          method = option.value.toUpperCase();
         }
 
         body ||= BODY_FLAGS.has(option.name);
 
         const text = queryText(option.name, option.value);
 
+        // A second query text is ambiguous; treat it as a mutation.
         if (text !== null && query !== null) {
           return 'mutates';
         }
 
-        query = text ?? query;
+        query = pick(text, query);
 
         index = option.nextIndex;
       }
     }
   }
 
-  if (verdict(graphql, body, method, query, unresolved)) {
+  if (verdict(graphql, body, method, query, computed)) {
     return 'mutates';
+  }
+
+  if (computed) {
+    return 'computed';
   }
 
   return unknownFlag ? 'unknown-flag' : 'safe';
@@ -205,4 +234,7 @@ const ghApiMutates = (invocation: ShellInvocation): boolean =>
 const ghApiUnknownFlag = (invocation: ShellInvocation): boolean =>
   classifyGhApi(invocation) === 'unknown-flag';
 
-export { ghApiMutates, ghApiUnknownFlag };
+const ghApiComputed = (invocation: ShellInvocation): boolean =>
+  classifyGhApi(invocation) === 'computed';
+
+export { ghApiComputed, ghApiMutates, ghApiUnknownFlag };
