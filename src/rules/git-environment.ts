@@ -85,6 +85,8 @@ const NEUTRAL_VALUE_CONFIG: ReadonlyMap<string, ConfigValueCheck> = new Map<
 >([
   ['core.fsmonitor', (value) => value === 'false'],
   ['core.hookspath', (value) => value === '' || value === '/dev/null'],
+  // Turns prompting off for a credential helper that is already configured. It names no program.
+  ['credential.interactive', (value) => value === 'never'],
 ]);
 
 const harmlessEverywhere = (key: string, value: string | null): boolean => {

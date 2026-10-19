@@ -295,6 +295,24 @@ bunTest.describe('git fetch of a remote-tracking ref', () => {
   );
 });
 
+bunTest.describe('git -c credential.interactive', () => {
+  bunTest.test('allows turning prompts off and keeps other credential keys denied', () => {
+    const { dir } = makeRepo();
+
+    bunTest
+      .expect(kindIn(dir, 'git -c credential.interactive=never fetch --quiet origin shared'))
+      .toBe('allow');
+
+    for (const command of [
+      'git -c credential.interactive=always fetch origin shared',
+      'git -c credential.helper=/tmp/x fetch origin shared',
+      'git -c credential.helper=!sh fetch origin shared',
+    ]) {
+      bunTest.expect([command, kindIn(dir, command)]).toEqual([command, 'deny']);
+    }
+  });
+});
+
 bunTest.describe('git tracing variables', () => {
   bunTest.test('allows the off and on values of GIT_TRACE and GIT_CURL_VERBOSE', () => {
     const { dir } = makeRepo();
