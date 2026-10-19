@@ -13,6 +13,8 @@ interface BashAnalysisOptions {
   readonly cwd: string | null;
   readonly executionCarrierAliases?: readonly ExecutionCarrierAlias[];
   readonly positionalArguments?: readonly string[];
+  /** Overrides the hook process `TMPDIR`; used only when it names a temporary directory. */
+  readonly tmpdir?: string;
 }
 
 interface ShellWord {
@@ -24,6 +26,13 @@ interface ShellWord {
   readonly range: SourceRange;
   readonly quoted: boolean;
   readonly variable?: string;
+  /** The binding came from the hook process environment, not from submitted shell source. */
+  readonly inherited?: boolean;
+  /**
+   * Path text for a word whose only unknown part is one or more single path segments.
+   * Each unknown segment is a SEGMENT_PLACEHOLDER; it never contains a slash.
+   */
+  readonly segmentTemplate?: string;
 }
 
 interface ShellRedirect {

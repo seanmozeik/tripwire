@@ -4,11 +4,11 @@ import type { ShellInvocation, ShellWord } from './types';
 import { cloneEnvironment, DYNAMIC_VALUE, type Environment } from './values';
 import { skipOptions } from './wrappers';
 
-const dynamicBinding = (word: ShellWord): ShellWord => ({
-  ...word,
-  kind: 'dynamic',
-  value: DYNAMIC_VALUE,
-});
+const dynamicBinding = (word: ShellWord): ShellWord => {
+  const { inherited: _inherited, segmentTemplate: _template, ...rest } = word;
+
+  return { ...rest, kind: 'dynamic', value: DYNAMIC_VALUE };
+};
 
 const assignedNameOf = (word: ShellWord): string | undefined =>
   /^(?<name>[A-Za-z_][A-Za-z0-9_]*)/u.exec(
@@ -17,7 +17,10 @@ const assignedNameOf = (word: ShellWord): string | undefined =>
 
 const sameBinding = (left: ShellWord | undefined, right: ShellWord): boolean =>
   left === right ||
-  (left?.kind === 'literal' && right.kind === 'literal' && left.value === right.value);
+  (left?.kind === 'literal' && right.kind === 'literal' && left.value === right.value) ||
+  (left?.kind === 'dynamic' &&
+    right.kind === 'dynamic' &&
+    left.segmentTemplate === right.segmentTemplate);
 
 const joinBindings = (environments: readonly Environment[]): Map<string, ShellWord> => {
   const bindings = new Map<string, ShellWord>();
@@ -65,24 +68,39 @@ const replaceBindings = (
   }
 };
 
-// One widened replay represents later iterations without an unbounded fixpoint.
+const MAX_LOOP_ROUNDS = 6;
+
+// Replay the body from a loop head that widens only the variables an earlier pass changed. A
+// widened variable never becomes known again, so the passes settle. Unsettled loops widen everything.
 const visitRepeatedBindings = (
   environment: Environment,
   visit: (iteration: Environment) => void,
 ): void => {
-  const incoming = cloneEnvironment(environment);
-  const outgoing = cloneEnvironment(environment);
-  visit(outgoing);
-  const branches = [incoming, outgoing];
+  const branches = [cloneEnvironment(environment)];
+  let head = cloneEnvironment(environment);
 
-  if (bindingsChanged(incoming.bindings, outgoing.bindings)) {
-    const replay = cloneEnvironment(outgoing);
-    replaceBindings(replay, widenBindings(branches));
-    replay.temps.clear();
-    visit(replay);
-    branches.push(replay);
+  for (let round = 0; round < MAX_LOOP_ROUNDS; round += 1) {
+    const outgoing = cloneEnvironment(head);
+    visit(outgoing);
+    branches.push(outgoing);
+
+    if (!bindingsChanged(head.bindings, outgoing.bindings)) {
+      replaceBindings(environment, joinBindings(branches));
+
+      return;
+    }
+
+    const previous = head;
+    head = cloneEnvironment(outgoing);
+    replaceBindings(head, joinBindings([previous, outgoing]));
+    head.temps.clear();
   }
 
+  const replay = cloneEnvironment(head);
+  replaceBindings(replay, widenBindings(branches));
+  replay.temps.clear();
+  visit(replay);
+  branches.push(replay);
   replaceBindings(environment, joinBindings(branches));
 };
 
