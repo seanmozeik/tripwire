@@ -2,8 +2,9 @@ import { statSync } from 'node:fs';
 import path from 'node:path';
 
 import type { ShellInvocation } from '../lib/bash';
-import { resolveShellPath } from '../lib/bash/cwd';
-import { deny, merge, type Decision } from '../lib/decision';
+import { allow, deny, merge, type Decision } from '../lib/decision';
+import { resolvePhysicalPath } from '../lib/path-physical';
+import { checkBulkCopySource } from './bulk-copy';
 import { pathProtect } from './path-protect';
 import { readProtect } from './read-protect';
 import { checkShellWritePath } from './shell-write';
@@ -101,11 +102,17 @@ const fileTransfer = (command: ShellInvocation): Decision => {
   const { listFiles, operands } = parsed;
 
   const decisions = [
-    transferDecision(command.head, operands.slice(0, -1), operands.at(-1), command.cwd),
+    transferDecision(
+      command.head,
+      operands.slice(0, -1),
+      operands.at(-1),
+      command.cwd,
+      command.home,
+    ),
   ];
 
   for (const listFile of listFiles) {
-    const input = resolveShellPath(listFile, command.cwd);
+    const input = resolvePhysicalPath(listFile, command.cwd);
 
     decisions.push(
       input === null
@@ -125,6 +132,7 @@ const transferDecision = (
   sources: readonly string[],
   destination: string | undefined,
   cwd: string | null,
+  home?: string,
 ): Decision => {
   const operands = destination === undefined ? sources : [...sources, destination];
 
@@ -139,7 +147,7 @@ const transferDecision = (
     return merge([]);
   }
 
-  const target = resolveShellPath(destination, cwd);
+  const target = resolvePhysicalPath(destination, cwd);
 
   if (target === null) {
     return deny(
@@ -159,7 +167,7 @@ const transferDecision = (
   const decisions: Decision[] = [pathProtect({ file_path: target, content: '' })];
 
   for (const source of sources) {
-    const input = resolveShellPath(source, cwd);
+    const input = resolvePhysicalPath(source, cwd);
 
     if (input === null) {
       return deny(
@@ -168,7 +176,7 @@ const transferDecision = (
       );
     }
 
-    decisions.push(readProtect({ file_path: input }));
+    decisions.push(checkBulkCopySource(input, home) ?? allow('file-transfer'));
 
     if (command === 'mv') {
       decisions.push(pathProtect({ file_path: input, content: '' }));

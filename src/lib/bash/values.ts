@@ -880,7 +880,13 @@ const SPLITTABLE_COMMAND_STRING = /^[A-Za-z0-9_@%+=:,./-]+(?:\s+[A-Za-z0-9_@%+=:
  * An unquoted `$NAME` bound to a plain multi-word literal splits on whitespace
  * like the shell does. Any quote, glob, or expansion character leaves it dynamic.
  */
-const splitBoundCommandString = (word: Word, environment: Environment): ShellWord[] | null => {
+const SPLITTABLE_ARGUMENT_STRING = /^[A-Za-z0-9_@%+=:,./{}-]+(?:\s+[A-Za-z0-9_@%+=:,./{}-]+)*$/u;
+
+const splitBoundCommandString = (
+  word: Word,
+  environment: Environment,
+  splittable: RegExp = SPLITTABLE_COMMAND_STRING,
+): ShellWord[] | null => {
   const expansion = scalarExpansion(word, environment);
 
   if (
@@ -900,7 +906,7 @@ const splitBoundCommandString = (word: Word, environment: Environment): ShellWor
 
   const value = binding.value.trim();
 
-  if (!SPLITTABLE_COMMAND_STRING.test(value) || value.split(/\s+/u).includes('..')) {
+  if (!splittable.test(value) || value.split(/\s+/u).includes('..')) {
     return null;
   }
 
@@ -954,6 +960,7 @@ export {
   isQuotedPart,
   isTrustedMktemp,
   positionalExpansion,
+  SPLITTABLE_ARGUMENT_STRING,
   splitBoundCommandString,
   staticGeneratedValue,
   trustedTempWord,
