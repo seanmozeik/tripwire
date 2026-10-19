@@ -113,10 +113,10 @@ bunTest.describe('configurable Git history workflow', () => {
           'GIT_EDITOR=./x.sh git merge --no-edit feature/x',
           'git -c core.hooksPath=./hooks merge feature/x',
           'GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=pull.twohead GIT_CONFIG_VALUE_0=custom git merge feature/x',
-        ])('requires approval for execution overrides: %s', (command) => {
-          bunTest
-            .expect(decideBash(command, policy, options))
-            .toMatchObject({ kind: 'ask', rule: 'git-editor-override' });
+        ])('denies execution overrides: %s', (command) => {
+          const decision = decideBash(command, policy, options);
+          bunTest.expect(decision.kind).toBe('deny');
+          bunTest.expect(['git-editor-override', 'git-program-setting']).toContain(decision.rule);
         });
 
         bunTest.test.each([
