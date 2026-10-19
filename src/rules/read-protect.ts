@@ -3,7 +3,9 @@ import path from 'node:path';
 import { type Decision, allow, deny } from '../lib/decision';
 import type { ReadInput } from '../lib/event';
 import { resolveExistingPath } from '../lib/path-resolution';
+import { isUnderAllowedPrefix } from '../lib/read-allow-paths';
 import { classifyProtectedPath, type ProtectedPathSpec } from './path-protect';
+import { homeDirectories } from './sensitive-writes';
 
 // Backup and editor-derived variants of a protected name: `.bak`, `.orig`, `.old`, `.save`, `.swp`,
 // `.backup`, `.copy`, a numeric suffix such as `.1`, and a trailing tilde.
@@ -63,12 +65,6 @@ const PROTECTIONS: readonly ReadProtection[] = [
     label: '.netrc file',
     pattern: new RegExp(String.raw`(?<prefix>^|/)\.netrc${BACKUP}$`, 'iu'),
     message: 'Refuse to read ~/.netrc (host credentials).',
-  },
-  {
-    rule: 'read-npmrc',
-    label: '.npmrc file',
-    pattern: new RegExp(String.raw`(?<prefix>^|/)\.npmrc${BACKUP}$`, 'iu'),
-    message: 'Refuse to read .npmrc (registry auth tokens).',
   },
   {
     rule: 'read-pgpass',
@@ -152,11 +148,76 @@ interface ReadClassification {
   readonly message: string;
 }
 
+// Only the home directory's `.npmrc` holds the user's registry tokens. A
+// project-level `.npmrc` is ordinary configuration, so it stays readable unless
+// a link points it at the home file.
+const NPMRC_NAME = new RegExp(String.raw`^\.npmrc${BACKUP}$`, 'iu');
+
+const NPMRC_PROTECTION: ProtectedPathSpec = {
+  rule: 'read-npmrc',
+  pattern: NPMRC_NAME,
+  message: 'Refuse to read ~/.npmrc (registry auth tokens).',
+};
+
+const isHomeNpmrc = (filePath: string): boolean => {
+  const absolute = path.resolve(filePath);
+  const resolved = resolveExistingPath(absolute);
+  const homes = new Set(homeDirectories().map((home) => home.toLowerCase()));
+
+  const homeTargets = homeDirectories().flatMap((home) => {
+    const target = path.join(home, '.npmrc');
+    const real = resolveExistingPath(target);
+
+    return real === null ? [target] : [target, real];
+  });
+
+  const targets = new Set(homeTargets);
+
+  return [absolute, resolved].some(
+    (candidate) =>
+      candidate !== null &&
+      ((NPMRC_NAME.test(path.basename(candidate)) &&
+        homes.has(path.dirname(candidate).toLowerCase())) ||
+        targets.has(candidate)),
+  );
+};
+
+// Files that a configured allow prefix never unprotects, even inside the prefix.
+const NEVER_ALLOWED_RULES: ReadonlySet<string> = new Set([
+  'read-ssh',
+  'read-ssh-key',
+  'read-private-key',
+  'read-aws-credentials',
+  'read-git-credentials',
+  'read-netrc',
+]);
+
+const NEVER_ALLOWED_DIRECTORY = /(?:^|\/)\.(?:ssh|aws|gnupg)(?:\/|$)/iu;
+
+const isAllowedByConfig = (filePath: string): boolean => {
+  const resolved = resolveExistingPath(path.resolve(filePath));
+
+  if (resolved === null || !isUnderAllowedPrefix(resolved)) {
+    return false;
+  }
+
+  const never = PROTECTIONS.filter((spec) => NEVER_ALLOWED_RULES.has(spec.rule));
+
+  return (
+    classifyProtectedPath(filePath, 'read', never) === null &&
+    !NEVER_ALLOWED_DIRECTORY.test(resolved) &&
+    !NEVER_ALLOWED_DIRECTORY.test(path.resolve(filePath)) &&
+    !isHomeNpmrc(filePath)
+  );
+};
+
 // The one answer to "would the Read tool refuse this path": the Bash read rule shares it.
 const classifyReadPath = (filePath: string): ReadClassification | null => {
-  const protection = classifyProtectedPath(filePath, 'read', PROTECTIONS);
+  const protection =
+    classifyProtectedPath(filePath, 'read', PROTECTIONS) ??
+    (isHomeNpmrc(filePath) ? NPMRC_PROTECTION : null);
 
-  if (protection === null) {
+  if (protection === null || isAllowedByConfig(filePath)) {
     return null;
   }
 
@@ -168,7 +229,7 @@ const classifyReadPath = (filePath: string): ReadClassification | null => {
 
   return {
     rule: protection.rule,
-    label: spec?.label ?? 'protected file',
+    label: spec?.label ?? (protection === NPMRC_PROTECTION ? '.npmrc file' : 'protected file'),
     message: protection.message,
   };
 };

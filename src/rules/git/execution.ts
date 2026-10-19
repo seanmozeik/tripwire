@@ -15,6 +15,8 @@ interface ExecutionInput {
   readonly configOverrides: ReadonlyMap<string, string | null>;
   readonly bindings: ReadonlyMap<string, ShellWord>;
   readonly words: readonly ShellWord[];
+  /** Source offset where the Git invocation starts. */
+  readonly invocationStart?: number;
 }
 
 // Commands that run or contact programs, servers, or credential stores that
@@ -148,7 +150,14 @@ const settingDenial = (input: ExecutionInput): Decision | null => {
       ? input.configOverrides
       : new Map([...input.configOverrides].filter(([key]) => !handled.test(key)));
 
-  const setting = unsafeAnySetting({ bindings: input.bindings, configOverrides });
+  const setting = unsafeAnySetting(
+    { bindings: input.bindings, configOverrides },
+    {
+      subcommand: input.subcommand,
+      subArgs: input.subArgs,
+      invocationStart: input.invocationStart,
+    },
+  );
 
   if (setting === null) {
     return null;
@@ -429,6 +438,64 @@ const configKeys = (args: readonly string[]): readonly string[] => {
   return keys;
 };
 
+// `--get-regexp` prints every matching key with its value. A pattern anchored
+// at a literal prefix that names only harmless sections (`^core.`, `^user.name`)
+// cannot reach `credential.*`, `url.*.insteadof`, or a token-bearing key.
+const SAFE_REGEXP_PREFIXES: readonly string[] = [
+  'core',
+  'user.name',
+  'user.email',
+  'fetch',
+  'pull',
+  'push',
+  'branch',
+  'remote.origin.fetch',
+  'merge',
+  'rebase',
+  'gc',
+  'maintenance',
+  'commitgraph',
+  'diff',
+  'color',
+  'advice',
+  'init',
+  'status',
+  'log',
+  'rerere',
+];
+
+const REGEXP_BODY = /^(?:[\w-]|\\\.|\.|\*)*$/u;
+const REGEXP_CREDENTIAL = /(?:credential|token|password|secret|extraheader|askpass|auth|key|url)/iu;
+
+const isSafeKeyPattern = (pattern: string): boolean => {
+  if (!pattern.startsWith('^')) {
+    return false;
+  }
+
+  const body = pattern.slice(1).replaceAll(String.raw`\.`, '.');
+
+  return (
+    REGEXP_BODY.test(pattern.slice(1)) &&
+    !REGEXP_CREDENTIAL.test(body) &&
+    SAFE_REGEXP_PREFIXES.some((prefix) => body.toLowerCase().startsWith(prefix))
+  );
+};
+
+const unsafeKeyListing = (options: readonly string[], keys: readonly string[]): boolean => {
+  if (!hasExactOption(options, '--get-regexp')) {
+    return false;
+  }
+
+  const [pattern] = keys;
+
+  return (
+    keys.length !== 1 ||
+    pattern === undefined ||
+    !isSafeKeyPattern(pattern) ||
+    hasExactOption(options, '--list', '--get-urlmatch', '--show-origin', '--file', '--blob')
+  );
+};
+
 const configDenial = (input: ExecutionInput): Decision | null => {
   if (input.subcommand !== 'config') {
     return null;
@@ -439,7 +506,8 @@ const configDenial = (input: ExecutionInput): Decision | null => {
 
   const listing =
     hasShortOption(options, 'l', 'f') ||
-    hasExactOption(options, '--list', '--get-regexp', '--get-urlmatch') ||
+    hasExactOption(options, '--list', '--get-urlmatch') ||
+    unsafeKeyListing(options, keys) ||
     (keys.length === 0 && hasExactOption(options, '--show-origin', '--show-scope'));
 
   if (listing) {

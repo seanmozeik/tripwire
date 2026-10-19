@@ -201,9 +201,12 @@ Personal workflow preferences belong in `~/.config/tripwire/config.json`. A miss
     "reviewedModules": [
       { "path": "/Users/example/bin/helper.ts", "sha256": "<sha256 of the reviewed file>" }
     ]
-  }
+  },
+  "readProtect": { "allowPaths": ["~/.local/share/example/fake-seeds"] }
 }
 ```
+
+`readProtect.allowPaths` is optional. It lists absolute directory prefixes that hold fake development data, such as a seed directory with a `credentials.json` that is not a real credential. A file under a listed prefix is exempt from the read rules in the Read tool, in shell read commands, and in the inline-code read check. Entries are literal: no globs and no `..` segments. A leading `~` expands to the hook's home directory. An entry must be absolute after expansion, and config validation rejects `/`, the home directory itself, and any ancestor of the home directory. Tripwire resolves the target to its real path before it compares prefixes, so a symbolic link or a `..` segment cannot leave a listed prefix. A listed prefix never unprotects `.ssh`, `.aws`, or `.gnupg` paths, private-key files (`id_rsa`, `id_ed25519`, `*.pem`, `*.key`), `.git-credentials`, `.netrc`, or `~/.npmrc`. A project-level `.npmrc` is readable without a listed prefix; only `~/.npmrc` is protected from reads, and write protection for every `.npmrc` is unchanged.
 
 `inlineImports.reviewedModules` lists local scripts that you have reviewed. Inline JavaScript such as `bun -e 'import { run } from "./helper.ts"'` or `node -e 'import("./helper.js")'` may load a local script only when it matches a listed entry. Use the object form `{ "path": "/absolute/path", "sha256": "<64 lowercase hex digits>" }`. The hash is required in that form, and Tripwire verifies it against the file's bytes each time, so a replaced or edited file stops matching. A plain absolute path string is still accepted but is unsafe against replacement: it only compares real paths, and Tripwire warns once per session with the hash to pin. The default list is empty, so every local import stays denied. An unlisted file, a symbolic link (as the import path or as the listed entry), a missing file, a hash mismatch, and a computed specifier all stay denied. The import is also denied when an earlier command in the same program can write files, move or link them, or run an unverified program, and when the same source writes or spawns a process. Calls into a reviewed module can pass only inert data and return inert data, so the result cannot become a path or a command.
 

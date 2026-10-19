@@ -82,6 +82,8 @@ interface GitInvocation {
   readonly words: readonly ShellWord[];
   /** Directory Git runs in after `-C`; null when it cannot be resolved. */
   readonly repoDir: string | null;
+  /** Source offset where the Git invocation starts. */
+  readonly invocationStart?: number;
 }
 
 const addConfigOverride = (
@@ -318,6 +320,7 @@ const parseGit = (seg: ShellInvocation): GitInvocation | null => {
         bindings: seg.bindings,
         words: seg.words,
         repoDir: repositoryDirectory(seg, toks),
+        invocationStart: seg.range.start,
       };
     }
   }

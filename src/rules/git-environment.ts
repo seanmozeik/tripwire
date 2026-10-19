@@ -1,4 +1,5 @@
 import type { ShellWord } from '../lib/bash';
+import { type LocationContext, locationVariableUnsafe } from './git/path-home';
 
 // Settings that name a program, a path, or an output file let a Git command run
 // attacker-chosen code or write arbitrary files. A state-aware allow is only
@@ -108,13 +109,16 @@ const neutralVariable = (name: string, word: ShellWord): boolean =>
   word.kind === 'literal' &&
   NEUTRAL_VARIABLE_VALUES.some(([names, values]) => names.test(name) && values.test(word.value));
 
-const unsafeAnyVariable = (bindings: ReadonlyMap<string, ShellWord>): string | null => {
+const unsafeAnyVariable = (
+  bindings: ReadonlyMap<string, ShellWord>,
+  context: LocationContext,
+): string | null => {
   for (const [name, word] of bindings) {
     if (HOSTILE_VARIABLE.test(name) && !neutralVariable(name, word)) {
       return name;
     }
 
-    if ((name === 'PATH' || name === 'HOME') && overridesLocation(word)) {
+    if ((name === 'PATH' || name === 'HOME') && locationVariableUnsafe(name, word, context)) {
       return name;
     }
   }
@@ -134,7 +138,10 @@ const unsafeAnyConfigKey = (configOverrides: ReadonlyMap<string, string | null>)
 
 // Name of the first environment variable or `-c` key that could name a program
 // for any Git command, or null.
-const unsafeAnySetting = (invocation: InvocationEnvironment): string | null =>
-  unsafeAnyVariable(invocation.bindings) ?? unsafeAnyConfigKey(invocation.configOverrides);
+const unsafeAnySetting = (
+  invocation: InvocationEnvironment,
+  context: LocationContext,
+): string | null =>
+  unsafeAnyVariable(invocation.bindings, context) ?? unsafeAnyConfigKey(invocation.configOverrides);
 
 export { harmlessEverywhere, unsafeAnySetting };

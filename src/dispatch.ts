@@ -36,6 +36,7 @@ import {
 } from './lib/event.ts';
 import { THROTTLED_HINT_RULES, shouldEmitHint } from './lib/hint-throttle';
 import { logError } from './lib/log';
+import { setReadAllowPaths } from './lib/read-allow-paths';
 import { applyShellBypass } from './rules/bash-bypass';
 import { bashDeny } from './rules/bash-deny';
 import { bashGit } from './rules/bash-git';
@@ -250,6 +251,8 @@ const collectBashRules = (
   options: BashAnalysisOptions,
   depth = 0,
 ): Rule[] => {
+  setReadAllowPaths(config.readProtect.allowPaths);
+
   if (depth > 8) {
     return [
       {
@@ -368,6 +371,8 @@ const collectPreToolUseRules = (
   config: ResolvedConfig,
   cwd: string | null,
 ): Rule[] => {
+  setReadAllowPaths(config.readProtect.allowPaths);
+
   const executableRules = collectExecutableToolRules(tool, input, config, cwd);
 
   if (executableRules !== undefined) {

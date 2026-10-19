@@ -409,7 +409,7 @@ bunTest.describe('G3 program settings on every command', () => {
     'GIT_CONFIG_GLOBAL=/tmp/evil git status',
     'GIT_TRACE=/tmp/trace.log git status',
     'git --exec-path=/tmp status',
-    'PATH=/tmp:$PATH git log',
+    'PATH=/tmp:$PATH git fetch origin',
     'export GIT_SSH_COMMAND=x; git fetch',
   ];
 

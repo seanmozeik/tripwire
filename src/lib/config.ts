@@ -9,6 +9,7 @@ import nodePath from 'node:path';
 import { Cause, Data, Effect, Schema } from 'effect';
 
 import { ShellConfigSchema, type ExecutionCarrierAlias } from './bash/config';
+import { allowPathProblem } from './read-allow-paths';
 import { RuleActionsSchema, type RuleActions } from './rule-actions';
 
 const BlockRuleSchema = Schema.Struct({
@@ -103,6 +104,14 @@ const InlineImportsConfigSchema = Schema.Struct({
   ),
 });
 
+const ReadAllowPathSchema = Schema.String.check(
+  Schema.makeFilter((value: string) => allowPathProblem(value) ?? true),
+);
+
+const ReadProtectConfigSchema = Schema.Struct({
+  allowPaths: Schema.optional(Schema.Array(ReadAllowPathSchema).check(Schema.isMaxLength(64))),
+});
+
 const ConfigSchema = Schema.Struct({
   git: Schema.optional(GitConfigSchema),
   safePaths: Schema.optional(SafePathsConfigSchema),
@@ -113,6 +122,7 @@ const ConfigSchema = Schema.Struct({
   secretScanner: Schema.optional(SecretScannerConfigSchema),
   shell: Schema.optional(ShellConfigSchema),
   inlineImports: Schema.optional(InlineImportsConfigSchema),
+  readProtect: Schema.optional(ReadProtectConfigSchema),
 });
 
 const CONFIG_PATH = `${homedir()}/.config/tripwire/config.json`;
@@ -154,6 +164,7 @@ const getDefaultConfig = (): ResolvedConfig => ({
   secretScanner: { executable: 'betterleaks', timeoutMs: 5000 },
   shell: { executionCarrierAliases: [] },
   inlineImports: { reviewedModules: [] },
+  readProtect: { allowPaths: [] },
 });
 
 const mergeWithDefaults = (partial: Config): ResolvedConfig => {
@@ -179,6 +190,7 @@ const mergeWithDefaults = (partial: Config): ResolvedConfig => {
       reviewedModules:
         partial.inlineImports?.reviewedModules ?? defaults.inlineImports.reviewedModules,
     },
+    readProtect: { allowPaths: partial.readProtect?.allowPaths ?? defaults.readProtect.allowPaths },
   };
 };
 
@@ -253,6 +265,7 @@ export interface ResolvedConfig {
   readonly secretScanner: SecretScannerConfig;
   readonly shell: { readonly executionCarrierAliases: readonly ExecutionCarrierAlias[] };
   readonly inlineImports: { readonly reviewedModules: readonly ReviewedModule[] };
+  readonly readProtect: { readonly allowPaths: readonly string[] };
 }
 
 export type { ConfigLoad };

@@ -352,8 +352,6 @@ bunTest.describe('bash-read-protect protected name variants', () => {
     'id_ed25519.orig',
     'id_ecdsa~',
     'id_dsa.save',
-    '.npmrc',
-    '.npmrc.bak',
     '.netrc',
     '.netrc.old',
     '.pgpass',
