@@ -161,6 +161,30 @@ const sourceFlag = (token: string, language: CodeLanguage, name: string): string
   );
 };
 
+// Deno options that only select output, type checking, or runtime permissions. The source is the
+// first word after them, and the inspected source still bounds what the code can do.
+const DENO_EVAL_OPTION =
+  /^(?:-p|--print|-A|--allow-all|--no-check|--check|-q|--quiet|--no-prompt|--no-remote|--no-npm|--no-lock|--cached-only|--ext=\w+|--(?:allow|deny)-[a-z-]+(?:=\S*)?)$/u;
+
+const denoEvalSourceOffset = (invocation: CarrierInvocation, index: number): number | null => {
+  let offset = 2;
+
+  while (invocation.words[index + offset]?.value.startsWith('-') === true) {
+    const option = invocation.words[index + offset];
+
+    if (option?.kind !== 'literal' || !DENO_EVAL_OPTION.test(option.value)) {
+      return null;
+    }
+
+    offset += 1;
+  }
+
+  return offset;
+};
+
+const isDenoEval = (invocation: CarrierInvocation, index: number): boolean =>
+  path.posix.basename(invocation.head) === 'deno' && invocation.words[index + 1]?.value === 'eval';
+
 const sourceInput = (
   invocation: CarrierInvocation,
   index: number,
@@ -172,13 +196,22 @@ const sourceInput = (
     return blocked('Inline source has unverified interpreter startup options.');
   }
 
-  const source = invocation.words[index + (prefix === '' ? 2 : 1)];
+  const denoOffset = isDenoEval(invocation, index) ? denoEvalSourceOffset(invocation, index) : 2;
+
+  if (denoOffset === null) {
+    return blocked(
+      'Deno eval options can change startup. Put only output or permission options before the source.',
+    );
+  }
+
+  const sourceOffset = prefix === '' ? denoOffset : 1;
+  const source = invocation.words[index + sourceOffset];
 
   if (source?.kind !== 'literal') {
     return blocked('Interpreter source or trailing arguments are not fully inspected.');
   }
 
-  const trailing = invocation.words.slice(index + (prefix === '' ? 3 : 2));
+  const trailing = invocation.words.slice(index + sourceOffset + 1);
 
   if (
     language !== 'python' &&
@@ -239,50 +272,100 @@ const entryInput = (
   return null;
 };
 
-const directInput = (invocation: CarrierInvocation, language: CodeLanguage): CodeInput => {
+// A script operand that starts with a literal path character cannot become an option.
+const hasLiteralOperandPrefix = (word: ShellWord): boolean => /^["']?[\w./~]/u.test(word.source);
+
+interface ScanState {
+  commandMode: boolean;
+  startup: boolean;
+  testMode: boolean;
+}
+
+// After --test the runner treats the remaining words as test files, so a runtime substitution
+// there is a program argument. A script operand with a literal path prefix is a file, so its
+// contents follow the normal file policy. Null means the word needs no further inspection.
+const unresolvedArgument = (word: ShellWord, state: ScanState): CodeInput | null => {
+  if (state.testMode) {
+    return null;
+  }
+
+  return hasLiteralOperandPrefix(word)
+    ? irrelevant
+    : blocked('Interpreter arguments contain runtime substitutions.');
+};
+
+const scanLiteral = (
+  invocation: CarrierInvocation,
+  language: CodeLanguage,
+  state: ScanState,
+  index: number,
+): { readonly skip: number; readonly input: CodeInput | null } => {
   const name = path.posix.basename(invocation.head);
   const args = invocation.words.slice(1);
-  let startup = false;
-  let commandMode = false;
+  const token = args[index]?.value ?? '';
+  const prefix = sourceFlag(token, language, name);
+
+  state.testMode ||= language !== 'python' && token === '--test';
+
+  if (prefix !== null) {
+    return { skip: 0, input: sourceInput(invocation, index, prefix, language, state.startup) };
+  }
+
+  if (name === 'bun' && token === 'run' && !state.commandMode) {
+    state.commandMode = true;
+
+    return { skip: 0, input: null };
+  }
+
+  const entry = entryInput(invocation, token, args[index + 1]?.value, language);
+
+  if (entry !== null) {
+    return {
+      skip: 0,
+      input: withContext(
+        entry,
+        state.startup,
+        'Inline stdin source has unverified interpreter startup options.',
+      ),
+    };
+  }
+
+  const option = token.split('=')[0] ?? '';
+  state.startup ||= STARTUP_OPTIONS.has(option);
+
+  return { skip: VALUE_OPTIONS.has(option) && !token.includes('=') ? 1 : 0, input: null };
+};
+
+const directInput = (invocation: CarrierInvocation, language: CodeLanguage): CodeInput => {
+  const args = invocation.words.slice(1);
+  const state: ScanState = { commandMode: false, startup: false, testMode: false };
 
   for (let index = 0; index < args.length; index += 1) {
     const word = args[index];
 
-    if (word?.kind !== 'literal') {
-      return blocked('Interpreter arguments contain runtime substitutions.');
+    if (word === undefined) {
+      break;
     }
 
-    const token = word.value;
-    const prefix = sourceFlag(token, language, name);
+    if (word.kind === 'literal') {
+      const result = scanLiteral(invocation, language, state, index);
 
-    if (prefix !== null) {
-      return sourceInput(invocation, index, prefix, language, startup);
-    }
-
-    if (name === 'bun' && token === 'run' && !commandMode) {
-      commandMode = true;
-    } else {
-      const entry = entryInput(invocation, token, args[index + 1]?.value, language);
-
-      if (entry !== null) {
-        return withContext(
-          entry,
-          startup,
-          'Inline stdin source has unverified interpreter startup options.',
-        );
+      if (result.input !== null) {
+        return result.input;
       }
 
-      const option = token.split('=')[0] ?? '';
-      startup ||= STARTUP_OPTIONS.has(option);
+      index += result.skip;
+    } else {
+      const verdict = unresolvedArgument(word, state);
 
-      if (VALUE_OPTIONS.has(option) && !token.includes('=')) {
-        index += 1;
+      if (verdict !== null) {
+        return verdict;
       }
     }
   }
 
   if (
-    commandMode ||
+    state.commandMode ||
     args.some(
       (word) =>
         ['--help', '-h', '--version', '-V', '--test'].includes(word.value) ||
@@ -294,7 +377,7 @@ const directInput = (invocation: CarrierInvocation, language: CodeLanguage): Cod
 
   return withContext(
     standardInput(invocation, language),
-    startup,
+    state.startup,
     'Inline stdin source has unverified interpreter startup options.',
   );
 };

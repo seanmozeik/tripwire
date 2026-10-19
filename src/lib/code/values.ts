@@ -130,12 +130,19 @@ const JS_GLOBALS = [
   'parseFloat',
   'isNaN',
   'isFinite',
+  'Intl',
 ];
 
 const initialBindings = (language: CodeLanguage): Map<string, Value> =>
-  new Map(
-    (language === 'python' ? PYTHON_GLOBALS : JS_GLOBALS).map((name) => [name, symbol(name)]),
-  );
+  new Map<string, Value>([
+    ...(language === 'python' ? PYTHON_GLOBALS : JS_GLOBALS).map((name): [string, Value] => [
+      name,
+      symbol(name),
+    ]),
+    ...(language === 'python'
+      ? []
+      : ['undefined', 'NaN', 'Infinity'].map((name): [string, Value] => [name, { kind: 'data' }])),
+  ]);
 
 const moduleName = (name: string, language: CodeLanguage): string => {
   const normalized = language !== 'python' && name.startsWith('node:') ? name.slice(5) : name;
@@ -161,4 +168,19 @@ const pythonJoin = (parts: readonly string[]): string => {
   return result;
 };
 
-export { initialBindings, moduleName, pythonJoin, symbol, textValue, unknown, valueString };
+// Calls on a module loaded from a reviewed local script carry this prefix and an absolute path.
+const REVIEWED_MODULE_PREFIX = 'reviewed-module:';
+
+const isLocalModuleSpecifier = (specifier: string): boolean => /^(?:\.{1,2}\/|\/)/u.test(specifier);
+
+export {
+  REVIEWED_MODULE_PREFIX,
+  isLocalModuleSpecifier,
+  initialBindings,
+  moduleName,
+  pythonJoin,
+  symbol,
+  textValue,
+  unknown,
+  valueString,
+};

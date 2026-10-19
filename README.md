@@ -196,9 +196,12 @@ Personal workflow preferences belong in `~/.config/tripwire/config.json`. A miss
   "secretScanner": { "executable": "betterleaks", "timeoutMs": 5000 },
   "shell": {
     "executionCarrierAliases": [{ "command": ["just", "tailnet", "ssh"], "equivalentTo": "ssh" }]
-  }
+  },
+  "inlineImports": { "reviewedModules": ["/Users/example/bin/helper.ts"] }
 }
 ```
+
+`inlineImports.reviewedModules` lists absolute paths of local scripts that you have reviewed. Inline JavaScript such as `bun -e 'import { run } from "./helper.ts"'` or `node -e 'import("./helper.js")'` may load a local script only when its real path (after symlinks) equals the real path of a listed file. The default list is empty, so every local import stays denied. An unlisted file, a symlink that points at an unlisted file, a missing file, and a computed specifier all stay denied. Calls into a reviewed module can pass only inert data and return inert data, so the result cannot become a path or a command. Tripwire does not read the module, so a change to the file after review is your responsibility.
 
 An execution-carrier alias states that a fixed command path has the same nested-shell behavior as `ssh`. Tripwire inspects the remote command with the same parser and rules. A dynamic remote command remains denied.
 

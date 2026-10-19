@@ -98,6 +98,7 @@ Supported config sections are:
 - `allowedCommands`
 - `secretScanner`
 - `shell.executionCarrierAliases`
+- `inlineImports.reviewedModules`
 
 Betterleaks 1.5.0 or later is the default post-tool scanner. It receives content on stdin and returns JSON on stdout. Scanner errors must not expose scanned text, secret values, or raw stderr.
 

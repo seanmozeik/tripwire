@@ -12,7 +12,7 @@ interface CodeRange {
 
 type CodeEffect =
   | {
-      readonly kind: 'read' | 'write' | 'delete' | 'truncate' | 'json-module';
+      readonly kind: 'read' | 'write' | 'delete' | 'truncate' | 'json-module' | 'local-module';
       readonly path: string;
       readonly range: CodeRange;
     }

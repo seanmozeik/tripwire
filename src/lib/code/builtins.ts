@@ -340,6 +340,12 @@ const builtinCall = (name: string, args: readonly Value[]): Value | null => {
     return { kind: 'builtin', name: 'json-decoder' };
   }
 
+  if (['Intl.DateTimeFormat', 'Intl.NumberFormat'].includes(name)) {
+    requireData(args);
+
+    return { kind: 'builtin', name: 'intl-format' };
+  }
+
   if (name === 'require.resolve') {
     requireData(args);
 
@@ -419,6 +425,7 @@ const builtinMethods: Readonly<Record<string, Readonly<Record<string, Value>>>> 
     clear: { kind: 'data' as const },
     set: { kind: 'builtin', name: 'Map' },
   },
+  'intl-format': { resolvedOptions: { kind: 'data' as const }, format: { kind: 'text' as const } },
   RegExp: { test: { kind: 'data' as const }, exec: { kind: 'data' as const } },
   URL: { toString: { kind: 'text' as const }, toJSON: { kind: 'text' as const } },
   URLSearchParams: {
@@ -527,6 +534,10 @@ const dataProperties = new Set([
   'process.argv',
   'process.platform',
   'process.version',
+  'Deno.args',
+  'process.versions',
+  'process.arch',
+  'process.pid',
   'Bun.version',
   'datetime.timezone.utc',
   'sys.version',

@@ -13,7 +13,15 @@ import { pythonLibraryCall } from './python-library';
 import { resolvePathCall } from './resolved-paths';
 import { failInspection } from './syntax';
 import type { CodeLanguage, Value } from './types';
-import { moduleName, pythonJoin, symbol, textValue, unknown, valueString } from './values';
+import {
+  moduleName,
+  pythonJoin,
+  REVIEWED_MODULE_PREFIX,
+  symbol,
+  textValue,
+  unknown,
+  valueString,
+} from './values';
 import { archiveCall } from './zipfile';
 
 const FILE_OPERATIONS = new Map<string, 'delete' | 'read' | 'write' | 'truncate'>([
@@ -493,6 +501,14 @@ const resolveCall = (fn: Value, input: CallArguments, context: CallContext): Val
 };
 
 const effectCall = (name: string, args: readonly Value[], context: CallContext): Value => {
+  // The rule layer already required the module to be listed as reviewed. Its calls may only
+  // receive inert data and return inert data, so they cannot hand a path back to the inspector.
+  if (name.startsWith(REVIEWED_MODULE_PREFIX)) {
+    requireData(args);
+
+    return data;
+  }
+
   if (name === 'require') {
     const target = valueString(args[0]);
 

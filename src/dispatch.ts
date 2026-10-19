@@ -292,6 +292,7 @@ const collectBashRules = (
 
 const codePolicy = (config: ResolvedConfig, cwd: string | null, depth = 0): CodePolicy => ({
   safePaths: config.safePaths,
+  reviewedModules: config.inlineImports.reviewedModules,
   remoteHeads: new Set([
     'ssh',
     ...config.shell.executionCarrierAliases.map((alias) => alias.command[0] ?? ''),

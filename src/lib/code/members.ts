@@ -6,7 +6,26 @@ import { failInspection } from './syntax';
 import type { CodeLanguage, Value } from './types';
 import { symbol } from './values';
 
+// Environment reads may print presence or ordinary settings. Credential-like names and computed
+// names stay blocked because the value would enter the transcript.
+const CREDENTIAL_NAME =
+  /token|secret|passw|credential|private|api_?key|access_?key|auth|cookie|session|bearer|signature|cert|dsn|database_url|connection|(?:^|_)key(?:$|_)/iu;
+
+const environmentRead = (name: Value): void => {
+  if (name.kind !== 'string' || CREDENTIAL_NAME.test(name.value)) {
+    failInspection('Environment reads must name a non-credential variable with a literal key.');
+  }
+};
+
 const indexedValue = (value: Value, key: Value): Value => {
+  if (value.kind === 'environment') {
+    environmentRead(key);
+  }
+
+  return indexedData(value, key);
+};
+
+const indexedData = (value: Value, key: Value): Value => {
   if (
     key.kind === 'string' &&
     (key.value.startsWith('_') || ['constructor', 'prototype'].includes(key.value))
@@ -126,6 +145,8 @@ const namedMember = (value: Value, member: string, language: CodeLanguage): Valu
 
 const dataMember = (value: Value, member: string, language: CodeLanguage): Value => {
   if (value.kind === 'environment') {
+    environmentRead({ kind: 'string', value: member });
+
     return data;
   }
 
@@ -162,6 +183,21 @@ const dataMember = (value: Value, member: string, language: CodeLanguage): Value
         'toUpperCase',
         'toLowerCase',
         'slice',
+        'concat',
+        'flat',
+        'indexOf',
+        'lastIndexOf',
+        'charAt',
+        'charCodeAt',
+        'codePointAt',
+        'localeCompare',
+        'padStart',
+        'padEnd',
+        'repeat',
+        'trimStart',
+        'trimEnd',
+        'normalize',
+        'toLocaleString',
         'includes',
         'startsWith',
         'endsWith',

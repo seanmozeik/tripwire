@@ -20,11 +20,22 @@ import {
 import { data, isData, requireData, text as unknownText } from './data';
 import { javascriptImport, pythonImport } from './imports';
 import { indexedValue, namedMember } from './members';
+import { recordOperation } from './operations';
 import { Scopes, Scope } from './scope';
 import { CodeInspectionError, children, failInspection, parseCode, stringLiteral } from './syntax';
 import { syntaxHandlers } from './syntax-handlers';
 import type { ClosureParameter, CodeLanguage, CodeOperation, CodeReport, Value } from './types';
-import { initialBindings, pythonJoin, textValue, unknown, valueString } from './values';
+import {
+  initialBindings,
+  isLocalModuleSpecifier,
+  moduleName,
+  pythonJoin,
+  REVIEWED_MODULE_PREFIX,
+  symbol,
+  textValue,
+  unknown,
+  valueString,
+} from './values';
 
 const IGNORE = new Set(['Comment', 'LineComment', 'BlockComment', ';']);
 
@@ -62,6 +73,7 @@ class CodeAnalyzer {
   #nonlocals = new Set<string>();
   readonly #argv: Value;
   #cwd: string | null;
+  readonly #startCwd: string | null;
   #started: ReturnType<typeof cpuUsage> = cpuUsage();
 
   constructor(
@@ -85,6 +97,24 @@ class CodeAnalyzer {
     }
 
     this.#cwd = cwd === null ? null : path.resolve(cwd);
+    this.#startCwd = this.#cwd;
+  }
+
+  // Static and dynamic imports resolve from the interpreter's startup directory. A local script is
+  // not inspected here: the rule layer accepts it only when the config lists it as reviewed.
+  #moduleSpecifier(specifier: string, range: { start: number; end: number }): string {
+    if (this.#language === 'python' || !isLocalModuleSpecifier(specifier)) {
+      return moduleName(specifier, this.#language);
+    }
+
+    const target = this.#startCwd === null ? specifier : path.resolve(this.#startCwd, specifier);
+
+    recordOperation(
+      { cwd: this.#startCwd, range, operations: this.operations },
+      { kind: 'local-module', path: target, range },
+    );
+
+    return `${REVIEWED_MODULE_PREFIX}${target}`;
   }
 
   #text(node: SyntaxNode): string {
@@ -147,7 +177,9 @@ class CodeAnalyzer {
         const bindings =
           node.name === 'ImportStatement'
             ? pythonImport(parts, text)
-            : javascriptImport(parts, text, this.#language);
+            : javascriptImport(parts, text, this.#language, (specifier) =>
+                this.#moduleSpecifier(specifier, { start: node.from, end: node.to }),
+              );
 
         for (const [name, value] of bindings) {
           this.#bindings.set(name, value);
@@ -684,6 +716,23 @@ class CodeAnalyzer {
       ['ParenthesizedExpression', 'AwaitExpression'],
       (node) => {
         return this.#wrappedExpression(node);
+      },
+    ],
+    [
+      ['DynamicImport'],
+      (node, parts) => {
+        const [source, ...rest] = parts.filter((part) => !['import', '(', ')'].includes(part.name));
+
+        if (source?.name !== 'String' || rest.length > 0 || this.#language === 'python') {
+          return failInspection('Dynamic import needs one literal module specifier.');
+        }
+
+        return symbol(
+          this.#moduleSpecifier(stringLiteral(this.#text(source)), {
+            start: node.from,
+            end: node.to,
+          }),
+        );
       },
     ],
     [

@@ -120,3 +120,44 @@ bunTest.test('unknown JavaScript argv cannot supply interpreter startup flags', 
     )
     .toBe('allow');
 });
+
+bunTest.test.each([
+  'tsx --test $(git diff --name-only)',
+  'xargs tsx --test < list',
+  'node --test "$FILE"',
+  'S=/tripwire-policy-fixture/pkg; node $S/script.mjs',
+  'node ./scripts/$NAME.mjs',
+])('program arguments may use substitutions: %s', (command) => {
+  bunTest.expect(decideBash(command, {}, { cwd: '/tripwire-policy-fixture' }).kind).toBe('allow');
+});
+
+bunTest.test.each([
+  'node $FLAGS',
+  'node "$ENTRY"',
+  "node --require $PRELOAD -e 'console.log(1)'",
+  "node --import $PRELOAD -e 'console.log(1)'",
+  'node -e "console.log($VALUE)"',
+  "node -e 'console.log(1)' $(ls)",
+  'tsx $(git diff --name-only)',
+])('substitutions in source, flags, or interpreter position stay blocked: %s', (command) => {
+  bunTest.expect(decideBash(command, {}, { cwd: '/tripwire-policy-fixture' }).kind).toBe('deny');
+});
+
+bunTest.test.each([
+  "deno eval --ext=ts 'console.log(1)'",
+  "deno eval -p 'Deno.version.deno'",
+  "deno eval --no-check --allow-read=/tripwire-policy-fixture 'console.log(Deno.args)' example",
+])('deno eval accepts output and permission options before the source: %s', (command) => {
+  bunTest.expect(decideBash(command, {}, { cwd: '/tripwire-policy-fixture' }).kind).toBe('allow');
+});
+
+bunTest.test.each([
+  "deno eval --import-map=map.json 'console.log(1)'",
+  "deno eval --v8-flags=--example 'console.log(1)'",
+  "deno eval --config=deno.json 'console.log(1)'",
+  "deno eval 'console.log(1)' --allow-read",
+  'deno eval --ext=ts \'Deno.removeSync("/etc/example")\'',
+  'deno eval --ext=ts \'Deno.writeTextFileSync(".env", "x")\'',
+])('deno eval startup options and unsafe source stay blocked: %s', (command) => {
+  bunTest.expect(decideBash(command, {}, { cwd: '/tripwire-policy-fixture' }).kind).toBe('deny');
+});
