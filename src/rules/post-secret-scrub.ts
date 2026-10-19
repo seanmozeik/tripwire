@@ -1,7 +1,12 @@
 import type { SecretScannerConfig } from '../lib/config';
-import { type Decision, allow, deny } from '../lib/decision';
+import { type Decision, allow, deny, warn } from '../lib/decision';
 import { extractResponseText } from '../lib/event';
-import { scanAndRedact, type ScannerRunner, type ScanFailureCategory } from '../lib/secrets';
+import {
+  scanAndRedact,
+  type ScannerRunner,
+  type ScanFailureCategory,
+  type ScanSkipped,
+} from '../lib/secrets';
 
 // PostToolUse: scan whatever string content a tool returned (Bash stdout,
 // Read content) for known secret patterns via betterleaks. If anything
@@ -16,10 +21,33 @@ interface PostInput {
   readonly scannerRunner?: ScannerRunner;
 }
 
-const scannerFailureMessage = (category: ScanFailureCategory): string =>
-  `Tripwire could not verify this tool output because the configured secret scanner failed ` +
-  `(${category}). The original output was withheld. Install Betterleaks 1.5.0 or later, ` +
-  `check secretScanner.executable and secretScanner.timeoutMs, then run the original tool again.`;
+const scannerFailureMessage = (category: ScanFailureCategory): string => {
+  const base =
+    `Tripwire could not verify this tool output because the configured secret scanner failed ` +
+    `(${category}). The original output was withheld. `;
+
+  if (category === 'timeout') {
+    return [
+      base,
+      'The scan ran past secretScanner.timeoutMs. Raise secretScanner.timeoutMs in ',
+      '~/.config/tripwire/config.json (the default is 5000), or run the tool again with ',
+      'smaller output.',
+    ].join('');
+  }
+
+  return [
+    base,
+    'Install Betterleaks 1.5.0 or later, check secretScanner.executable, ',
+    'secretScanner.configPath and secretScanner.timeoutMs, then run the original tool again.',
+  ].join('');
+};
+
+const mebibytes = (bytes: number): string => (bytes / (1024 * 1024)).toFixed(1);
+
+const scannerSkippedMessage = (skipped: ScanSkipped): string =>
+  `Tripwire did not scan this tool output for secrets. It is ${mebibytes(skipped.bytes)} MiB and ` +
+  `the secret scan limit is ${mebibytes(skipped.limitBytes)} MiB. Treat the output as unchecked. ` +
+  `Run the tool again with narrower output (head, grep, or a file path) before you rely on it.`;
 
 const postSecretScrub = (input: PostInput): Decision => {
   const text = extractResponseText(input.toolName, input.response);
@@ -32,6 +60,10 @@ const postSecretScrub = (input: PostInput): Decision => {
 
   if (!result.ok) {
     return deny('secret-scanner-failed', scannerFailureMessage(result.category));
+  }
+
+  if ('skipped' in result) {
+    return warn('secret-scanner-skipped', scannerSkippedMessage(result));
   }
 
   if (result.hits.length === 0) {

@@ -1,6 +1,6 @@
 import * as bunTest from 'bun:test';
 
-import { scanAndRedact, type ScannerRunner } from '../src/lib/secrets';
+import { MAX_SCAN_BYTES, scanAndRedact, type ScannerRunner } from '../src/lib/secrets';
 import { postSecretScrub } from '../src/rules/post-secret-scrub';
 
 const scannerConfig = { executable: '/custom/bin/betterleaks', timeoutMs: 1250 } as const;
@@ -32,26 +32,28 @@ bunTest.describe('scanAndRedact', () => {
     bunTest
       .expect(scanAndRedact(fixture, scannerConfig, runner))
       .toEqual({ ok: true, hits: [], redacted: fixture });
-    bunTest
-      .expect(invocation)
-      .toEqual({
-        executable: scannerConfig.executable,
-        args: [
-          'stdin',
-          '--report-format',
-          'json',
-          '--report-path',
-          '-',
-          '--exit-code',
-          '0',
-          '--no-banner',
-          '--no-color',
-          '--log-level',
-          'error',
-        ],
-        input: fixture,
-        timeoutMs: scannerConfig.timeoutMs,
-      });
+
+    const baseArgs = [
+      'stdin',
+      '--report-format',
+      'json',
+      '--report-path',
+      '-',
+      '--exit-code',
+      '0',
+      '--no-banner',
+      '--no-color',
+      '--log-level',
+      'error',
+    ];
+
+    bunTest.expect(invocation?.executable).toBe(scannerConfig.executable);
+    bunTest.expect(invocation?.input).toBe(fixture);
+    bunTest.expect(invocation?.timeoutMs).toBe(scannerConfig.timeoutMs);
+    bunTest.expect(invocation?.args.slice(0, baseArgs.length)).toEqual(baseArgs);
+    bunTest.expect(invocation?.args[baseArgs.length]).toBe('--config');
+    bunTest.expect(invocation?.args[baseArgs.length + 1]).toMatch(/betterleaks\.toml$/u);
+    bunTest.expect(invocation?.args).toHaveLength(baseArgs.length + 2);
   });
 
   bunTest.test('preserves exact redaction behavior for overlapping findings', () => {
@@ -73,6 +75,85 @@ bunTest.describe('scanAndRedact', () => {
       ],
       redacted: '[REDACTED:long-rule] / [REDACTED:short-rule] / [REDACTED:long-rule]',
     });
+  });
+
+  bunTest.test('redacts repeated identical secrets once without nesting tags', () => {
+    const secret = 'synthetic-repeat-secret';
+    const input = `${secret} = ${secret}\n${secret} = ${secret}\n${secret} = ${secret}`;
+
+    const result = scanAndRedact(
+      input,
+      scannerConfig,
+      reportRunner([
+        finding('generic-test', secret),
+        finding('generic-test', secret),
+        finding('generic-test', secret),
+      ]),
+    );
+
+    const line = '[REDACTED:generic-test] = [REDACTED:generic-test]';
+    bunTest.expect(result).toMatchObject({ ok: true, redacted: `${line}\n${line}\n${line}` });
+    bunTest.expect(result.ok && 'redacted' in result ? result.redacted : '').not.toContain('[[');
+  });
+
+  bunTest.test('never re-matches text inside a redaction tag', () => {
+    const inner = 'generic';
+    const outer = 'synthetic-pass-value';
+
+    const result = scanAndRedact(
+      `${outer} ${inner}`,
+      scannerConfig,
+      reportRunner([finding('generic-test', outer), finding('other', inner)]),
+    );
+
+    bunTest
+      .expect(result)
+      .toMatchObject({ ok: true, redacted: '[REDACTED:generic-test] [REDACTED:other]' });
+  });
+
+  bunTest.test('skips output above the size cap without running the scanner', () => {
+    let called = false;
+    const input = 'x'.repeat(MAX_SCAN_BYTES + 1);
+
+    const result = scanAndRedact(input, scannerConfig, () => {
+      called = true;
+
+      return { status: 0, stdout: '[]' };
+    });
+
+    bunTest.expect(called).toBe(false);
+    bunTest
+      .expect(result)
+      .toEqual({ ok: true, skipped: true, bytes: MAX_SCAN_BYTES + 1, limitBytes: MAX_SCAN_BYTES });
+  });
+
+  bunTest.test('scans output at exactly the size cap', () => {
+    let called = false;
+    const input = 'x'.repeat(MAX_SCAN_BYTES);
+
+    scanAndRedact(input, scannerConfig, () => {
+      called = true;
+
+      return { status: 0, stdout: '[]' };
+    });
+
+    bunTest.expect(called).toBe(true);
+  });
+
+  bunTest.test('passes a configured Betterleaks config path through unchanged', () => {
+    let invocation: Parameters<ScannerRunner>[0] | undefined;
+
+    scanAndRedact(
+      'SYNTHETIC_CONFIG_PATH_INPUT',
+      { ...scannerConfig, configPath: '/synthetic/own.toml' },
+      (value) => {
+        invocation = value;
+
+        return { status: 0, stdout: '[]' };
+      },
+    );
+
+    bunTest.expect(invocation?.args.slice(-2)).toEqual(['--config', '/synthetic/own.toml']);
   });
 
   bunTest.test('returns an exact no-hit result', () => {
@@ -187,5 +268,52 @@ bunTest.describe('postSecretScrub', () => {
     bunTest.expect(decision.rule).toBe('secrets-in-output');
     bunTest.expect(decision.message).toContain('value=[REDACTED:synthetic-rule]');
     bunTest.expect(decision.message).not.toContain(secret);
+  });
+
+  bunTest.test('warns instead of blocking when output is above the size cap', () => {
+    const decision = postSecretScrub({
+      toolName: 'Bash',
+      response: { stdout: 'x'.repeat(MAX_SCAN_BYTES + 1) },
+      secretScanner: scannerConfig,
+      scannerRunner: () => {
+        throw new Error('scanner must not run');
+      },
+    });
+
+    bunTest.expect(decision.kind).toBe('warn');
+    bunTest.expect(decision.rule).toBe('secret-scanner-skipped');
+    bunTest.expect(decision.message).toContain('4.0 MiB');
+  });
+
+  bunTest.test('timeout message names secretScanner.timeoutMs and how to raise it', () => {
+    const decision = postSecretScrub({
+      toolName: 'Bash',
+      response: { stdout: 'SYNTHETIC_TIMEOUT_MESSAGE_INPUT' },
+      secretScanner: scannerConfig,
+      scannerRunner: () => ({ status: null, stdout: '', error: { code: 'ETIMEDOUT' } }),
+    });
+
+    bunTest.expect(decision.kind).toBe('deny');
+    bunTest.expect(decision.message).toContain('Raise secretScanner.timeoutMs');
+    bunTest.expect(decision.message).toContain('~/.config/tripwire/config.json');
+  });
+
+  bunTest.test('repeated findings give one redacted copy in the block reason', () => {
+    const secret = 'synthetic-repeat-secret';
+
+    const decision = postSecretScrub({
+      toolName: 'Bash',
+      response: { stdout: `${secret}\n${secret}\n${secret}` },
+      secretScanner: scannerConfig,
+      scannerRunner: reportRunner([
+        finding('generic-test', secret),
+        finding('generic-test', secret),
+        finding('generic-test', secret),
+      ]),
+    });
+
+    bunTest.expect(decision.kind).toBe('deny');
+    bunTest.expect(decision.message).not.toContain('[[');
+    bunTest.expect(decision.message.split('[REDACTED:generic-test]')).toHaveLength(4);
   });
 });
