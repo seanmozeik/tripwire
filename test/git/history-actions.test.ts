@@ -3,9 +3,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { decideBash, type Config } from '../src';
-import type { RuleAction } from '../src/lib/rule-actions';
-import { parseJsonRecord, recordField } from './support/json';
+import { decideBash, type Config } from '../../src';
+import type { RuleAction } from '../../src/lib/rule-actions';
+import { parseJsonRecord, recordField } from '../support/json';
 
 const git = { protectedBranches: ['main'] };
 
@@ -319,7 +319,7 @@ bunTest.test(
           const result = Bun.spawnSync(
             [
               process.execPath,
-              new URL('../src/main.ts', import.meta.url).pathname,
+              new URL('../../src/main.ts', import.meta.url).pathname,
               'test',
               command,
             ],

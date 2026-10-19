@@ -3,9 +3,9 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { analyzeBash } from '../src/lib/bash';
-import type { DecisionKind } from '../src/lib/decision';
-import { bashGit } from '../src/rules/bash-git';
+import { analyzeBash } from '../../src/lib/bash';
+import type { DecisionKind } from '../../src/lib/decision';
+import { bashGit } from '../../src/rules/bash-git';
 
 const gitDecision = (command: string) =>
   bashGit(analyzeBash(command, { cwd: '/work/example.git.feature' }), {
