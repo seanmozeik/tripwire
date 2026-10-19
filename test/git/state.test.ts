@@ -345,11 +345,11 @@ bunTest.describe('commit message gate', () => {
   bunTest.test('skips the gate for a repository created earlier in the command', () => {
     const { top } = makeRepo();
     const fresh = path.join(top, 'fresh');
-    mkdirSync(fresh);
-    bunTest.expect(decide('git init -q && git commit -m "wip"', fresh).kind).toBe('warn');
+    const fresh2 = { tempRoots: [top] };
     bunTest
-      .expect(decide('git init -q fresh2 && git -C fresh2 commit -m "wip"', top).kind)
+      .expect(decide('git init -q fresh2 && git -C fresh2 commit -m "wip"', top, fresh2).kind)
       .toBe('warn');
+    mkdirSync(fresh);
     bunTest.expect(decide('git commit -m "wip"', fresh).kind).toBe('deny');
   });
 });

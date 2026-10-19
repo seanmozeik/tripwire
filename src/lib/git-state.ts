@@ -148,6 +148,23 @@ const isAncestor = (probe: Probe, dir: string, ancestor: string, descendant: str
   return result?.status === 0;
 };
 
+// `git update-index --assume-unchanged` (lowercase tag) and `--skip-worktree`
+// (`S` or `s` tag) make Git report local edits as clean. Such a file may hold
+// edits that a discard would destroy, so any marker counts as dirty. A failed
+// listing fails closed.
+const HIDDEN_EDIT_TAG = /^[a-zS]/u;
+
+const hasHiddenEdits = (probe: Probe, dir: string, pathspec?: string): boolean => {
+  const args =
+    pathspec === undefined
+      ? ['ls-files', '-v']
+      : ['--literal-pathspecs', 'ls-files', '-v', '--', pathspec];
+
+  const listing = out(probe, dir, args);
+
+  return listing === null || listing.split('\n').some((line) => HIDDEN_EDIT_TAG.test(line));
+};
+
 // True only when the working tree and index match HEAD for tracked files and no
 // merge, rebase, cherry-pick, or revert is in progress.
 const isCleanTree = (probe: Probe, dir: string): boolean => {
@@ -159,7 +176,7 @@ const isCleanTree = (probe: Probe, dir: string): boolean => {
     '--ignore-submodules=none',
   ]);
 
-  if (status !== '') {
+  if (status !== '' || hasHiddenEdits(probe, dir)) {
     return false;
   }
 
@@ -188,27 +205,107 @@ const pathHasNoChange = (probe: Probe, dir: string, file: string): boolean => {
   const worktree = probe(dir, [...base, 'HEAD', '--', file]);
   const index = probe(dir, [...base, '--cached', 'HEAD', '--', file]);
 
-  return worktree?.status === 0 && index?.status === 0;
+  return worktree?.status === 0 && index?.status === 0 && !hasHiddenEdits(probe, dir, file);
 };
 
+// A conflict-side checkout is exempt only for a single literal file that is
+// itself unmerged. A directory pathspec also reverts unrelated dirty files.
 const pathIsUnmerged = (probe: Probe, dir: string, file: string): boolean => {
   const listing = out(probe, dir, ['--literal-pathspecs', 'ls-files', '--unmerged', '--', file]);
 
-  return listing !== null && listing !== '';
+  if (listing === null || listing === '') {
+    return false;
+  }
+
+  const wanted = path.posix.normalize(file);
+
+  return listing
+    .split('\n')
+    .every((line) => path.posix.normalize(line.slice(line.indexOf('\t') + 1)) === wanted);
 };
 
 interface DiscardCheck {
   readonly paths: readonly string[];
   readonly conflictSide: boolean;
+  /** Revision the command copies from; null when it copies from the index. */
+  readonly source?: string | null;
 }
 
+const rawOutput = (probe: Probe, dir: string, args: readonly string[]): string[] | null => {
+  const result = probe(dir, args);
+
+  return result?.status === 0 ? result.stdout.split('\0').filter((entry) => entry !== '') : null;
+};
+
+const ancestorsOf = (entry: string): string[] => {
+  const found: string[] = [];
+
+  for (let at = entry.lastIndexOf('/'); at > 0; at = entry.lastIndexOf('/', at - 1)) {
+    found.push(entry.slice(0, at));
+  }
+
+  return found;
+};
+
+// True when the commit tracks a path that is untracked or ignored in the
+// working tree, or that blocks it as a file where the other side has a
+// directory. Writing that commit's files would delete the untracked data. A
+// failed query counts as a collision.
+const untrackedCollision = (probe: Probe, dir: string, commit: string): boolean => {
+  const top = toplevel(probe, dir);
+
+  if (top === null) {
+    return true;
+  }
+
+  const tracked = rawOutput(probe, top, [
+    'ls-tree',
+    '-r',
+    '--name-only',
+    '-z',
+    '--full-tree',
+    commit,
+  ]);
+
+  const others = rawOutput(probe, top, ['ls-files', '--others', '-z', '--full-name']);
+
+  if (tracked === null || others === null) {
+    return true;
+  }
+
+  const trackedSet = new Set(tracked);
+  const otherSet = new Set(others.map((entry) => entry.replace(/\/$/u, '')));
+
+  return (
+    [...otherSet].some(
+      (entry) => trackedSet.has(entry) || ancestorsOf(entry).some((up) => trackedSet.has(up)),
+    ) || tracked.some((entry) => ancestorsOf(entry).some((up) => otherSet.has(up)))
+  );
+};
+
+// A copy from a revision loses nothing when the revision resolves and none of
+// its files would overwrite untracked or ignored files.
+const sourceIsSafe = (probe: Probe, dir: string, source: string): boolean => {
+  const commit = commitOf(probe, dir, source);
+
+  return commit !== null && !untrackedCollision(probe, dir, commit);
+};
+
 // Nothing is discarded when each path has no uncommitted change, or when each
-// path is unmerged and the command picks the ours or theirs side.
+// path is a single unmerged file and the command picks the ours or theirs side.
 const discardsNothing = (probe: Probe, dir: string, check: DiscardCheck): boolean => {
   if (
     check.paths.length === 0 ||
     check.paths.length > MAX_PATHS ||
     !check.paths.every(isLiteralPath)
+  ) {
+    return false;
+  }
+
+  if (
+    check.source !== undefined &&
+    check.source !== null &&
+    !sourceIsSafe(probe, dir, check.source)
   ) {
     return false;
   }
@@ -242,12 +339,29 @@ const DEFAULT_TEMP_ROOTS: readonly string[] = [
   realOrSelf(tmpdir()),
 ];
 
-const isUnderTemp = (target: string, roots: readonly string[]): boolean =>
-  roots.some((root) => {
-    const resolved = path.resolve(root);
+// Resolves symlinks in the nearest existing ancestor of a path that may not
+// exist yet, so a link under a temporary root cannot hide a real destination.
+const realPlanned = (target: string): string => {
+  const missing: string[] = [];
+  let current = path.resolve(target);
 
-    return target === resolved || target.startsWith(`${resolved}${path.sep}`);
-  });
+  while (!existsSync(current) && path.dirname(current) !== current) {
+    missing.unshift(path.basename(current));
+    current = path.dirname(current);
+  }
+
+  return path.join(realOrSelf(current), ...missing);
+};
+
+const isUnderTemp = (target: string, roots: readonly string[]): boolean => {
+  const real = realPlanned(target);
+
+  return roots.some((root) =>
+    [path.resolve(root), realOrSelf(path.resolve(root))].some(
+      (resolved) => real === resolved || real.startsWith(`${resolved}${path.sep}`),
+    ),
+  );
+};
 
 export type { DiscardCheck, Probe, ProbeResult };
 
@@ -258,6 +372,7 @@ export {
   createGitProbe,
   currentBranchRef,
   discardsNothing,
+  hasHiddenEdits,
   headCommit,
   isAncestor,
   isCleanTree,
@@ -267,6 +382,9 @@ export {
   out,
   reachableFromRemote,
   realOrSelf,
+  realPlanned,
+  sourceIsSafe,
   shortBranch,
   toplevel,
+  untrackedCollision,
 };
