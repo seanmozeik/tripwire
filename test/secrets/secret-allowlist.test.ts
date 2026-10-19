@@ -114,6 +114,7 @@ const benign = (name: string, text: () => string): void => {
 // stock rule set flags the draw, so draw until it does.
 const baselineDirectory = mkdtempSync(path.join(tmpdir(), 'tripwire-baseline-'));
 const baselineConfig = path.join(baselineDirectory, 'baseline.toml');
+
 await Bun.write(baselineConfig, '[extend]\nuseDefault = true\n');
 
 bunTest.afterAll(() => {
