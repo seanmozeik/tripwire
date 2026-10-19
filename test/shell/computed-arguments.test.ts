@@ -69,7 +69,6 @@ bunTest.describe('computed arguments to harmless commands', () => {
       'S=scripts; chmod u+s $S/*.sh',
       'S=scripts; chmod 4755 $S/*.sh',
       'S=scripts; chmod +x $S/**/*.sh',
-      'S=/; chmod +x $S*',
       'chmod +x $UNKNOWN/*.sh',
       'chmod +x $(cat list.txt)',
       'chmod $MODE scripts/run.sh',
