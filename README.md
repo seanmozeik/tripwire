@@ -48,13 +48,13 @@ Tool output larger than 4 MiB is not scanned. The call is allowed with a `secret
 
 Tripwire writes a Betterleaks config once per process into a private temporary directory (mode 0600, atomic rename) and passes it with `--config`. It keeps the full default Betterleaks rule set (`[extend] useDefault = true`) and adds allowlists for shapes that cannot hold a usable credential:
 
-- `generic-password`: a type name after the label (`password: String?`), an identifier passed as a call argument (`password: password)`), and the placeholders `local`, `password`, `changeme`, `pass`, `example`, `test`, and `postgres`.
-- `generic-api-key`: Figma file keys in `figma.com` URLs and `fileKey` fields; 24, 32, and 64 character hex hashes under `cacheKey`, `slot_key`, `sha256`, `hash`, `digest`, `etag`, or `checksum`; hash values keyed by a `.sql` file name; `prompt_cache_key`; and UUIDs under `appAccountToken` or an owner-scoped id field such as `user_id`.
-- `generic-credential-uri`: the hosts `localhost`, `127.0.0.1`, `*.invalid`, `example` or `example.*`, and `your-database-host`, and the passwords `pass`, `password`, `user`, `localpw`, `changeme`, `example`, `test`, and `postgres`.
-- `jwt`: the published Supabase local-demo anon and service-role keys (issuer `supabase-demo`).
-- `curl-auth-header`: placeholders such as `YOUR_TOKEN_HERE` and `<token>`.
+- `generic-password`: a type name after the label (`password: String?`), a password identifier passed as a call argument (`password: password)`, `password: userPassword,`, `password: db_password)`), and the placeholders `local`, `password`, `changeme`, `pass`, `example`, `test`, and `postgres`. A plain word after the label, such as a letters-only password, is still reported.
+- `generic-api-key`: Figma file keys in `figma.com` URLs and `fileKey` fields; 24, 32, and 64 character hex hashes under the exact keys `cacheKey`, `cache_key`, `slot_key`, `sha1`, `sha256`, `sha512`, `hash`, `digest`, `etag`, `checksum`, or `<content|file|blob|...>Hash`; hash values keyed by a numbered `.sql` migration file name; `prompt_cache_key`; and UUIDs under `appAccountToken` or an owner-scoped id field such as `user_id`. A key with any extra word, such as `HASH_SECRET`, `api_cache_key`, or `sha256_token`, is not allowed.
+- `generic-credential-uri`: the passwords `pass`, `password`, `user`, `localpw`, `changeme`, `example`, `test`, `postgres`, and `local`, on any host. A real password is reported on every host, including `localhost` (an SSH tunnel can reach production).
+- `jwt`: the two published Supabase local-demo keys, matched in full (header, payload, and signature). A token that keeps the issuer `supabase-demo` but has another signature or claim is reported.
+- `curl-auth-header`: the exact placeholders `YOUR_TOKEN_HERE`, `YOUR_API_KEY_HERE`, `<token>`, `${TOKEN}`, and `$TOKEN`.
 
-A hash or key entry applies only when the whole line holds that one pair and no other long token. A real secret on the same line, as in minified JSON, is still reported. Provider keys, AWS key pairs, npm `_authToken` values, GitHub tokens, private keys, and connection URIs with a real host and password are not allowlisted.
+A hash or key entry applies only when the whole line holds that one pair and no other token of ten characters or more. A real secret on the same line, as in minified JSON, is still reported. The allowed hash on that line is reported with it, because Betterleaks cannot allow one finding and keep another on the same line. Provider keys, AWS key pairs, npm `_authToken` values, GitHub tokens, private keys, and connection URIs with a real password are not allowlisted.
 
 Two optional keys in `secretScanner` change this config:
 
