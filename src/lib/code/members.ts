@@ -15,6 +15,8 @@ const environmentRead = (name: Value): void => {
   if (name.kind !== 'string' || CREDENTIAL_NAME.test(name.value)) {
     failInspection('Environment reads must name a non-credential variable with a literal key.');
   }
+
+  environmentName(name);
 };
 
 const indexedValue = (value: Value, key: Value): Value => {
@@ -127,7 +129,7 @@ const namedMember = (value: Value, member: string, language: CodeLanguage): Valu
   if (value.kind === 'symbol') {
     const name = `${value.name}.${member}`;
 
-    if (name === 'process.env') {
+    if (name === 'process.env' || name === 'Bun.env') {
       return { kind: 'environment' };
     }
 

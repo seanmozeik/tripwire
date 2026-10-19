@@ -82,12 +82,24 @@ const SecretScannerConfigSchema = Schema.Struct({
   ),
 );
 
-// Reviewed local scripts that inline JavaScript imports may load. Entries are absolute paths.
+const AbsolutePathSchema = Schema.String.check(
+  Schema.isPattern(/^\/[^\0]+$/u),
+  Schema.isMaxLength(4096),
+);
+
+// Reviewed local scripts that inline JavaScript imports may load. An entry is an absolute path
+// (unsafe against replacement of the file) or a path pinned to the SHA-256 of the reviewed bytes.
+const ReviewedModuleSchema = Schema.Union([
+  AbsolutePathSchema,
+  Schema.Struct({
+    path: AbsolutePathSchema,
+    sha256: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/u)),
+  }),
+]);
+
 const InlineImportsConfigSchema = Schema.Struct({
   reviewedModules: Schema.optional(
-    Schema.Array(
-      Schema.String.check(Schema.isPattern(/^\/[^\0]+$/u), Schema.isMaxLength(4096)),
-    ).check(Schema.isMaxLength(256)),
+    Schema.Array(ReviewedModuleSchema).check(Schema.isMaxLength(256)),
   ),
 });
 
@@ -222,6 +234,8 @@ export type SecretScannerConfig = typeof SecretScannerConfigSchema.Type;
 
 export type InlineImportsConfig = typeof InlineImportsConfigSchema.Type;
 
+export type ReviewedModule = typeof ReviewedModuleSchema.Type;
+
 export type { ExecutionCarrierAlias, ShellConfig } from './bash/config';
 
 export type Config = typeof ConfigSchema.Type;
@@ -238,7 +252,7 @@ export interface ResolvedConfig {
   readonly ruleActions: RuleActions;
   readonly secretScanner: SecretScannerConfig;
   readonly shell: { readonly executionCarrierAliases: readonly ExecutionCarrierAlias[] };
-  readonly inlineImports: { readonly reviewedModules: readonly string[] };
+  readonly inlineImports: { readonly reviewedModules: readonly ReviewedModule[] };
 }
 
 export type { ConfigLoad };

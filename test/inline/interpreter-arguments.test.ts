@@ -122,9 +122,10 @@ bunTest.test('unknown JavaScript argv cannot supply interpreter startup flags', 
 });
 
 bunTest.test.each([
-  'tsx --test $(git diff --name-only)',
-  'xargs tsx --test < list',
-  'node --test "$FILE"',
+  'tsx --test -- $(git diff --name-only)',
+  'xargs tsx --test -- < list',
+  'node --test -- "$FILE"',
+  'node --test ./tests/$FILE',
   'S=/tripwire-policy-fixture/pkg; node $S/script.mjs',
   'node ./scripts/$NAME.mjs',
 ])('program arguments may use substitutions: %s', (command) => {

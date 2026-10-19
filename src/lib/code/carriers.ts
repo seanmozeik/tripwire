@@ -2,6 +2,13 @@ import path from 'node:path';
 
 import type { ShellInvocation, ShellWord } from '../bash';
 import { hasScriptOperand, SHELL_WRAPPER_HEADS } from '../bash/wrappers';
+import {
+  computedFlag,
+  flagVerdict,
+  mergePaths,
+  noPaths,
+  type FlagPaths,
+} from './interpreter-flags';
 import type { CodeLanguage } from './types';
 import { uvInvocation, UV_ENVIRONMENT_GUIDANCE } from './uv';
 
@@ -13,10 +20,16 @@ type CodeInput =
       readonly language: CodeLanguage;
       readonly source: string;
       readonly argv?: readonly (string | null)[];
+      readonly paths?: FlagPaths;
     }
-  | { readonly kind: 'command'; readonly command: string; readonly requiresContext: boolean }
+  | {
+      readonly kind: 'command';
+      readonly command: string;
+      readonly requiresContext: boolean;
+      readonly paths?: FlagPaths;
+    }
   | { readonly kind: 'blocked'; readonly reason: string }
-  | { readonly kind: 'irrelevant' };
+  | { readonly kind: 'irrelevant'; readonly paths?: FlagPaths };
 
 const irrelevant: CodeInput = { kind: 'irrelevant' };
 const blocked = (reason: string): CodeInput => ({ kind: 'blocked', reason });
@@ -134,6 +147,8 @@ const VALUE_OPTIONS = new Set([
 ]);
 
 const STARTUP_OPTIONS = new Set([
+  '--config',
+  '--tsconfig-override',
   '--require',
   '-r',
   '--import',
@@ -161,25 +176,37 @@ const sourceFlag = (token: string, language: CodeLanguage, name: string): string
   );
 };
 
-// Deno options that only select output, type checking, or runtime permissions. The source is the
-// first word after them, and the inspected source still bounds what the code can do.
+// Deno options that only select output, type checking, or narrower runtime permissions. The
+// source is the first word after them. Options that grant write, run, network, environment,
+// foreign-function, or system access (including -A) are not accepted: the inspected source would
+// no longer bound what the process can do.
 const DENO_EVAL_OPTION =
-  /^(?:-p|--print|-A|--allow-all|--no-check|--check|-q|--quiet|--no-prompt|--no-remote|--no-npm|--no-lock|--cached-only|--ext=\w+|--(?:allow|deny)-[a-z-]+(?:=\S*)?)$/u;
+  /^(?:-p|--print|--no-check|--check|-q|--quiet|--no-prompt|--no-remote|--no-npm|--no-lock|--cached-only|--ext=\w+|--deny-[a-z-]+(?:=\S*)?)$/u;
 
-const denoEvalSourceOffset = (invocation: CarrierInvocation, index: number): number | null => {
+const DENO_READ_OPTION = /^--allow-read(?:=(?<paths>[^\s$`]+))?$/u;
+
+interface DenoOptions {
+  readonly offset: number;
+  readonly reads: readonly string[];
+}
+
+const denoEvalOptions = (invocation: CarrierInvocation, index: number): DenoOptions | null => {
   let offset = 2;
+  const reads: string[] = [];
 
   while (invocation.words[index + offset]?.value.startsWith('-') === true) {
     const option = invocation.words[index + offset];
+    const read = option === undefined ? null : DENO_READ_OPTION.exec(option.value);
 
-    if (option?.kind !== 'literal' || !DENO_EVAL_OPTION.test(option.value)) {
+    if (option?.kind !== 'literal' || (!DENO_EVAL_OPTION.test(option.value) && read === null)) {
       return null;
     }
 
+    reads.push(...(read?.groups?.['paths']?.split(',') ?? []));
     offset += 1;
   }
 
-  return offset;
+  return { offset, reads };
 };
 
 const isDenoEval = (invocation: CarrierInvocation, index: number): boolean =>
@@ -196,15 +223,17 @@ const sourceInput = (
     return blocked('Inline source has unverified interpreter startup options.');
   }
 
-  const denoOffset = isDenoEval(invocation, index) ? denoEvalSourceOffset(invocation, index) : 2;
+  const deno = isDenoEval(invocation, index)
+    ? denoEvalOptions(invocation, index)
+    : { offset: 2, reads: [] };
 
-  if (denoOffset === null) {
+  if (deno === null) {
     return blocked(
-      'Deno eval options can change startup. Put only output or permission options before the source.',
+      'Deno eval options can change startup or grant write, run, network, environment, or system access. Put only output options, --deny-*, or --allow-read before the source.',
     );
   }
 
-  const sourceOffset = prefix === '' ? denoOffset : 1;
+  const sourceOffset = prefix === '' ? deno.offset : 1;
   const source = invocation.words[index + sourceOffset];
 
   if (source?.kind !== 'literal') {
@@ -240,6 +269,7 @@ const sourceInput = (
     language,
     source: prefix === '' ? source.value : source.value.slice(prefix.length),
     argv: [language === 'python' ? '-c' : null, ...argv],
+    ...(deno.reads.length > 0 && { paths: { reads: deno.reads, writes: [] } }),
   };
 };
 
@@ -277,21 +307,58 @@ const hasLiteralOperandPrefix = (word: ShellWord): boolean => /^["']?[\w./~]/u.t
 
 interface ScanState {
   commandMode: boolean;
+  computed: boolean;
+  paths: FlagPaths;
   startup: boolean;
   testMode: boolean;
 }
 
 // After --test the runner treats the remaining words as test files, so a runtime substitution
-// there is a program argument. A script operand with a literal path prefix is a file, so its
-// contents follow the normal file policy. Null means the word needs no further inspection.
+// there is a program argument, but only a trailing operand: a computed word that could expand to a
+// flag (a leading dash, or no literal path prefix) must follow a literal `--`, and no flag may
+// follow a computed word. A script operand with a literal path prefix is a file, so its contents
+// follow the normal file policy. Null means the word needs no further inspection.
 const unresolvedArgument = (word: ShellWord, state: ScanState): CodeInput | null => {
   if (state.testMode) {
+    if (computedFlag(word) || !hasLiteralOperandPrefix(word)) {
+      return blocked(
+        'A computed word after --test can expand to a flag that loads code or writes files. Put a literal -- before computed test operands.',
+      );
+    }
+
+    state.computed = true;
+
     return null;
   }
 
   return hasLiteralOperandPrefix(word)
     ? irrelevant
     : blocked('Interpreter arguments contain runtime substitutions.');
+};
+
+// Judge one runner flag: it may not follow a computed operand, and a flag that loads code or names
+// an output file has its value checked.
+const scanFlag = (
+  token: string,
+  next: ShellWord | undefined,
+  name: string,
+  state: ScanState,
+  valueSkip: number,
+): { readonly skip: number; readonly input: CodeInput | null } => {
+  if (state.computed) {
+    return {
+      skip: 0,
+      input: blocked('A flag after a computed test operand can load code or write files.'),
+    };
+  }
+
+  const verdict = flagVerdict(token, next, name);
+  state.paths = mergePaths(state.paths, verdict.paths);
+
+  return {
+    skip: Math.max(verdict.skip, valueSkip),
+    input: verdict.blocked === null ? null : blocked(verdict.blocked),
+  };
 };
 
 const scanLiteral = (
@@ -331,14 +398,82 @@ const scanLiteral = (
   }
 
   const option = token.split('=')[0] ?? '';
-  state.startup ||= STARTUP_OPTIONS.has(option);
+  state.startup ||= STARTUP_OPTIONS.has(option) || (name === 'bun' && option === '-c');
 
-  return { skip: VALUE_OPTIONS.has(option) && !token.includes('=') ? 1 : 0, input: null };
+  const valueSkip = VALUE_OPTIONS.has(option) && !token.includes('=') ? 1 : 0;
+
+  return language === 'python'
+    ? { skip: valueSkip, input: null }
+    : scanFlag(token, args[index + 1], name, state, valueSkip);
+};
+
+const withPaths = (input: CodeInput, paths: FlagPaths): CodeInput => {
+  if (paths.reads.length === 0 && paths.writes.length === 0) {
+    return input;
+  }
+
+  if (input.kind === 'blocked') {
+    return input;
+  }
+
+  return { ...input, paths: mergePaths(input.paths ?? noPaths, paths) };
+};
+
+// `deno test`, `deno run`, and the other subcommands take their flags after the subcommand. Only
+// flags that name output files are inspected; the subcommand runs project code, not inline source.
+const denoSubcommandInput = (invocation: CarrierInvocation): CodeInput | null => {
+  const [, subcommand] = invocation.words;
+
+  if (
+    path.posix.basename(invocation.head) !== 'deno' ||
+    subcommand?.kind !== 'literal' ||
+    subcommand.value.startsWith('-') ||
+    subcommand.value === 'eval'
+  ) {
+    return null;
+  }
+
+  let paths = noPaths;
+  const words = invocation.words.slice(2);
+
+  for (let index = 0; index < words.length; index += 1) {
+    const word = words[index];
+
+    if (word?.kind !== 'literal' || word.value === '--') {
+      break;
+    }
+
+    if (word.value.startsWith('-')) {
+      const verdict = flagVerdict(word.value, words[index + 1], 'deno');
+
+      if (verdict.blocked !== null) {
+        return blocked(verdict.blocked);
+      }
+
+      paths = mergePaths(paths, verdict.paths);
+      index += verdict.skip;
+    }
+  }
+
+  return withPaths(irrelevant, paths);
 };
 
 const directInput = (invocation: CarrierInvocation, language: CodeLanguage): CodeInput => {
+  const denoSubcommand = denoSubcommandInput(invocation);
+
+  if (denoSubcommand !== null) {
+    return denoSubcommand;
+  }
+
   const args = invocation.words.slice(1);
-  const state: ScanState = { commandMode: false, startup: false, testMode: false };
+
+  const state: ScanState = {
+    commandMode: false,
+    computed: false,
+    paths: noPaths,
+    startup: false,
+    testMode: false,
+  };
 
   for (let index = 0; index < args.length; index += 1) {
     const word = args[index];
@@ -351,7 +486,7 @@ const directInput = (invocation: CarrierInvocation, language: CodeLanguage): Cod
       const result = scanLiteral(invocation, language, state, index);
 
       if (result.input !== null) {
-        return result.input;
+        return withPaths(result.input, state.paths);
       }
 
       index += result.skip;
@@ -359,7 +494,7 @@ const directInput = (invocation: CarrierInvocation, language: CodeLanguage): Cod
       const verdict = unresolvedArgument(word, state);
 
       if (verdict !== null) {
-        return verdict;
+        return withPaths(verdict, state.paths);
       }
     }
   }
@@ -372,13 +507,16 @@ const directInput = (invocation: CarrierInvocation, language: CodeLanguage): Cod
         (language !== 'python' && word.value === '-v'),
     )
   ) {
-    return irrelevant;
+    return withPaths(irrelevant, state.paths);
   }
 
-  return withContext(
-    standardInput(invocation, language),
-    state.startup,
-    'Inline stdin source has unverified interpreter startup options.',
+  return withPaths(
+    withContext(
+      standardInput(invocation, language),
+      state.startup,
+      'Inline stdin source has unverified interpreter startup options.',
+    ),
+    state.paths,
   );
 };
 
@@ -435,6 +573,7 @@ const forwardedInput = (
   return input.kind === 'irrelevant'
     ? {
         kind: 'command',
+        ...(input.paths !== undefined && { paths: input.paths }),
         command: words
           .map((word) =>
             word.kind === 'literal'

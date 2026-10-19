@@ -197,11 +197,15 @@ Personal workflow preferences belong in `~/.config/tripwire/config.json`. A miss
   "shell": {
     "executionCarrierAliases": [{ "command": ["just", "tailnet", "ssh"], "equivalentTo": "ssh" }]
   },
-  "inlineImports": { "reviewedModules": ["/Users/example/bin/helper.ts"] }
+  "inlineImports": {
+    "reviewedModules": [
+      { "path": "/Users/example/bin/helper.ts", "sha256": "<sha256 of the reviewed file>" }
+    ]
+  }
 }
 ```
 
-`inlineImports.reviewedModules` lists absolute paths of local scripts that you have reviewed. Inline JavaScript such as `bun -e 'import { run } from "./helper.ts"'` or `node -e 'import("./helper.js")'` may load a local script only when its real path (after symlinks) equals the real path of a listed file. The default list is empty, so every local import stays denied. An unlisted file, a symlink that points at an unlisted file, a missing file, and a computed specifier all stay denied. Calls into a reviewed module can pass only inert data and return inert data, so the result cannot become a path or a command. Tripwire does not read the module, so a change to the file after review is your responsibility.
+`inlineImports.reviewedModules` lists local scripts that you have reviewed. Inline JavaScript such as `bun -e 'import { run } from "./helper.ts"'` or `node -e 'import("./helper.js")'` may load a local script only when it matches a listed entry. Use the object form `{ "path": "/absolute/path", "sha256": "<64 lowercase hex digits>" }`. The hash is required in that form, and Tripwire verifies it against the file's bytes each time, so a replaced or edited file stops matching. A plain absolute path string is still accepted but is unsafe against replacement: it only compares real paths, and Tripwire warns once per session with the hash to pin. The default list is empty, so every local import stays denied. An unlisted file, a symbolic link (as the import path or as the listed entry), a missing file, a hash mismatch, and a computed specifier all stay denied. The import is also denied when an earlier command in the same program can write files, move or link them, or run an unverified program, and when the same source writes or spawns a process. Calls into a reviewed module can pass only inert data and return inert data, so the result cannot become a path or a command.
 
 An execution-carrier alias states that a fixed command path has the same nested-shell behavior as `ssh`. Tripwire inspects the remote command with the same parser and rules. A dynamic remote command remains denied.
 
