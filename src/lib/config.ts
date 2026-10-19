@@ -36,12 +36,21 @@ const ToolPolicyMatchSchema = Schema.Struct({
   shortFlagsIncludeAll: Schema.optional(Schema.Array(Schema.String)),
 });
 
+const PackageManagerSchema = Schema.Union([
+  Schema.Literal('bun'),
+  Schema.Literal('npm'),
+  Schema.Literal('pnpm'),
+  Schema.Literal('yarn'),
+]);
+
 const ToolPolicySchema = Schema.Struct({
   rule: Schema.String,
   executables: Schema.Array(Schema.String),
   action: Schema.Union([Schema.Literal('deny'), Schema.Literal('warn')]),
   message: Schema.String,
   match: Schema.optional(ToolPolicyMatchSchema),
+  unlessProject: Schema.optional(Schema.Array(PackageManagerSchema)),
+  exemptSubcommands: Schema.optional(Schema.Array(Schema.String)),
 });
 
 const SecretScannerConfigSchema = Schema.Struct({

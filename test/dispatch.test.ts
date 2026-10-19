@@ -1070,11 +1070,11 @@ bunTest.describe('lazy-code', () => {
 
     bunTest.expect(d.kind).toBe('warn');
   });
-  bunTest.test('warns on fallback in added .ts line', () => {
+  bunTest.test('warns on fallback in an added .ts comment', () => {
     const d = lazyCode({
       file_path: '/x/foo.ts',
       old_string: 'const x = 1;',
-      new_string: 'const x = 1;\nconst fallback = "x";',
+      new_string: 'const x = 1;\n// fallback for now',
     });
 
     bunTest.expect(d.kind).toBe('warn');
