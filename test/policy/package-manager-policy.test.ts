@@ -1,5 +1,5 @@
 import * as bunTest from 'bun:test';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -58,7 +58,7 @@ bunTest.describe('package-manager policy follows the project', () => {
     const dir = project('a', { 'package.json': '{"packageManager":"pnpm@9.1.0+sha512.abc"}' });
 
     bunTest.expect(run('pnpm install', dir).kind).toBe('allow');
-    bunTest.expect(run('npx vitest', dir).kind).toBe('allow');
+    bunTest.expect(run('npx vitest', dir).kind).toBe('deny');
   });
 
   bunTest.test('allows by lockfile', () => {
@@ -98,8 +98,55 @@ bunTest.describe('package-manager policy follows the project', () => {
     bunTest.expect(run('npm install', dir).kind).toBe('deny');
   });
 
+  bunTest.test('a project skips the policy only for its own manager', () => {
+    const pnpm = project('own-pnpm', { 'package.json': '{}', 'pnpm-lock.yaml': '' });
+    const npm = project('own-npm', { 'package.json': '{}', 'package-lock.json': '{}' });
+    const yarn = project('own-yarn', { 'package.json': '{"packageManager":"yarn@4.0.0"}' });
+
+    bunTest.expect(run('npm install', pnpm).kind).toBe('deny');
+    bunTest.expect(run('yarn install', pnpm).kind).toBe('deny');
+    bunTest.expect(run('pnpm install', npm).kind).toBe('deny');
+    bunTest.expect(run('npx vitest', npm).kind).toBe('allow');
+    bunTest.expect(run('npx vitest', pnpm).kind).toBe('deny');
+    bunTest.expect(run('npm install', yarn).kind).toBe('deny');
+    bunTest.expect(run('yarn install', yarn).kind).toBe('allow');
+  });
+
+  bunTest.test('conflicting evidence keeps the policy', () => {
+    const fieldVsLock = project('conflict', {
+      'package.json': '{"packageManager":"pnpm@9.0.0"}',
+      'package-lock.json': '{}',
+    });
+
+    const mixedLocks = project('mixed', {
+      'package.json': '{}',
+      'pnpm-lock.yaml': '',
+      'yarn.lock': '',
+    });
+
+    const real = project('real', { 'package.json': '{}', 'pnpm-lock.yaml': '' });
+    const linked = project('linked', { 'pnpm-lock.yaml': '' });
+
+    symlinkSync(path.join(real, 'package.json'), path.join(linked, 'package.json'));
+
+    bunTest.expect(run('pnpm install', fieldVsLock).kind).toBe('deny');
+    bunTest.expect(run('npm install', fieldVsLock).kind).toBe('deny');
+    bunTest.expect(run('pnpm install', mixedLocks).kind).toBe('deny');
+    bunTest.expect(run('pnpm install', linked).kind).toBe('deny');
+  });
+
+  bunTest.test('mise and env wrappers resolve to the wrapped manager', () => {
+    const pnpm = project('w-pnpm', { 'package.json': '{}', 'pnpm-lock.yaml': '' });
+    const plain = project('w-plain', { 'package.json': '{}' });
+
+    for (const command of ['mise exec -- npm install', 'env npm install']) {
+      bunTest.expect(run(command, plain).kind).toBe('deny');
+      bunTest.expect(run(command, pnpm).kind).toBe('deny');
+    }
+  });
+
   bunTest.test('covers mise exec wrapping npx', () => {
-    const dir = project('m', { 'package.json': '{}', 'pnpm-lock.yaml': '' });
+    const dir = project('m', { 'package.json': '{}', 'package-lock.json': '{}' });
     const plain = project('mp', { 'package.json': '{}' });
 
     bunTest.expect(run('mise exec -- npx tsx --test', dir).kind).toBe('allow');
@@ -155,11 +202,55 @@ bunTest.describe('package-manager policy follows the project', () => {
 bunTest.describe('registry subcommand exemptions', () => {
   bunTest.test.each([
     'npm view lodash version',
-    'npm config get registry',
-    'npm ping',
-    'npm whoami',
+    'npm info lodash',
+    'npm show lodash',
+    'npm search lodash',
+    'npm -g view lodash',
   ])('allows %s', (command) => {
     bunTest.expect(run(command, root).kind).not.toBe('deny');
+  });
+
+  bunTest.test.each([
+    'npm config get registry',
+    'npm config set registry https://x.invalid',
+    'npm config set script-shell /tmp/x',
+    'npm config set //registry.npmjs.org/:_authToken x',
+    'npm config edit',
+    'npm config delete registry',
+    'npm config list',
+    'npm -g config set registry x',
+    'npm config set registry x && bun install',
+    'npm ping',
+    'npm whoami',
+    'npm view lodash --registry=https://x.invalid',
+    'npm --registry https://x.invalid view lodash',
+    'npm --userconfig /tmp/rc view lodash',
+    'npm --globalconfig=/tmp/rc view lodash',
+    'npm --prefix /tmp/p view lodash',
+    'npm --cache /tmp/c view lodash',
+  ])('denies %s', (command) => {
+    bunTest.expect(run(command, root).kind).toBe('deny');
+  });
+
+  bunTest.test.each(['npm', 'bun'])('exemptions apply in a %s project too', (kind) => {
+    const dir = project(kind, { 'package.json': '{}', ...(kind === 'bun' && { 'bun.lock': '' }) });
+
+    bunTest.expect(run('npm config set registry x', dir).kind).toBe('deny');
+    bunTest.expect(run('npm view lodash', dir).kind).not.toBe('deny');
+  });
+
+  bunTest.test('config stays available through exemptSubcommands', () => {
+    const list: readonly ToolPolicy[] = [
+      {
+        rule: 'x',
+        executables: ['npm'],
+        action: 'deny',
+        message: 'm',
+        exemptSubcommands: ['config'],
+      },
+    ];
+
+    bunTest.expect(run('npm config get registry', root, list).kind).toBe('allow');
   });
 
   bunTest.test('npm view allows with a bun info hint', () => {
@@ -170,10 +261,34 @@ bunTest.describe('registry subcommand exemptions', () => {
     bunTest.expect(decision.message).toContain('bun info');
   });
 
-  bunTest.test('npm pack is exempt only for a registry spec', () => {
-    bunTest.expect(run('npm pack lodash@4', root).kind).toBe('allow');
-    bunTest.expect(run('npm pack', root).kind).toBe('deny');
-    bunTest.expect(run('npm pack ./local-dir', root).kind).toBe('deny');
+  bunTest.test.each([
+    'npm pack lodash',
+    'npm pack lodash@4.17.21',
+    'npm pack lodash@latest',
+    'npm pack @scope/name',
+    'npm pack @scope/name@1.2.3',
+    'npm pack lodash left-pad@1',
+  ])('allows %s', (command) => {
+    bunTest.expect(run(command, root).kind).toBe('allow');
+  });
+
+  bunTest.test.each([
+    'npm pack',
+    'npm pack .',
+    'npm pack ./local-dir',
+    'npm pack ../x',
+    'npm pack /abs/path',
+    'npm pack file:../x',
+    'npm pack github:o/r',
+    'npm pack gitlab:a/b',
+    'npm pack o/r',
+    'npm pack git+https://x.invalid/x.git',
+    'npm pack https://x.invalid/x.tgz',
+    'npm pack lodash@github:o/r',
+    'npm pack lodash o/r',
+    'npm pack $SPEC',
+  ])('denies %s', (command) => {
+    bunTest.expect(run(command, root).kind).toBe('deny');
   });
 
   bunTest.test('install-style subcommands still deny', () => {
@@ -182,7 +297,7 @@ bunTest.describe('registry subcommand exemptions', () => {
   });
 
   bunTest.test('a later denied segment is not hidden by an exempt one', () => {
-    bunTest.expect(run('npm whoami && npm install', root).kind).toBe('deny');
+    bunTest.expect(run('npm view lodash && npm install', root).kind).toBe('deny');
   });
 
   bunTest.test('exemptSubcommands is configurable', () => {

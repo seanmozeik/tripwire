@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { ShellInvocation, ShellProgram } from '../lib/bash';
 import type { ToolPolicy } from '../lib/config';
 import { type Decision, allow, deny, merge, warn } from '../lib/decision';
-import { projectPackageManager } from '../lib/project-manager';
+import { type PackageManagerName, projectPackageManager } from '../lib/project-manager';
 
 const hasShortFlag = (flags: readonly string[], expected: string): boolean =>
   flags.some(
@@ -37,22 +37,39 @@ const matches = (segment: ShellInvocation, policy: ToolPolicy): boolean => {
   );
 };
 
-const PACKAGE_MANAGER_HEADS: ReadonlySet<string> = new Set(['npm', 'npx', 'pnpm', 'yarn']);
+// A package-manager policy yields only to a project that declares the same
+// manager as the command. `pnpx` belongs to pnpm and `npx` to npm.
+const OWN_MANAGER: Readonly<Record<string, PackageManagerName>> = {
+  npm: 'npm',
+  npx: 'npm',
+  pnpm: 'pnpm',
+  pnpx: 'pnpm',
+  yarn: 'yarn',
+};
 
-// A package-manager policy yields to a project that declares one of these.
-const DEFAULT_UNLESS_PROJECT: readonly string[] = ['npm', 'pnpm', 'yarn'];
-
-// Registry and configuration reads that never need bun. `pack:remote` only
-// exempts `npm pack <registry spec>`; packing the working directory still
-// applies the policy.
+// Read-only registry queries that never need npm. `pack:remote` only exempts
+// `npm pack <registry package spec>`; packing the working directory, a path,
+// a URL, or a git spec still applies the policy.
 const DEFAULT_NPM_EXEMPT_SUBCOMMANDS: readonly string[] = [
   'view',
   'info',
+  'show',
+  'search',
   'pack:remote',
-  'config',
-  'ping',
-  'whoami',
 ];
+
+// These flags redirect npm configuration, so the shipped exemptions ignore
+// any command that sets them.
+const REDIRECT_FLAGS: ReadonlySet<string> = new Set([
+  '--registry',
+  '--userconfig',
+  '--globalconfig',
+  '--prefix',
+  '--cache',
+]);
+
+const REGISTRY_SPEC =
+  /^(?:@[A-Za-z0-9_][A-Za-z0-9._~-]*\/)?[A-Za-z0-9_][A-Za-z0-9._~-]*(?:@[A-Za-z0-9._+-]+)?$/u;
 
 const BUN_INFO_HINT =
   '`npm view` only reads the registry, so Tripwire allows it. `bun info <package>` gives the same data without npm.';
@@ -106,13 +123,19 @@ const positionals = (segment: ShellInvocation): string[] => {
   return out;
 };
 
-const isRegistrySpec = (spec: string): boolean =>
-  spec !== '' && !/^(?:[./~]|file:)/u.test(spec) && !isDynamic(spec);
+const isRegistrySpec = (spec: string): boolean => REGISTRY_SPEC.test(spec);
 
-const isExemptSubcommand = (segment: ShellInvocation, exempt: readonly string[]): boolean => {
+const redirectsConfig = (segment: ShellInvocation): boolean =>
+  segment.tokens.slice(1).some((token) => REDIRECT_FLAGS.has(token.split('=')[0] ?? ''));
+
+const isExemptSubcommand = (
+  segment: ShellInvocation,
+  exempt: readonly string[],
+  shipped: boolean,
+): boolean => {
   const [subcommand, ...rest] = positionals(segment);
 
-  if (subcommand === undefined) {
+  if (subcommand === undefined || (shipped && redirectsConfig(segment))) {
     return false;
   }
 
@@ -128,8 +151,8 @@ const isExemptSubcommand = (segment: ShellInvocation, exempt: readonly string[])
 };
 
 const projectOverrides = (segment: ShellInvocation, policy: ToolPolicy): boolean => {
-  const unless =
-    policy.unlessProject ?? (PACKAGE_MANAGER_HEADS.has(segment.head) ? DEFAULT_UNLESS_PROJECT : []);
+  const own = OWN_MANAGER[segment.head];
+  const unless = policy.unlessProject ?? (own === undefined ? [] : [own]);
 
   if (unless.length === 0) {
     return false;
@@ -147,16 +170,19 @@ const projectOverrides = (segment: ShellInvocation, policy: ToolPolicy): boolean
 };
 
 const exemptDecision = (segment: ShellInvocation, policy: ToolPolicy): Decision | null => {
+  const shipped = policy.exemptSubcommands === undefined;
+
   const exempt =
     policy.exemptSubcommands ?? (segment.head === 'npm' ? DEFAULT_NPM_EXEMPT_SUBCOMMANDS : []);
 
-  if (exempt.length === 0 || !isExemptSubcommand(segment, exempt)) {
+  if (exempt.length === 0 || !isExemptSubcommand(segment, exempt, shipped)) {
     return null;
   }
 
   const [subcommand] = positionals(segment);
 
-  return segment.head === 'npm' && (subcommand === 'view' || subcommand === 'info')
+  return segment.head === 'npm' &&
+    (subcommand === 'view' || subcommand === 'info' || subcommand === 'show')
     ? warn('consider-bun-info', BUN_INFO_HINT)
     : allow(policy.rule);
 };

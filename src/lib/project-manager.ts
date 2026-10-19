@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 
 type PackageManagerName = 'bun' | 'npm' | 'pnpm' | 'yarn';
@@ -41,14 +41,31 @@ const packageManagerField = (packageJsonPath: string): PackageManagerName | null
   }
 };
 
-const lockfileManager = (dir: string): PackageManagerName | null => {
+const CONFLICT = Symbol('conflict');
+
+// The manager of the lockfiles in one directory. CONFLICT when two disagree.
+const lockfileManager = (dir: string): PackageManagerName | typeof CONFLICT | null => {
+  const found = new Set<PackageManagerName>();
+
   for (const [file, manager] of LOCKFILES) {
     if (existsSync(path.join(dir, file))) {
-      return manager;
+      found.add(manager);
     }
   }
 
-  return null;
+  if (found.size > 1) {
+    return CONFLICT;
+  }
+
+  return [...found][0] ?? null;
+};
+
+const isSymlink = (file: string): boolean => {
+  try {
+    return lstatSync(file).isSymbolicLink();
+  } catch {
+    return true;
+  }
 };
 
 const nearestPackageDirectory = (start: string): string | null => {
@@ -69,23 +86,8 @@ const nearestPackageDirectory = (start: string): string | null => {
   }
 };
 
-// The manager a project declares: the `packageManager` field of the nearest
-// package.json, else the nearest lockfile next to or above it. Null when the
-// directory is outside any package or declares nothing.
-const projectPackageManager = (cwd: string): PackageManagerName | null => {
-  const packageDirectory = nearestPackageDirectory(cwd);
-
-  if (packageDirectory === null) {
-    return null;
-  }
-
-  const declared = packageManagerField(path.join(packageDirectory, 'package.json'));
-
-  if (declared !== null) {
-    return declared;
-  }
-
-  let dir = packageDirectory;
+const nearestLockfile = (start: string): PackageManagerName | typeof CONFLICT | null => {
+  let dir = start;
 
   for (;;) {
     const locked = lockfileManager(dir);
@@ -102,6 +104,33 @@ const projectPackageManager = (cwd: string): PackageManagerName | null => {
 
     dir = parent;
   }
+};
+
+// The manager a project declares: the `packageManager` field of the nearest
+// package.json, else the nearest lockfile next to or above it. Null when the
+// directory is outside any package, declares nothing, or the evidence
+// conflicts (symlinked package.json, field against lockfile, mixed lockfiles).
+const projectPackageManager = (cwd: string): PackageManagerName | null => {
+  const packageDirectory = nearestPackageDirectory(cwd);
+
+  if (packageDirectory === null) {
+    return null;
+  }
+
+  const packageJson = path.join(packageDirectory, 'package.json');
+
+  if (isSymlink(packageJson)) {
+    return null;
+  }
+
+  const declared = packageManagerField(packageJson);
+  const locked = nearestLockfile(packageDirectory);
+
+  if (locked === CONFLICT || (declared !== null && locked !== null && declared !== locked)) {
+    return null;
+  }
+
+  return declared ?? locked;
 };
 
 export type { PackageManagerName };
