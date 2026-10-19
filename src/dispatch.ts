@@ -408,13 +408,13 @@ const collectPreToolUseRules = (
   if (isEdit) {
     const i: EditInput = input;
     rules.push(
-      { name: 'path-protect', fn: () => pathProtect(i) },
+      { name: 'path-protect', fn: () => pathProtect(i, { projectConfigEditable: true }) },
       { name: 'lazy-code', fn: () => lazyCode(i) },
     );
   } else if (isWrite) {
     const i: WriteInput = input;
     rules.push(
-      { name: 'path-protect', fn: () => pathProtect(i) },
+      { name: 'path-protect', fn: () => pathProtect(i, { projectConfigEditable: true }) },
       { name: 'lazy-code', fn: () => lazyCode(i) },
     );
   }

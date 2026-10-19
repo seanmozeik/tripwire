@@ -3,7 +3,7 @@ import path from 'node:path';
 import { type Decision, allow, deny } from '../lib/decision';
 import type { EditInput, WriteInput } from '../lib/event';
 import { resolveExistingPath, resolveWritePath } from '../lib/path-resolution';
-import { sensitiveWriteSpecs } from './sensitive-writes';
+import { homeDirectories, sensitiveWriteSpecs } from './sensitive-writes';
 
 interface ProtectedPathSpec {
   readonly pattern: RegExp;
@@ -85,11 +85,37 @@ const classifyProtectedPath = (
   return null;
 };
 
-const pathProtect = (input: EditInput | WriteInput): Decision => {
-  const protection = classifyProtectedPath(input.file_path, 'write', [
-    ...protections,
-    ...sensitiveWriteSpecs(''),
-  ]);
+interface PathProtectOptions {
+  /** The Write and Edit tools may change project-level mise and direnv files. */
+  readonly projectConfigEditable?: boolean;
+}
+
+const PROJECT_CONFIG_RULES: ReadonlySet<string> = new Set(['mise-config', 'direnv-file']);
+
+const isProjectLevel = (filePath: string): boolean => {
+  const directory = path.dirname(path.resolve(filePath));
+
+  return !homeDirectories().includes(directory);
+};
+
+const pathProtect = (input: EditInput | WriteInput, options: PathProtectOptions = {}): Decision => {
+  const specs = [...protections, ...sensitiveWriteSpecs('')];
+  const protection = classifyProtectedPath(input.file_path, 'write', specs);
+
+  if (
+    protection !== null &&
+    options.projectConfigEditable === true &&
+    PROJECT_CONFIG_RULES.has(protection.rule) &&
+    isProjectLevel(input.file_path)
+  ) {
+    const remaining = classifyProtectedPath(
+      input.file_path,
+      'write',
+      specs.filter((spec) => !PROJECT_CONFIG_RULES.has(spec.rule)),
+    );
+
+    return remaining === null ? allow('path-protect') : deny(remaining.rule, remaining.message);
+  }
 
   if (protection !== null) {
     return deny(protection.rule, protection.message);

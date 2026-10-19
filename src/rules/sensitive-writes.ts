@@ -111,4 +111,4 @@ const sensitiveWriteSpecs = (rulePrefix: string): readonly ProtectedPathSpec[] =
   return [...anchored, ...anywhere];
 };
 
-export { sensitiveWriteSpecs };
+export { homeDirectories, sensitiveWriteSpecs };
