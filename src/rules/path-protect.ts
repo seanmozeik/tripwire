@@ -3,6 +3,7 @@ import path from 'node:path';
 import { type Decision, allow, deny } from '../lib/decision';
 import type { EditInput, WriteInput } from '../lib/event';
 import { resolveExistingPath, resolveWritePath } from '../lib/path-resolution';
+import { sensitiveWriteSpecs } from './sensitive-writes';
 
 interface ProtectedPathSpec {
   readonly pattern: RegExp;
@@ -85,7 +86,10 @@ const classifyProtectedPath = (
 };
 
 const pathProtect = (input: EditInput | WriteInput): Decision => {
-  const protection = classifyProtectedPath(input.file_path, 'write', protections);
+  const protection = classifyProtectedPath(input.file_path, 'write', [
+    ...protections,
+    ...sensitiveWriteSpecs(''),
+  ]);
 
   if (protection !== null) {
     return deny(protection.rule, protection.message);

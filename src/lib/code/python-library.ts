@@ -137,6 +137,7 @@ const globCall = (args: readonly Value[], context: OperationContext): Value => {
     kind: 'read',
     path: prefix.endsWith('/') ? prefix : path.posix.dirname(prefix),
     range: context.range,
+    listing: { recursive: pattern.includes('**'), pattern },
   });
 
   return data;
