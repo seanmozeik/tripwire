@@ -4,6 +4,7 @@ import type { Decision } from '../../lib/decision';
 import type { Probe } from '../../lib/git-state';
 import { unsafeInvocationSetting } from '../git-environment';
 import type { AliasLookup } from './alias';
+import type { PatchLedger } from './patch-ledger';
 
 // Shared shapes for the Git rule and its per-command handlers.
 
@@ -29,6 +30,8 @@ interface GitState {
   readonly initDirectories: readonly string[];
   readonly tempRoots: readonly string[];
   readonly aliasLookup: AliasLookup;
+  /** Patch files that earlier commands of the same program saved or checked. */
+  readonly patches: PatchLedger;
 }
 
 interface HandlerCtx {

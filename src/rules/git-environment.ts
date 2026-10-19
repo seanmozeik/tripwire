@@ -101,6 +101,7 @@ const harmlessEverywhere = (key: string, value: string | null): boolean => {
 const NEUTRAL_VARIABLE_VALUES: readonly (readonly [RegExp, RegExp])[] = [
   [/^(?:GIT_PAGER|PAGER)$/u, /^(?:cat|true|:|)$/u],
   [/^GIT_TRACE\w*$/u, /^(?:[0-2]|true|false|yes|no|on|off)$/iu],
+  [/^GIT_CURL_VERBOSE$/u, /^(?:[01]|true|false)$/iu],
   [/^GIT_CONFIG_NOSYSTEM$/u, /^(?:0|1|true|false)$/iu],
   [/^GIT_CONFIG_(?:GLOBAL|SYSTEM)$/u, /^\/dev\/null$/u],
 ];

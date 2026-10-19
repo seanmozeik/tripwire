@@ -263,6 +263,33 @@ const cloneDenial = (input: ExecutionInput, options: readonly string[]): Decisio
   return templateDenial(input, options);
 };
 
+// `full=$(git rev-parse <literal revision>)` holds an object name, which `git archive` takes as a
+// tree-ish. The output of `git rev-parse <revision>` is never an option, so a reference to it
+// cannot be `--remote`, `--exec` or a helper URL.
+const REVISION_ASSIGNMENT =
+  /^[A-Za-z_]\w*="?\$\(git(?: -C (?:\$\w+|\$\{\w+\}|[\w./-]+))? rev-parse (?:--verify )?[A-Za-z0-9][\w./~^@{}-]*\)"?$/u;
+
+const REFERENCE = /^"?\$(?:\{(?<braced>\w+)\}|(?<bare>\w+))"?$/u;
+
+const isRevisionReference = (
+  word: ShellWord,
+  bindings: ReadonlyMap<string, ShellWord>,
+): boolean => {
+  const groups = REFERENCE.exec(word.source)?.groups;
+  const binding = bindings.get(groups?.['braced'] ?? groups?.['bare'] ?? '');
+
+  return binding !== undefined && REVISION_ASSIGNMENT.test(binding.source);
+};
+
+const hasComputedArgument = (input: ExecutionInput): boolean =>
+  input.words
+    .slice(input.subcommandIndex + 1)
+    .some(
+      (word) =>
+        word.kind === 'dynamic' &&
+        !(input.subcommand === 'archive' && isRevisionReference(word, input.bindings)),
+    );
+
 const transportDenial = (input: ExecutionInput): Decision | null => {
   if (!TRANSPORT_COMMANDS.has(input.subcommand)) {
     return null;
@@ -271,7 +298,7 @@ const transportDenial = (input: ExecutionInput): Decision | null => {
   const args = input.subArgs;
   const options = optionArguments(args);
 
-  if (input.words.slice(input.subcommandIndex + 1).some((word) => word.kind === 'dynamic')) {
+  if (hasComputedArgument(input)) {
     return deny(
       'git-dynamic-transport-argument',
       `Tripwire cannot see a computed argument to \`git ${input.subcommand}\`; it could be \`--upload-pack=<program>\` or a helper URL. Write the remote and branch as literal words.`,
@@ -467,9 +494,17 @@ const SAFE_REGEXP_PREFIXES: readonly string[] = [
 const REGEXP_BODY = /^(?:[\w-]|\\\.|\.|\*)*$/u;
 const REGEXP_CREDENTIAL = /(?:credential|token|password|secret|extraheader|askpass|auth|key|url)/iu;
 
+// A branch section holds only tracking and rebase settings. The branch name may hold `/`, `-` and
+// digits, and may spell a word such as `auth` or `url` that means nothing here.
+const BRANCH_BODY = /^branch(?:[\w\-/@+]|\\\.|\.|\*)*\$?$/iu;
+
 const isSafeKeyPattern = (pattern: string): boolean => {
   if (!pattern.startsWith('^')) {
     return false;
+  }
+
+  if (BRANCH_BODY.test(pattern.slice(1))) {
+    return true;
   }
 
   const body = pattern.slice(1).replaceAll(String.raw`\.`, '.');
