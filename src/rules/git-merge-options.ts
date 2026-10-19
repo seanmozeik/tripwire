@@ -148,4 +148,15 @@ const parseMergeArguments = (args: readonly string[]): MergeArguments => {
   };
 };
 
-export { parseMergeArguments };
+// Git runs these strategies itself. Any other name runs an external
+// `git-merge-<name>` program found on the exec path or PATH.
+const BUILT_IN_MERGE_STRATEGIES: ReadonlySet<string> = new Set([
+  'ort',
+  'recursive',
+  'resolve',
+  'octopus',
+  'ours',
+  'subtree',
+]);
+
+export { BUILT_IN_MERGE_STRATEGIES, parseMergeArguments };

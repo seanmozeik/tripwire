@@ -27,8 +27,12 @@ import {
 import { applyRuleAction, type RuleActions } from '../lib/rule-actions';
 import { computedPathspecsAreGuarded, GUARD_HINT } from './git-computed-operands';
 import { NEUTRAL_EDITOR_VALUES, unsafeInvocationSetting } from './git-environment';
-import { parseMergeArguments } from './git-merge-options';
+import { BUILT_IN_MERGE_STRATEGIES, parseMergeArguments } from './git-merge-options';
 import { parseRebaseArguments } from './git-rebase-options';
+import { type AliasLookup, createAliasLookup, splitAliasExpansion } from './git/alias';
+import { isCoreCommand } from './git/core-commands';
+import { executionDecision } from './git/execution';
+import { handleFetch, handlePull } from './git/fetch';
 
 // Git policy separates read operations from destructive worktree, history,
 // Branch, push, commit, and configuration changes. Global Git options are
@@ -394,6 +398,7 @@ interface GitState {
   readonly stable: boolean;
   readonly initDirectories: readonly string[];
   readonly tempRoots: readonly string[];
+  readonly aliasLookup: AliasLookup;
 }
 
 // The probed repository directory, or null when a probe result cannot be
@@ -911,17 +916,6 @@ const handleCherryPick: Handler = ({ subArgs, invocation }) => {
   );
 };
 
-// Git runs these strategies itself. Any other name runs an external
-// `git-merge-<name>` program found on the exec path or PATH.
-const BUILT_IN_MERGE_STRATEGIES: ReadonlySet<string> = new Set([
-  'ort',
-  'recursive',
-  'resolve',
-  'octopus',
-  'ours',
-  'subtree',
-]);
-
 // `git merge` reads `pull.twohead` and `pull.octopus` as its default
 // Strategy lists when no `-s` option is given.
 const MERGE_STRATEGY_CONFIG_KEYS = ['pull.twohead', 'pull.octopus'] as const;
@@ -1351,6 +1345,7 @@ const HANDLERS: ReadonlyMap<string, Handler> = new Map<string, Handler>([
   ['merge', handleMerge],
   ['commit', handleCommit],
   ['push', handlePush],
+  ['pull', ({ subArgs }) => handlePull(subArgs)],
   ['branch', handleBranch],
   ['tag', handleTag],
   ['stash', handleStash],
@@ -1379,6 +1374,7 @@ const HANDLERS: ReadonlyMap<string, Handler> = new Map<string, Handler>([
   ['checkout-index', handleCheckoutIndex],
   ['apply', handleApply],
   ['write-tree', () => allow('bash-git')],
+  ['var', () => allow('bash-git')],
   ['format-patch', handleFormatPatch],
   [
     'init',
@@ -1398,10 +1394,71 @@ const HANDLERS: ReadonlyMap<string, Handler> = new Map<string, Handler>([
   ],
 ]);
 
-const evalGit = (inv: GitInvocation, config: GitConfig, state: GitState): Decision => {
+const MAX_ALIAS_DEPTH = 4;
+
+// A name that is not a Git command is a user alias or an external program.
+// An alias is classified by running the normal policy on its expansion.
+const evalUnknownCommand = (
+  inv: GitInvocation,
+  config: GitConfig,
+  state: GitState,
+  depth: number,
+): Decision => {
+  const name = inv.subcommand;
+
+  if (depth >= MAX_ALIAS_DEPTH || inv.repoDir === null) {
+    return deny(
+      'git-unknown-subcommand',
+      `Tripwire cannot resolve \`git ${name}\`: it is not a Git command, and the alias lookup needs a known repository directory. Run the underlying Git command directly.`,
+    );
+  }
+
+  const alias = state.aliasLookup(inv.repoDir, name);
+
+  if (alias.kind !== 'alias') {
+    return deny(
+      'git-unknown-subcommand',
+      alias.kind === 'none'
+        ? `\`git ${name}\` is not a Git command or an alias, so Git would run an external \`git-${name}\` program that Tripwire does not inspect. Use a built-in Git command.`
+        : `Tripwire cannot look up \`git ${name}\`. Run the underlying Git command directly.`,
+    );
+  }
+
+  const words = alias.expansion.startsWith('!') ? null : splitAliasExpansion(alias.expansion);
+
+  if (words === null || words.length === 0 || (words[0] ?? '').startsWith('-')) {
+    return deny(
+      'git-alias-shell',
+      `The alias \`${name}\` runs a shell command or an expansion that Tripwire cannot classify. Run the underlying Git commands directly.`,
+    );
+  }
+
+  return evalGit(
+    { ...inv, subcommand: words[0] ?? '', subArgs: [...words.slice(1), ...inv.subArgs] },
+    config,
+    state,
+    depth + 1,
+  );
+};
+
+const evalGit = (inv: GitInvocation, config: GitConfig, state: GitState, depth = 0): Decision => {
   const { subcommand, subArgs } = inv;
   const flags = flagsOf(subArgs);
   const positional = positionalOf(subArgs);
+
+  const gate = executionDecision(inv);
+
+  if (gate !== null) {
+    return gate;
+  }
+
+  if (!isCoreCommand(subcommand)) {
+    return evalUnknownCommand(inv, config, state, depth);
+  }
+
+  if (subcommand === 'fetch') {
+    return handleFetch(subArgs);
+  }
 
   // ── read-only / inspection ───────────────────────────────────────────
   if (READ_ONLY.has(subcommand) || isReadOnlyPlumbing(inv, state.tempRoots)) {
@@ -1602,6 +1659,8 @@ interface GitRuleOptions {
   readonly probe?: Probe;
   /** Replaces the temporary-directory roots, for tests. */
   readonly tempRoots?: readonly string[];
+  /** Replaces the alias lookup, for tests. */
+  readonly aliasLookup?: AliasLookup;
 }
 
 const denyDynamicGit = (
@@ -1648,6 +1707,7 @@ const bashGit = (
   let advisory = allow('bash-git');
   const probe = options.probe ?? createGitProbe();
   const tempRoots = options.tempRoots ?? DEFAULT_TEMP_ROOTS;
+  const aliasLookup = options.aliasLookup ?? createAliasLookup();
   const initDirectories: string[] = [];
   let stable = true;
 
@@ -1661,7 +1721,7 @@ const bashGit = (
         return dynamicDenial;
       }
 
-      const state: GitState = { probe, stable, initDirectories, tempRoots };
+      const state: GitState = { probe, stable, initDirectories, tempRoots, aliasLookup };
       const decision = applyRuleAction(evalGit(inv, config, state), ruleActions);
 
       if (decision.kind === 'warn') {
