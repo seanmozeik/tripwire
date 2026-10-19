@@ -58,6 +58,8 @@ interface ScriptHead {
   readonly file: boolean;
   /** Without `-e` or `-f`, the first operand is the pattern or program. */
   readonly skipFirst: boolean;
+  /** BSD `sed -i '' script file`: an empty word after `-i` is the backup suffix, not an operand. */
+  readonly detachedSuffix?: boolean;
 }
 
 const SCRIPT_HEADS: Readonly<Record<string, ScriptHead>> = {
@@ -68,7 +70,7 @@ const SCRIPT_HEADS: Readonly<Record<string, ScriptHead>> = {
   rg: { expression: true, file: true, skipFirst: true },
   ag: { expression: true, file: true, skipFirst: true },
   ack: { expression: true, file: true, skipFirst: true },
-  sed: { expression: true, file: true, skipFirst: true },
+  sed: { expression: true, file: true, skipFirst: true, detachedSuffix: true },
   awk: { expression: true, file: true, skipFirst: true },
   gawk: { expression: true, file: true, skipFirst: true },
   mawk: { expression: true, file: true, skipFirst: true },
@@ -118,6 +120,23 @@ const shortScriptCluster = (value: string, config: ScriptHead, state: ScriptStat
   }
 };
 
+const IN_PLACE_CLUSTER = /^-[A-Za-z]*i$/u;
+
+// True for the empty word that follows `-i` when a script and a file come after it.
+const suffixSkipped = (config: ScriptHead, words: readonly ShellWord[], index: number): boolean => {
+  const word = words[index];
+  const before = words[index - 1];
+
+  return (
+    config.detachedSuffix === true &&
+    word?.kind === 'literal' &&
+    word.value === '' &&
+    IN_PLACE_CLUSTER.test(before?.value ?? '') &&
+    words[index + 1] !== undefined &&
+    words[index + 2] !== undefined
+  );
+};
+
 const scriptOperands = (command: ShellInvocation, config: ScriptHead): ShellWord[] => {
   const state: ScriptState = {
     patternGiven: false,
@@ -127,12 +146,15 @@ const scriptOperands = (command: ShellInvocation, config: ScriptHead): ShellWord
   };
 
   const positionals: ShellWord[] = [];
+  const words = command.words.slice(1);
   let options = true;
 
-  for (const word of command.words.slice(1)) {
+  for (const [index, word] of words.entries()) {
     const { value } = word;
 
-    if (state.skipNext) {
+    if (suffixSkipped(config, words, index)) {
+      // The empty backup suffix of BSD `sed -i ''` is neither a script nor a file.
+    } else if (state.skipNext) {
       state.skipNext = false;
     } else if (state.fileNext) {
       state.fileNext = false;

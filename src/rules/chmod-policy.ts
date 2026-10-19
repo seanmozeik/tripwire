@@ -8,7 +8,7 @@ import { resolvePhysicalPath } from '../lib/path-physical';
 import { modeEffect, type ModeEffect } from './chmod-mode';
 import { homeDirectories } from './sensitive-writes';
 import { checkShellWritePath } from './shell-write';
-import { inWriteScope } from './write-scope';
+import { inDevTree, inWriteScope } from './write-scope';
 
 interface ChmodArguments {
   readonly recursive: boolean;
@@ -89,7 +89,7 @@ const targetDecision = (
   seg: ShellInvocation,
 ): Decision | null => {
   const protectedTarget = checkShellWritePath(target);
-  const inScope = inWriteScope(target, seg.cwd, seg.home);
+  const inScope = inWriteScope(target, seg.cwd, seg.home) || inDevTree(target, seg.home);
   const reachesWidely = isHomeOrAncestor(target, seg.home);
 
   if (isNarrowing(effect, target) && !(recursive && (!inScope || reachesWidely))) {
@@ -116,7 +116,7 @@ const targetDecision = (
 
   return !effect.executeOnly && !inScope
     ? chmodDenial(
-        `chmod changes ${target}, which is outside the project and temporary directories. Only adding execute bits (+x) is allowed there.`,
+        `chmod changes ${target}, which is outside the project, ~/dev and temporary directories. Only adding execute bits (+x) is allowed there.`,
       )
     : null;
 };

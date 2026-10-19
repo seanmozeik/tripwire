@@ -53,4 +53,26 @@ const inWriteScope = (physicalPath: string, cwd: string | null, home?: string): 
   return inTempRoots(physicalPath) || (root !== null && within(root, physicalPath));
 };
 
-export { inTempRoots, inWriteScope, physicalTempRoots, projectRoot, within };
+const VCS_METADATA: ReadonlySet<string> = new Set(['.git', '.jj', '.hg', '.svn']);
+
+/**
+ * True when a physical path is inside a project or worktree under `~/dev`, outside repository
+ * metadata. `~/dev` itself is not a project, so a mode change on it does not count.
+ */
+const inDevTree = (physicalPath: string, home: string = homedir()): boolean => {
+  const physicalHome = resolvePhysicalPath(home, null) ?? home;
+
+  return [home, physicalHome].some((candidate) => {
+    const root = `${candidate}/dev`;
+
+    if (!physicalPath.startsWith(`${root}/`)) {
+      return false;
+    }
+
+    const components = physicalPath.slice(root.length + 1).split('/');
+
+    return components.length > 0 && !components.some((component) => VCS_METADATA.has(component));
+  });
+};
+
+export { inDevTree, inTempRoots, inWriteScope, physicalTempRoots, projectRoot, within };
