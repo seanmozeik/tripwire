@@ -83,6 +83,18 @@ const replaceText = (args: readonly Value[], language: CodeLanguage): Value => {
   return text;
 };
 
+// Non-mutating Array.prototype methods that return inert data for inert data.
+const JS_PURE_ARRAY_METHODS = new Set([
+  'slice',
+  'concat',
+  'flat',
+  'indexOf',
+  'lastIndexOf',
+  'charCodeAt',
+  'codePointAt',
+  'localeCompare',
+]);
+
 const textMethod = (
   receiver: Value,
   name: string,
@@ -127,6 +139,14 @@ const textMethod = (
         'toFixed',
         'toPrecision',
         'toString',
+        'padStart',
+        'padEnd',
+        'repeat',
+        'charAt',
+        'trimStart',
+        'trimEnd',
+        'normalize',
+        'toLocaleString',
       ].includes(name)
     ) {
       return text;
@@ -167,15 +187,12 @@ const textMethod = (
   return null;
 };
 
-const dataMethod = (
+const javascriptDataMethod = (
   receiver: Value,
   name: string,
   args: readonly Value[],
-  language: CodeLanguage,
-): Value => {
-  requireData(args);
-
-  if (language !== 'python' && name === 'at') {
+): Value | null => {
+  if (name === 'at') {
     if (args.length !== 1) {
       return failInspection('at needs one inert index.');
     }
@@ -185,12 +202,29 @@ const dataMethod = (
     return data;
   }
 
-  if (language !== 'python' && name === 'includes' && isData(receiver)) {
-    return data;
+  if (!isData(receiver)) {
+    return null;
   }
 
-  if (language !== 'python' && name === 'join' && isData(receiver)) {
+  if (name === 'join') {
     return text;
+  }
+
+  return name === 'includes' || JS_PURE_ARRAY_METHODS.has(name) ? data : null;
+};
+
+const dataMethod = (
+  receiver: Value,
+  name: string,
+  args: readonly Value[],
+  language: CodeLanguage,
+): Value => {
+  requireData(args);
+
+  const javascript = language === 'python' ? null : javascriptDataMethod(receiver, name, args);
+
+  if (javascript !== null) {
+    return javascript;
   }
 
   if (language === 'python' && receiver.kind === 'counter' && name === 'most_common') {
