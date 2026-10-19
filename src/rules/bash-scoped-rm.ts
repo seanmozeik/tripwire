@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   DYNAMIC_VALUE,
   isSafePathTarget,
+  isScopedWithinTree,
   safeScopesSummary,
   type ShellInvocation,
   type ShellProgram,
@@ -59,7 +60,11 @@ const safeTarget = (
     return isSafePathTarget(path.relative(resolveWritePath(seg.cwd), actual), relative, []);
   }
 
-  return isSafePathTarget(actual, [], absolute);
+  if (isSafePathTarget(actual, [], absolute)) {
+    return true;
+  }
+
+  return isScopedWithinTree(actual, seg.cwd === null ? null : resolveWritePath(seg.cwd), relative);
 };
 
 const analyzeRm = (seg: ShellInvocation, config: SafePathsConfig): readonly string[] => {

@@ -262,9 +262,6 @@ const isTrustedMktemp = (word: Word, environment: Environment): boolean => {
     commandIsShadowed(parsed, environment) ||
     ['TMPDIR', 'TMP', 'TEMP'].some(
       (name) => environment.bindings.has(name) || environment.temps.has(name),
-    ) ||
-    !parsed.args.some(
-      (argument) => argument === '-d' || argument === '--directory' || /^-[^-]*d/u.test(argument),
     )
   ) {
     return false;
