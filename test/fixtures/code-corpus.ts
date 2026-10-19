@@ -3,6 +3,7 @@ import { compatibilityAttacks } from './code-compatibility-attacks';
 import { codeFixtures } from './embedded-code';
 import { inlineScopeFixtures } from './inline-scope';
 import { projectCommandFixtures } from './project-commands';
+import { pythonFeatureFixtures } from './python-features';
 import { writeParityFixtures } from './write-parity';
 
 const allCodeFixtures = [
@@ -10,6 +11,7 @@ const allCodeFixtures = [
   ...writeParityFixtures,
   ...projectCommandFixtures,
   ...codeFixtures,
+  ...pythonFeatureFixtures,
   ...compatibilityPairs.flatMap((pair) => [
     { name: `${pair.name}: allow`, command: pair.allow, allowed: true },
     { name: `${pair.name}: block`, command: pair.block, allowed: false },

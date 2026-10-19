@@ -12,6 +12,7 @@ import { isPackageJsonSpecifier } from './package-json-module';
 import { pythonLibraryCall } from './python-library';
 import { resolvePathCall } from './resolved-paths';
 import { failInspection } from './syntax';
+import { tarMethod } from './tarfile';
 import type { CodeLanguage, Value } from './types';
 import {
   moduleName,
@@ -392,7 +393,9 @@ const methodCall = (
   }
 
   if (fn.receiver.kind === 'archive') {
-    return archiveCall(fn.receiver, fn.name, args, context);
+    return fn.receiver.format === 'tar'
+      ? tarMethod(fn.name, args)
+      : archiveCall(fn.receiver, fn.name, args, context);
   }
 
   return fn.receiver.kind === 'path' || fn.receiver.kind === 'file'
@@ -652,7 +655,20 @@ const transferCommand = (name: string): 'mv' | 'cp' =>
 
 const transferCall = (name: string, args: readonly Value[], context: CallContext): Value | null => {
   if (
-    ['fs.readdirSync', 'fs.statSync', 'fs.lstatSync', 'fs.existsSync', 'os.listdir'].includes(name)
+    [
+      'fs.readdirSync',
+      'fs.statSync',
+      'fs.lstatSync',
+      'fs.existsSync',
+      'os.listdir',
+      'os.walk',
+      'os.path.exists',
+      'os.path.isfile',
+      'os.path.isdir',
+      'os.path.islink',
+      'os.path.getsize',
+      'os.path.getmtime',
+    ].includes(name)
   ) {
     requireData(args.slice(1));
     recordOperation(context, { kind: 'read', path: valueString(args[0]), range: context.range });

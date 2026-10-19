@@ -63,12 +63,29 @@ const PYTHON_MODULES = new Set([
   'difflib',
   'glob',
   'hashlib',
+  'tomllib',
+  'tempfile',
+  'tarfile',
+  'xml',
+  'xml.etree',
+  'xml.etree.ElementTree',
+  'fnmatch',
 ]);
 
 const JS_MODULES = new Set(['fs', 'fs/promises', 'path', 'child_process', 'crypto', 'util', 'os']);
 
 const PYTHON_GLOBALS = [
   'isinstance',
+  'bytes',
+  'bytearray',
+  'frozenset',
+  'ord',
+  'chr',
+  'divmod',
+  'pow',
+  'format',
+  'bin',
+  'ascii',
   'iter',
   'next',
   'reversed',

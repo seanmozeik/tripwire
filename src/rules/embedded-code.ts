@@ -94,6 +94,10 @@ const readOnlyStartupCommand = (command: ShellProgram['invocations'][number]): b
   }
 };
 
+// Python's tempfile module follows these variables. The analyzer models the system
+// temporary directory, so a command that sets one cannot be inspected.
+const TEMP_DIRECTORY_VARIABLES = new Set(['TMPDIR', 'TMP', 'TEMP']);
+
 const checkedStartupContextChanged = (program: ShellProgram): boolean => {
   if (
     program.redirects.some((redirect) => ['>', '>>', '>&', '<>', '&>', '&>>'].includes(redirect.op))
@@ -402,6 +406,16 @@ const embeddedCode = (program: ShellProgram, policy: CodePolicy): Decision => {
 
       if (uncertainContext(program, policy)) {
         return codeDeny(UNKNOWN_STARTUP);
+      }
+
+      if (
+        input.language === 'python' &&
+        /\btempfile\b/u.test(input.source) &&
+        program.environmentAssignments?.some((name) => TEMP_DIRECTORY_VARIABLES.has(name)) === true
+      ) {
+        return codeDeny(
+          'tempfile follows TMPDIR, TMP, and TEMP, which this command sets, so its directory is not verified.',
+        );
       }
 
       decisions.push(inspectCode(input.language, input.source, localPolicy, input.argv));

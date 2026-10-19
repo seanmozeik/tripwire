@@ -4,8 +4,11 @@ import type { CallSignature } from './arguments';
 import { data, requireData } from './data';
 import { recordOperation, type OperationContext } from './operations';
 import { failInspection } from './syntax';
+import { tarCall, tarfileSignatures } from './tarfile';
+import { tempfileCall, tempfileSignatures } from './tempfile';
 import type { Value } from './types';
 import { valueString } from './values';
+import { xmlCall, xmlSignatures } from './xml-etree';
 import { openArchive } from './zipfile';
 
 const inert = (value: Value): void => {
@@ -52,6 +55,9 @@ const pythonSignatures: Readonly<Record<string, CallSignature>> = {
   'csv.DictReader': csvSignature(['f', 'fieldnames', 'restkey', 'restval', 'dialect']),
   'csv.writer': csvSignature(['csvfile', 'dialect']),
   'csv.DictWriter': csvSignature(['f', 'fieldnames', 'restval', 'extrasaction', 'dialect']),
+  ...tarfileSignatures,
+  ...tempfileSignatures,
+  ...xmlSignatures,
 };
 
 const isStream = (value: Value | undefined, names: readonly string[]): boolean =>
@@ -85,25 +91,10 @@ const csvCall = (name: string, args: readonly Value[]): Value | null => {
   return null;
 };
 
-const pythonLibraryCall = (
-  name: string,
-  args: readonly Value[],
-  context: OperationContext,
-): Value | null => {
-  if (
-    /^hashlib\.(?:md5|sha1|sha224|sha256|sha384|sha512|sha3_224|sha3_256|sha3_384|sha3_512|shake_128|shake_256|blake2b|blake2s|new)$/u.test(
-      name,
-    )
-  ) {
-    requireData(args);
+const hashConstructor =
+  /^hashlib\.(?:md5|sha1|sha224|sha256|sha384|sha512|sha3_224|sha3_256|sha3_384|sha3_512|shake_128|shake_256|blake2b|blake2s|new)$/u;
 
-    if (args.length > (name === 'hashlib.new' ? 2 : 1)) {
-      return failInspection('Unsupported hash constructor options.');
-    }
-
-    return { kind: 'hash' };
-  }
-
+const collectionsCall = (name: string, args: readonly Value[]): Value | null => {
   if (name === 'collections.Counter') {
     requireData(args);
 
@@ -130,20 +121,54 @@ const pythonLibraryCall = (
     return data;
   }
 
-  if (['glob.glob', 'glob.iglob'].includes(name)) {
-    if (args.length !== 1) {
-      return failInspection('Globbing needs a literal pattern.');
+  return null;
+};
+
+const globCall = (args: readonly Value[], context: OperationContext): Value => {
+  if (args.length !== 1) {
+    return failInspection('Globbing needs a literal pattern.');
+  }
+
+  const pattern = valueString(args[0]);
+  const prefix = pattern.split(/[?*[]/u)[0] ?? '';
+
+  // A prefix ending in a slash is itself the listed directory.
+  recordOperation(context, {
+    kind: 'read',
+    path: prefix.endsWith('/') ? prefix : path.posix.dirname(prefix),
+    range: context.range,
+  });
+
+  return data;
+};
+
+const pythonLibraryCall = (
+  name: string,
+  args: readonly Value[],
+  context: OperationContext,
+): Value | null => {
+  if (hashConstructor.test(name)) {
+    requireData(args);
+
+    if (args.length > (name === 'hashlib.new' ? 2 : 1)) {
+      return failInspection('Unsupported hash constructor options.');
     }
 
-    const pattern = valueString(args[0]);
-    const prefix = pattern.split(/[?*[]/u)[0] ?? '';
-    recordOperation(context, {
-      kind: 'read',
-      path: path.posix.dirname(prefix),
-      range: context.range,
-    });
+    return { kind: 'hash' };
+  }
 
-    return data;
+  const module =
+    collectionsCall(name, args) ??
+    tarCall(name, args, context) ??
+    tempfileCall(name, args, context) ??
+    xmlCall(name, args, context);
+
+  if (module !== null) {
+    return module;
+  }
+
+  if (['glob.glob', 'glob.iglob'].includes(name)) {
+    return globCall(args, context);
   }
 
   if (name === 'zipfile.ZipFile') {

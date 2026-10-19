@@ -12,6 +12,8 @@ interface CallSignature {
   readonly parameters: readonly string[];
   readonly defaults?: Readonly<Record<string, Value>>;
   readonly options?: Readonly<Record<string, (value: Value) => void>>;
+  /** Validates keywords not named above, for pure calls whose keywords are only data. */
+  readonly anyOption?: (value: Value) => void;
 }
 
 const addKeywords = (keywords: Map<string, Value>, entries: ReadonlyMap<string, Value>): void => {
@@ -98,11 +100,11 @@ const bindArguments = (input: CallArguments, signature?: CallSignature): readonl
         ? signature.options?.[name]
         : undefined;
 
-      if (validate === undefined) {
+      if (validate === undefined && signature.anyOption === undefined) {
         return failInspection(`Unsupported keyword argument: ${name}.`);
       }
 
-      validate(value);
+      (validate ?? signature.anyOption)?.(value);
     } else {
       if (values.has(index)) {
         return failInspection(`Duplicate argument: ${name}.`);

@@ -80,6 +80,8 @@ const builtinExceptions: ReadonlySet<string> = new Set([
   'AggregateError',
 ]);
 
+const TEMP_DIRECTORY = '/tmp/tripwire-synthetic-temp';
+
 const isBuiltinException = (value: Value): boolean =>
   value.kind === 'symbol'
     ? builtinExceptions.has(value.name)
@@ -91,7 +93,51 @@ const pureMembers = {
   util: ['isDeepStrictEqual'],
   'Bun.TOML': ['parse'],
   inspect: ['cleandoc'],
-  os: ['tmpdir', 'homedir', 'platform', 'arch'],
+  os: [
+    'tmpdir',
+    'homedir',
+    'platform',
+    'arch',
+    'close',
+    'urandom',
+    'getpid',
+    'cpu_count',
+    'fspath',
+    'fsencode',
+    'fsdecode',
+  ],
+  tomllib: ['loads'],
+  'os.path': [
+    'basename',
+    'dirname',
+    'splitext',
+    'split',
+    'normpath',
+    'isabs',
+    'commonpath',
+    'commonprefix',
+  ],
+  fnmatch: ['fnmatch', 'fnmatchcase', 'filter', 'translate'],
+  glob: ['escape', 'has_magic'],
+  str: [
+    'lower',
+    'upper',
+    'strip',
+    'lstrip',
+    'rstrip',
+    'casefold',
+    'title',
+    'capitalize',
+    'isdigit',
+    'isalpha',
+    'isalnum',
+    'isspace',
+    'startswith',
+    'endswith',
+    'join',
+    'split',
+    'format',
+  ],
   path: ['dirname', 'basename', 'extname'],
   math: [
     'ceil',
@@ -123,6 +169,7 @@ const pureMembers = {
     'monotonic',
     'perf_counter',
     'process_time',
+    'sleep',
     'gmtime',
     'localtime',
     'strftime',
@@ -146,12 +193,20 @@ const pureMembers = {
     'mean',
     'fmean',
     'median',
+    'median_low',
+    'median_high',
+    'median_grouped',
     'mode',
     'multimode',
     'stdev',
     'pstdev',
     'variance',
     'pvariance',
+    'harmonic_mean',
+    'geometric_mean',
+    'quantiles',
+    'correlation',
+    'covariance',
   ],
   textwrap: ['dedent', 'indent', 'fill', 'wrap', 'shorten'],
   shlex: ['split', 'quote', 'join'],
@@ -160,10 +215,16 @@ const pureMembers = {
     'b64decode',
     'urlsafe_b64encode',
     'urlsafe_b64decode',
+    'standard_b64encode',
+    'standard_b64decode',
     'b16encode',
     'b16decode',
     'b32encode',
     'b32decode',
+    'b85encode',
+    'b85decode',
+    'encodebytes',
+    'decodebytes',
   ],
   'urllib.parse': [
     'urlparse',
@@ -189,6 +250,14 @@ const pureMembers = {
     'sample',
     'uniform',
     'getrandbits',
+    'seed',
+    'gauss',
+    'normalvariate',
+    'lognormvariate',
+    'expovariate',
+    'triangular',
+    'betavariate',
+    'randbytes',
   ],
   itertools: [
     'chain',
@@ -197,7 +266,16 @@ const pureMembers = {
     'product',
     'permutations',
     'combinations',
+    'combinations_with_replacement',
     'zip_longest',
+    'accumulate',
+    'count',
+    'cycle',
+    'pairwise',
+    'batched',
+    'compress',
+    'tee',
+    'chain.from_iterable',
   ],
   Math: [
     'abs',
@@ -256,6 +334,30 @@ const conversions = new Set([
   'reversed',
   'oct',
   'hex',
+  'bytes',
+  'bytearray',
+  'frozenset',
+  'ord',
+  'chr',
+  'divmod',
+  'pow',
+  'format',
+  'bin',
+  'ascii',
+  'collections.OrderedDict',
+  'collections.deque',
+]);
+
+const INSTANCE_CHECK_TYPES = new Set([
+  'dict',
+  'list',
+  'str',
+  'int',
+  'float',
+  'tuple',
+  'set',
+  'bool',
+  'bytes',
 ]);
 
 const introspectionCall = (name: string, args: readonly Value[]): Value | null => {
@@ -290,11 +392,7 @@ const introspectionCall = (name: string, args: readonly Value[]): Value | null =
     if (
       args.length !== 2 ||
       value === undefined ||
-      !targets.every(
-        (item) =>
-          item?.kind === 'symbol' &&
-          ['dict', 'list', 'str', 'int', 'float', 'tuple', 'set', 'bool'].includes(item.name),
-      )
+      !targets.every((item) => item?.kind === 'symbol' && INSTANCE_CHECK_TYPES.has(item.name))
     ) {
       return null;
     }
@@ -307,15 +405,44 @@ const introspectionCall = (name: string, args: readonly Value[]): Value | null =
   return null;
 };
 
-const builtinCall = (name: string, args: readonly Value[]): Value | null => {
-  if (name === 'Bun.Transpiler') {
-    return transpiler(args);
+// Names whose keyword arguments are plain data: they cannot reach a path, callback, or process.
+const isPureCall = (name: string): boolean =>
+  pureCalls.has(name) || conversions.has(name) || builtinExceptions.has(name);
+
+const CREDENTIAL_NAME =
+  /key|token|secret|passw|credential|auth|cookie|session|private|bearer|cert|signature|dsn|jwt|oauth|cred|salt/iu;
+
+// Presence checks and non-secret values only. A computed name or a credential-like name
+// could print a secret, so neither is inspected.
+const environmentName = (name: Value | undefined): void => {
+  if (name?.kind !== 'string') {
+    return failInspection('Environment reads need a literal variable name.');
   }
 
-  const inspected = introspectionCall(name, args);
+  if (CREDENTIAL_NAME.test(name.value)) {
+    return failInspection(
+      `Environment variable ${JSON.stringify(name.value)} may hold a credential; its value is not inspected.`,
+    );
+  }
+};
 
-  if (inspected !== null) {
-    return inspected;
+const environmentRead = (args: readonly Value[]): Value => {
+  const [name, fallback] = args;
+
+  if (args.length < 1 || args.length > 2) {
+    return failInspection('Environment reads need a variable name and an optional default.');
+  }
+
+  environmentName(name);
+  requireData(fallback === undefined ? [] : [fallback]);
+
+  return text;
+};
+
+// Constructors and helpers whose results are inert objects or data.
+const objectCall = (name: string, args: readonly Value[]): Value | null => {
+  if (name === 'os.getenv' || name === 'os.environ.get') {
+    return environmentRead(args);
   }
 
   if (name === 'type') {
@@ -330,6 +457,23 @@ const builtinCall = (name: string, args: readonly Value[]): Value | null => {
     return { kind: 'builtin', name: 'python-regex' };
   }
 
+  if (name === 'random.Random' || name === 'random.SystemRandom') {
+    requireData(args);
+
+    return { kind: 'builtin', name: 'Random' };
+  }
+
+  if (name === 'random.shuffle') {
+    const [target] = args;
+    requireData(args);
+
+    if (target?.kind === 'list' || target?.kind === 'object') {
+      target.opaque = true;
+    }
+
+    return data;
+  }
+
   if (name === 'difflib.SequenceMatcher') {
     requireData(args);
 
@@ -338,6 +482,26 @@ const builtinCall = (name: string, args: readonly Value[]): Value | null => {
 
   if (name === 'json.JSONDecoder' && args.length === 0) {
     return { kind: 'builtin', name: 'json-decoder' };
+  }
+
+  return null;
+};
+
+const builtinCall = (name: string, args: readonly Value[]): Value | null => {
+  if (name === 'Bun.Transpiler') {
+    return transpiler(args);
+  }
+
+  const object = objectCall(name, args);
+
+  if (object !== null) {
+    return object;
+  }
+
+  const inspected = introspectionCall(name, args);
+
+  if (inspected !== null) {
+    return inspected;
   }
 
   if (['Intl.DateTimeFormat', 'Intl.NumberFormat'].includes(name)) {
@@ -356,6 +520,13 @@ const builtinCall = (name: string, args: readonly Value[]): Value | null => {
     requireData(args);
 
     return name === 'Array' ? data : { kind: 'builtin', name: name.split('.')[0] ?? name };
+  }
+
+  if (name === 'enumerate' || name === 'zip') {
+    // Pairing lines of an already inspected open() reads nothing beyond that open().
+    requireData(args.map((arg) => (arg.kind === 'file' ? data : arg)));
+
+    return data;
   }
 
   if (pureCalls.has(name) || conversions.has(name) || builtinExceptions.has(name)) {
@@ -391,6 +562,50 @@ const builtinMethods: Readonly<Record<string, Readonly<Record<string, Value>>>> 
     quick_ratio: { kind: 'data' as const },
   },
   'json-decoder': { raw_decode: { kind: 'data' as const }, decode: { kind: 'data' as const } },
+  'tar-info': {
+    isdir: { kind: 'data' as const },
+    isfile: { kind: 'data' as const },
+    isreg: { kind: 'data' as const },
+    issym: { kind: 'data' as const },
+    islnk: { kind: 'data' as const },
+  },
+  'tar-file': {
+    read: { kind: 'text' as const },
+    readline: { kind: 'text' as const },
+    readlines: { kind: 'data' as const },
+    close: { kind: 'data' as const },
+  },
+  'xml-tree': {
+    getroot: { kind: 'builtin', name: 'xml-element' },
+    find: { kind: 'builtin', name: 'xml-element' },
+    findall: { kind: 'sequence', item: { kind: 'builtin', name: 'xml-element' } },
+    iter: { kind: 'sequence', item: { kind: 'builtin', name: 'xml-element' } },
+    findtext: { kind: 'text' as const },
+  },
+  'xml-element': {
+    find: { kind: 'builtin', name: 'xml-element' },
+    findall: { kind: 'sequence', item: { kind: 'builtin', name: 'xml-element' } },
+    iter: { kind: 'sequence', item: { kind: 'builtin', name: 'xml-element' } },
+    iterfind: { kind: 'sequence', item: { kind: 'builtin', name: 'xml-element' } },
+    findtext: { kind: 'text' as const },
+    itertext: { kind: 'data' as const },
+    get: { kind: 'text' as const },
+    items: { kind: 'data' as const },
+    keys: { kind: 'data' as const },
+  },
+  'temp-directory': { cleanup: { kind: 'data' as const } },
+  Random: {
+    random: { kind: 'data' as const },
+    randint: { kind: 'data' as const },
+    randrange: { kind: 'data' as const },
+    choice: { kind: 'data' as const },
+    choices: { kind: 'data' as const },
+    sample: { kind: 'data' as const },
+    uniform: { kind: 'data' as const },
+    seed: { kind: 'data' as const },
+    gauss: { kind: 'data' as const },
+    getrandbits: { kind: 'data' as const },
+  },
   'csv-writer': {
     writeheader: { kind: 'data' as const },
     writerow: { kind: 'data' as const },
@@ -471,6 +686,23 @@ const builtinMethod = (receiver: string, name: string, args: readonly Value[]): 
 };
 
 const builtinProperties: Readonly<Record<string, Readonly<Record<string, Value>>>> = {
+  'tar-info': {
+    name: { kind: 'text' },
+    linkname: { kind: 'text' },
+    size: { kind: 'data' },
+    mtime: { kind: 'data' },
+    mode: { kind: 'data' },
+    uid: { kind: 'data' },
+    gid: { kind: 'data' },
+  },
+  'xml-element': {
+    tag: { kind: 'text' },
+    text: { kind: 'text' },
+    tail: { kind: 'text' },
+    attrib: { kind: 'data' },
+  },
+  // Every temporary directory is modeled as one fixed path inside the system temp directory.
+  'temp-directory': { name: { kind: 'string', value: TEMP_DIRECTORY } },
   'zip-info': {
     filename: { kind: 'text' },
     file_size: { kind: 'data' },
@@ -544,6 +776,12 @@ const dataProperties = new Set([
   'sys.version_info',
   'sys.platform',
   'sys.argv',
+  'os.sep',
+  'os.linesep',
+  'os.name',
+  'os.pathsep',
+  'os.curdir',
+  'os.pardir',
   'Math.PI',
   'Math.E',
   'Math.LN2',
@@ -587,4 +825,7 @@ export {
   dataProperties,
   builtinExceptions,
   isBuiltinException,
+  environmentName,
+  isPureCall,
+  TEMP_DIRECTORY,
 };

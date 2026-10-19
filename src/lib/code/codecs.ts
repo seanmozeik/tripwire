@@ -22,4 +22,22 @@ const validateCodec = (value: Value): void => {
   }
 };
 
-export { validateCodec };
+const ERROR_HANDLERS = new Set([
+  'strict',
+  'ignore',
+  'replace',
+  'backslashreplace',
+  'surrogateescape',
+  'surrogatepass',
+  'xmlcharrefreplace',
+  'namereplace',
+]);
+
+// Custom handlers registered at runtime could run code, so only built-in names pass.
+const validateErrorHandler = (value: Value): void => {
+  if (value.kind !== 'string' || !ERROR_HANDLERS.has(value.value)) {
+    failInspection('Uninspected codec error handler.');
+  }
+};
+
+export { validateCodec, validateErrorHandler };
