@@ -6,31 +6,42 @@ This file records notable project changes. The format follows [Keep a Changelog]
 
 ## [0.13.0] - 2026-10-19
 
-This release follows the [19 October blocked-call review](docs/friction-2026-10-19.md). It removes false blocks that the review found in recorded agent sessions and keeps the protective rules. Each loosened rule has paired tests for the unsafe variant.
+This release follows the [19 October blocked-call review](docs/friction-2026-10-19.md). It removes false blocks that the review found in recorded agent sessions. Two rounds of adversarial testing then closed gaps in the loosened rules and in rules that already existed. Each loosened rule has paired tests for the unsafe variant.
 
 ### Added
 
-- Check Git state before deciding. `commit --amend` passes when HEAD is on no remote ref. `branch -D` passes when the tip is on a remote ref or merged. `reset --hard` passes on a clean tree when no commit is lost. `checkout` and `restore` pass when the paths have no uncommitted change. Any probe failure keeps the previous deny. The probe uses no shell and a hardened environment.
-- Classify read-only Git plumbing (`for-each-ref`, `merge-tree`, `cherry`, `range-diff`, `patch-id`, `check-attr`, `hash-object`, `format-patch`, `apply --check`) as free reads, and handle `git apply` of a literal patch file.
-- Skip the Conventional Commit gate for `--dry-run`, `--fixup`, `--squash`, and repositories under a temporary directory. Skip the no-message gate when the editor is neutralized.
-- Allow `GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash` on an unpushed branch.
-- Add `unlessProject` and `exemptSubcommands` tool-policy options. Package-manager policies skip a project that declares another manager. `npm view`, `info`, `config`, `ping`, `whoami`, and remote `pack` need no change.
+- Check Git state before a decision. `commit --amend` passes when HEAD is on no remote ref. `branch -D` passes when the tip is on a remote ref or merged. `reset --hard` passes on a clean tree when no commit is lost. `checkout` and `restore` pass when the paths have no uncommitted change. Any probe failure keeps the earlier deny. The probe uses no shell, a scrubbed environment, and no user hooks.
+- Gate program execution on every Git command: `-c` keys and environment variables that name a program or path, aliases (`-c alias.*`, `GIT_CONFIG_*`, and aliases from config, which are resolved and judged), `fetch` and `pull` options and refspecs, `ext::` and other helper remotes, editors, `difftool`, `bisect run`, `submodule foreach`, and `git config --list`.
+- Classify read-only Git plumbing as free reads and handle `git apply` of a literal patch file. Allow `apply -R` for a patch the same command saved.
+- Classify every `gh` command. Reads pass. Pull request writes (`merge`, `close`, `edit`, `comment`, `review`, `create`, `ready`, `reopen`) ask. Other writes, `gh alias`, `gh extension`, unknown subcommands, token output, foreign hosts, credential headers, and computed endpoints are denied. A test fails when the core command list differs from the saved `gh --help`.
+- Accept read-only GraphQL queries through `gh api` with typed fields.
+- Add `unlessProject` and `exemptSubcommands` tool-policy options. A project that declares one package manager skips the policy for that manager only. `npm view`, `info`, `show`, `search`, and `pack` of a registry name need no change.
 - Show each `consider-*` hint once per session.
-- Add `secretScanner.allowlists` and `secretScanner.configPath`. A built-in Betterleaks allowlist covers benign hits such as parameter labels, Figma file keys, content hashes, placeholder connection strings, and the Supabase demo key. Skip scans of output above 4 MiB with a warning.
-- Add `inlineImports.reviewedModules` for absolute paths of local modules that inline code may import. The list is empty by default.
-- Support more inline Python: `global`, adjacent string literals, multi-clause comprehensions, deeper recursion, `subprocess` output flags, environment reads with literal non-credential names, `random`, `collections`, `tomllib`, `xml.etree`, read-only `tarfile`, and `tempfile`.
-- Support more inline JavaScript: `Intl`, `process.versions`, more array and string methods, `deno eval` options, `mise trust` for a literal directory, and read-only commands before `mise exec`.
-- Accept substitutions in the program arguments of `tsx --test`, `node --test`, and `node ./scripts/$NAME.mjs`.
-- Accept read-only GraphQL queries through `gh api` with typed fields. Report an unknown `gh api` flag separately from a mutation.
+- Add `secretScanner.allowlists` and `secretScanner.configPath`. A built-in Betterleaks allowlist covers benign hits and keeps true positives. Scan output above 4 MiB as its first 3 MiB and last 1 MiB. Scan every tool's text output, decoded URL-encoded text, and each `Authorization` header on a line.
+- Add `readProtect.allowPaths` for absolute directories whose protected-looking files are safe to read.
+- Add `inlineImports.reviewedModules` for local modules that inline code may import. Entries take `{ path, sha256 }`. The list is empty by default.
+- Support more inline Python (`global`, adjacent string literals, multi-clause comprehensions, deeper recursion, `random`, `collections`, `tomllib`, `tempfile`, read-only `tarfile` and `xml.etree`) and inline JavaScript (`Intl`, more array and string methods, `deno eval` options).
+- Judge `awk`, `sed`, `perl`, `ruby`, `lua`, `php`, shell variants, `vim`, `ed`, and helper-program options (`tar`, `zip`, `man`, `less`, `fzf`, `rg --pre`) by their code. Deny the exec and file constructs.
+- Unwrap more launchers (`env -S` and every `env` option, `sudo`, `doas`, `su -c`, `parallel`, `tmux`, `screen`, `at`, `systemd-run`, `nsenter`, `nvm exec`, and others) and judge the inner command.
+- Add a shared protected-write list used by the Write and Edit tools, inline code, redirects, `tee`, `cp`, `mv`, `sed -i`, `curl -o`, and about 40 other writers: shell startup files, `~/.claude` settings and hooks, `~/.config/tripwire`, fish and Nushell config, `~/bin`, `~/.local/bin`, `.git/hooks`, launch agents, `mise` and direnv files, and credential files. The Write and Edit tools may still change project-level `mise.toml` and `.envrc`.
+- Deny reads of protected files through Bash readers and wrappers (`cat`, `sed`, `jq`, `cp`, `curl -d @`, `g`-prefixed tools, `find -exec`, and more). Protect backup copies (`.bak`, `~`) of protected names. Allow `.env.example` and its siblings.
+- Route `MultiEdit` `edits[]`, `NotebookEdit`, and `apply_patch` paths through path protection. Match protected names without regard to case.
+- Check `PATH`, `HOME`, and `TMPDIR` overrides, link tracking inside one command, `mktemp` provenance, and temp-root links before trusting a path.
 
 ### Changed
 
-- Match `rm` safe scopes (`node_modules`, `build`, `DerivedData`, `.cloudflare`, and others) at any path segment inside the project or development tree.
-- Resolve several variables in one word, `for` loops over literal lists, `..`, `$TMPDIR`, one dynamic path segment under a literal directory, `rsync --files-from`, and `readlink -f` in redirect and transfer targets.
-- Allow computed pathspecs after `--` for `git add` and `git mv`, plain-mode `chmod` globs under a literal base, integer arithmetic in `dd`, and local wrapper functions that call `"$@"`.
-- Block `process.env` and `os.environ` reads with credential-like or computed names. Python `os.environ` is no longer data, so dumping it is blocked.
+- Match `rm` safe scopes (`node_modules`, `build`, `DerivedData`, `.cloudflare`, and others) at any path segment inside a project. A project cwd needs a project marker. Temp roots themselves cannot be deleted.
+- Resolve several variables in one word, `for` loops over literal lists, `..`, `~`, `$TMPDIR`, one dynamic path segment under a literal directory, globs, `rsync --files-from`, and `readlink -f` in redirect and transfer targets.
+- Allow computed pathspecs after `--` for `git add` and `git mv`, local wrapper functions that call `"$@"`, and `chmod` that only narrows access. Tighten `chmod` special bits, recursive `chmod`, `chown`, and `dd` to devices.
+- Allow BSD `sed -i ''`, `chmod` and `format-patch -o` inside `~/dev`, and `awk -f` script files.
+- Deny `process.env` and `os.environ` reads of any name not on a short allowlist, and any use of the whole environment object.
+- Deny inline code reached through an unknown flag with a separate value, or through a capitalised or versioned interpreter name. Deny unbounded loops and huge literal allocations in inline code.
+- Deny `mise trust` unless the config is inert and inside the project, and deny `deno eval` permission flags.
+- Deny plain `git push` on a protected branch, `+refspec` pushes, bundled force flags, and long-option prefixes such as `git clean --for`.
 - Replace the `git stash` advice in checkout and restore denials with a saved patch. A stash is shared by every worktree.
+- Make `# tripwire-allow` unable to lift the denials for protected writes, protected reads, `chmod`, `dd`, and `gh`.
 - Set the package author to Sean Lees. Check in `bun run verify` that both packages list and ship `LICENSE` and `README.md`, that their licenses match, and that their authors match.
+- Run tests with a 60 second timeout. The Git tests start real processes.
 
 ### Fixed
 
@@ -38,6 +49,7 @@ This release follows the [19 October blocked-call review](docs/friction-2026-10-
 - Emit post-tool warnings. They were dropped before.
 - Allow a `secrets.json` scratch file under a temporary directory.
 - Show only matching lines in the `lazy-code-marker` warning, and stop flagging `fallback` used as an identifier.
+- Read `env -iu NAME cmd`, `bash -O opt -c`, and `sudo -Hu user cmd` correctly. These ran the wrong word as the command.
 
 ## [0.12.0] - 2026-10-19
 
