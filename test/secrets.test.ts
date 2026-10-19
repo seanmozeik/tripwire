@@ -1,6 +1,11 @@
 import * as bunTest from 'bun:test';
 
-import { MAX_SCAN_BYTES, scanAndRedact, type ScannerRunner } from '../src/lib/secrets';
+import {
+  MAX_PARTIAL_SCAN_BYTES,
+  MAX_SCAN_BYTES,
+  scanAndRedact,
+  type ScannerRunner,
+} from '../src/lib/secrets';
 import { postSecretScrub } from '../src/rules/post-secret-scrub';
 
 const scannerConfig = { executable: '/custom/bin/betterleaks', timeoutMs: 1250 } as const;
@@ -111,9 +116,9 @@ bunTest.describe('scanAndRedact', () => {
       .toMatchObject({ ok: true, redacted: '[REDACTED:generic-test] [REDACTED:other]' });
   });
 
-  bunTest.test('skips output above the size cap without running the scanner', () => {
+  bunTest.test('skips output above the partial-scan cap without running the scanner', () => {
     let called = false;
-    const input = 'x'.repeat(MAX_SCAN_BYTES + 1);
+    const input = 'x'.repeat(MAX_PARTIAL_SCAN_BYTES + 1);
 
     const result = scanAndRedact(input, scannerConfig, () => {
       called = true;
@@ -124,7 +129,34 @@ bunTest.describe('scanAndRedact', () => {
     bunTest.expect(called).toBe(false);
     bunTest
       .expect(result)
-      .toEqual({ ok: true, skipped: true, bytes: MAX_SCAN_BYTES + 1, limitBytes: MAX_SCAN_BYTES });
+      .toEqual({
+        ok: true,
+        skipped: true,
+        bytes: MAX_PARTIAL_SCAN_BYTES + 1,
+        limitBytes: MAX_PARTIAL_SCAN_BYTES,
+      });
+  });
+
+  bunTest.test('scans the head and the tail of output above the size cap', () => {
+    const inputs: string[] = [];
+    const head = `HEAD${'a'.repeat(100)}`;
+    const tail = `${'b'.repeat(100)}TAIL`;
+    const input = `${head}${'x'.repeat(MAX_SCAN_BYTES)}${tail}`;
+
+    const result = scanAndRedact(input, scannerConfig, (invocation) => {
+      inputs.push(invocation.input);
+
+      return { status: 0, stdout: '[]' };
+    });
+
+    bunTest.expect(inputs).toHaveLength(1);
+    bunTest
+      .expect(Buffer.byteLength(inputs[0] ?? '', 'utf8'))
+      .toBeLessThanOrEqual(MAX_SCAN_BYTES + 1);
+    bunTest.expect(inputs[0]).toContain(head);
+    bunTest.expect(inputs[0]).toContain(tail);
+    bunTest.expect(result).toMatchObject({ ok: true });
+    bunTest.expect(result).toHaveProperty('unscannedBytes');
   });
 
   bunTest.test('scans output at exactly the size cap', () => {
@@ -270,10 +302,24 @@ bunTest.describe('postSecretScrub', () => {
     bunTest.expect(decision.message).not.toContain(secret);
   });
 
-  bunTest.test('warns instead of blocking when output is above the size cap', () => {
+  bunTest.test('warns when output above the size cap was only partly scanned', () => {
     const decision = postSecretScrub({
       toolName: 'Bash',
       response: { stdout: 'x'.repeat(MAX_SCAN_BYTES + 1) },
+      secretScanner: scannerConfig,
+      scannerRunner: () => ({ status: 0, stdout: '[]' }),
+    });
+
+    bunTest.expect(decision.kind).toBe('warn');
+    bunTest.expect(decision.rule).toBe('secret-scanner-skipped');
+    bunTest.expect(decision.message).toContain('3.0 MiB');
+    bunTest.expect(decision.message).toContain('not scanned');
+  });
+
+  bunTest.test('warns instead of blocking when output is above the partial-scan cap', () => {
+    const decision = postSecretScrub({
+      toolName: 'Bash',
+      response: { stdout: 'x'.repeat(MAX_PARTIAL_SCAN_BYTES + 1) },
       secretScanner: scannerConfig,
       scannerRunner: () => {
         throw new Error('scanner must not run');
@@ -282,7 +328,7 @@ bunTest.describe('postSecretScrub', () => {
 
     bunTest.expect(decision.kind).toBe('warn');
     bunTest.expect(decision.rule).toBe('secret-scanner-skipped');
-    bunTest.expect(decision.message).toContain('4.0 MiB');
+    bunTest.expect(decision.message).toContain('32.0 MiB');
   });
 
   bunTest.test('timeout message names secretScanner.timeoutMs and how to raise it', () => {

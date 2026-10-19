@@ -2,6 +2,8 @@ import type { SecretScannerConfig } from '../lib/config';
 import { type Decision, allow, deny, warn } from '../lib/decision';
 import { extractResponseText } from '../lib/event';
 import {
+  HEAD_SCAN_BYTES,
+  TAIL_SCAN_BYTES,
   scanAndRedact,
   type ScannerRunner,
   type ScanFailureCategory,
@@ -49,6 +51,12 @@ const scannerSkippedMessage = (skipped: ScanSkipped): string =>
   `the secret scan limit is ${mebibytes(skipped.limitBytes)} MiB. Treat the output as unchecked. ` +
   `Run the tool again with narrower output (head, grep, or a file path) before you rely on it.`;
 
+const partialScanMessage = (unscannedBytes: number): string =>
+  `Tripwire scanned only the first ${mebibytes(HEAD_SCAN_BYTES)} MiB and the last ` +
+  `${mebibytes(TAIL_SCAN_BYTES)} MiB of this tool output. The ${mebibytes(unscannedBytes)} MiB ` +
+  `between them were not scanned for secrets. Treat that part as unchecked. ` +
+  `Run the tool again with narrower output (head, grep, or a file path) before you rely on it.`;
+
 const postSecretScrub = (input: PostInput): Decision => {
   const text = extractResponseText(input.toolName, input.response);
 
@@ -66,8 +74,12 @@ const postSecretScrub = (input: PostInput): Decision => {
     return warn('secret-scanner-skipped', scannerSkippedMessage(result));
   }
 
+  const unscannedBytes = result.unscannedBytes ?? 0;
+
   if (result.hits.length === 0) {
-    return allow('post-secret-scrub');
+    return unscannedBytes > 0
+      ? warn('secret-scanner-skipped', partialScanMessage(unscannedBytes))
+      : allow('post-secret-scrub');
   }
 
   const summary = result.hits.map((hit) => `${hit.rule}×${hit.count}`).join(', ');
@@ -77,6 +89,7 @@ const postSecretScrub = (input: PostInput): Decision => {
     [
       `tripwire intercepted ${result.hits.length} secret pattern(s) in this tool's output (${summary}). The original output was withheld so the secret never enters the model context. A redacted form is below — work from this, do not re-run the same command in a way that re-fetches the underlying secret.`,
       ``,
+      ...(unscannedBytes > 0 ? [partialScanMessage(unscannedBytes), ``] : []),
       `Redacted output:`,
       result.redacted.slice(0, 16_000) + (result.redacted.length > 16_000 ? '\n…[truncated]' : ''),
     ].join('\n'),
