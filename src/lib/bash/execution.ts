@@ -1,8 +1,18 @@
 import type { SyntaxNode, Redirection } from 'unbash';
 
+import { inspectBuildTool } from './build-tools';
 import { ExecutionCarriers } from './carriers';
+import { resolveDirectory } from './cwd';
+import { parseEnvCommand, type EnvCommand } from './env-command';
 import type { ExecutionContext, ExecutionHost } from './execution-types';
+import { parseParallel } from './parallel';
 import { PipelineInputInspector } from './pipeline-inputs';
+import {
+  getoptCommandWord,
+  joinShellWords,
+  parsePrefixOptions,
+  parseShellArguments,
+} from './shell-options';
 import { rangeOf } from './static-command';
 import { inspectToolWrapper } from './tool-wrappers';
 import type { ExecutionCarrierAlias, ShellInvocation, ShellWord } from './types';
@@ -16,8 +26,8 @@ import {
   PREFIX_WRAPPERS,
   RTK_WRAPPER_SUBCOMMANDS,
   SHELL_WRAPPER_HEADS,
-  commandFlagValueIndex,
-  hasScriptOperand,
+  SUDO_OPTIONS,
+  DOAS_OPTIONS,
   namedFlagValueIndex,
   pickExecRoot,
   skipHeadRenamingPrefix,
@@ -25,61 +35,80 @@ import {
   type PrefixWrapper,
 } from './wrappers';
 
-const applyEnvWord = (
-  word: ShellWord,
-  next: ShellWord | undefined,
-  environment: Environment,
-): number => {
-  if (word.value === '-u' || word.value === '--unset') {
-    environment.bindings.delete(next?.value ?? '');
-
-    return 1;
+const applyEnvEffects = (command: EnvCommand, environment: Environment): void => {
+  for (const effect of command.effects) {
+    if (effect.kind === 'clear') {
+      environment.bindings.clear();
+    } else if (effect.kind === 'unset') {
+      environment.bindings.delete(effect.name);
+    } else if (effect.kind === 'chdir') {
+      environment.cwd = resolveDirectory(
+        effect.word,
+        environment.cwd,
+        environment.createdDirectories,
+      );
+    } else {
+      environment.bindings.set(effect.name, {
+        ...effect.word,
+        value:
+          effect.word.kind === 'literal'
+            ? effect.word.value.slice(effect.name.length + 1)
+            : DYNAMIC_VALUE,
+      });
+    }
   }
-
-  if (['-i', '--ignore-environment', '-'].includes(word.value)) {
-    environment.bindings.clear();
-  }
-
-  const unset = /^--unset=(?<name>.*)$|^-u(?<shortName>.+)$/u.exec(word.value)?.groups;
-
-  if (unset !== undefined) {
-    environment.bindings.delete(unset['name'] ?? unset['shortName'] ?? '');
-  }
-
-  const name =
-    /^(?<name>[A-Za-z_][A-Za-z0-9_]*)=/u.exec(word.value)?.groups?.['name'] ??
-    /^['"]?(?<name>[A-Za-z_][A-Za-z0-9_]*)=/u.exec(word.source)?.groups?.['name'];
-
-  if (name !== undefined) {
-    environment.bindings.set(name, {
-      ...word,
-      value: word.kind === 'literal' ? word.value.slice(name.length + 1) : DYNAMIC_VALUE,
-    });
-  }
-
-  return 0;
 };
 
-const wrapperEnvironment = (
-  invocation: ShellInvocation,
-  environment: Environment,
-  start: number,
-): Environment => {
+const wrapperEnvironment = (invocation: ShellInvocation, environment: Environment): Environment => {
   const child = cloneEnvironment(environment);
 
-  if (invocation.head === 'env') {
-    for (let index = 1; index < start; index += 1) {
-      const word = invocation.words[index];
-
-      if (word !== undefined) {
-        index += applyEnvWord(word, invocation.words[index + 1], child);
-      }
-    }
-  } else if (['sudo', 'su', 'doas'].includes(invocation.head)) {
+  if (['sudo', 'su', 'doas'].includes(invocation.head)) {
     child.bindings.delete('HOME');
   }
 
   return child;
+};
+
+const SOURCE_HEADS: ReadonlySet<string> = new Set(['source', '.']);
+const STDIN_SOURCES = /^\/dev\/(?:stdin|fd\/\d+)$/u;
+
+const sourceOperand = (invocation: ShellInvocation): ShellWord | undefined => {
+  const [, first, second] = invocation.words;
+
+  return first?.value === '--' ? second : first;
+};
+
+const sourcesStdin = (invocation: ShellInvocation): boolean => {
+  const operand = sourceOperand(invocation);
+
+  return operand?.kind === 'literal' && STDIN_SOURCES.test(operand.value);
+};
+
+const REPLACE_STRING = /^(?<flag>-I|-i|-J|--replace)=?(?<value>.*)$/u;
+
+const computedWord = (word: ShellWord): ShellWord => ({
+  ...word,
+  kind: 'dynamic',
+  value: DYNAMIC_VALUE,
+});
+
+// The xargs command substitutes each input item for the replacement string wherever it appears.
+const xargsReplacement = (options: readonly ShellWord[]): string | null => {
+  const index = options.findIndex((word) => REPLACE_STRING.test(word.value));
+  const word = options[index];
+  const groups = word === undefined ? undefined : REPLACE_STRING.exec(word.value)?.groups;
+
+  if (groups === undefined) {
+    return null;
+  }
+
+  const { flag, value } = groups;
+
+  if (value !== undefined && value !== '') {
+    return value;
+  }
+
+  return flag === '-I' || flag === '-J' ? (options[index + 1]?.value ?? null) : '{}';
 };
 
 class ExecutionInspector {
@@ -99,11 +128,13 @@ class ExecutionInspector {
     environment: Environment,
     context: ExecutionContext,
   ): boolean {
-    if (!SHELL_WRAPPER_HEADS.has(invocation.head)) {
+    const sourceBuiltin = SOURCE_HEADS.has(invocation.head);
+
+    if (sourceBuiltin ? !sourcesStdin(invocation) : !SHELL_WRAPPER_HEADS.has(invocation.head)) {
       return false;
     }
 
-    if (hasScriptOperand(invocation)) {
+    if (!sourceBuiltin && parseShellArguments(invocation.words).kind === 'script') {
       return true;
     }
 
@@ -143,7 +174,7 @@ class ExecutionInspector {
       inspectToolWrapper(invocation, environment, context, this.#host) ||
       this.#carriers.inspect(invocation, environment, context) ||
       this.#inspectShellWrapper(invocation, environment, context, inlineShellSource) ||
-      this.#inspectCommandTextWrapper(invocation, environment, context)
+      this.#inspectCommandTextWrapper(invocation, environment, context, inlineShellSource)
     ) {
       return;
     }
@@ -169,14 +200,14 @@ class ExecutionInspector {
       return false;
     }
 
-    if (hasScriptOperand(invocation)) {
+    const parsed = parseShellArguments(invocation.words);
+
+    if (parsed.kind === 'script') {
       return true;
     }
 
-    const scriptIndex = commandFlagValueIndex(invocation.words, 'c');
-
-    if (scriptIndex !== null) {
-      this.#host.inspectShellSource(invocation.words[scriptIndex], environment, context);
+    if (parsed.kind === 'command') {
+      this.#host.inspectShellSource(parsed.source, environment, context);
 
       return true;
     }
@@ -203,6 +234,7 @@ class ExecutionInspector {
     invocation: ShellInvocation,
     environment: Environment,
     context: ExecutionContext,
+    inlineShellSource: boolean,
   ): boolean {
     switch (invocation.head) {
       case 'trap': {
@@ -211,12 +243,9 @@ class ExecutionInspector {
         return true;
       }
 
-      case 'script': {
-        const index = namedFlagValueIndex(invocation.words, new Set(['-c', '--command']));
-
-        if (index !== null) {
-          this.#host.inspectShellSource(invocation.words[index], environment, context);
-        }
+      case 'source':
+      case '.': {
+        this.#inspectSourceBuiltin(invocation, context, inlineShellSource);
 
         return true;
       }
@@ -247,7 +276,7 @@ class ExecutionInspector {
     const start = skipHeadRenamingPrefix(invocation);
     const commandWords = invocation.words.slice(start);
 
-    if (invocation.tokens.includes('-x') || invocation.tokens.includes('--exec')) {
+    if (invocation.tokens.some((token) => /^-[A-Za-z]*x|^--exec$/u.test(token))) {
       this.#host.emitSynthetic(commandWords, invocation, environment, context);
 
       return;
@@ -288,12 +317,16 @@ class ExecutionInspector {
     environment: Environment,
     context: ExecutionContext,
   ): void {
-    if (HEAD_RENAMING_HEADS.has(invocation.head)) {
+    if (invocation.head === 'env') {
+      this.#inspectEnv(invocation, environment, context);
+    } else if (invocation.head === 'sudo' || invocation.head === 'doas') {
+      this.#inspectPrivilege(invocation, environment, context);
+    } else if (HEAD_RENAMING_HEADS.has(invocation.head)) {
       const start = skipHeadRenamingPrefix(invocation);
       this.#host.emitSynthetic(
         invocation.words.slice(start),
         invocation,
-        wrapperEnvironment(invocation, environment, start),
+        wrapperEnvironment(invocation, environment),
         context,
       );
     } else if (invocation.head === 'fd' || invocation.head === 'fdfind') {
@@ -302,7 +335,9 @@ class ExecutionInspector {
       this.#inspectExecFlag(invocation, FIND_EXEC_FLAGS, FIND_PLACEHOLDERS, environment, context);
     } else if (invocation.head === 'rtk') {
       this.#inspectRtk(invocation, environment, context);
-    } else {
+    } else if (invocation.head === 'parallel') {
+      this.#inspectParallel(invocation, environment, context);
+    } else if (!this.#inspectBuildTool(invocation, environment, context)) {
       const prefix = Object.hasOwn(PREFIX_WRAPPERS, invocation.head)
         ? PREFIX_WRAPPERS[invocation.head]
         : undefined;
@@ -311,6 +346,117 @@ class ExecutionInspector {
         this.#inspectPrefixWrapper(invocation, prefix, environment, context);
       }
     }
+  }
+
+  #inspectEnv(
+    invocation: ShellInvocation,
+    environment: Environment,
+    context: ExecutionContext,
+  ): void {
+    const parsed = parseEnvCommand(invocation.words, invocation.range);
+
+    if ('error' in parsed) {
+      this.#host.addDiagnostic(
+        'dynamic-shell-source',
+        `${parsed.error} Use env with literal options and a literal command.`,
+        parsed.range,
+      );
+
+      return;
+    }
+
+    const child = wrapperEnvironment(invocation, environment);
+    applyEnvEffects(parsed, child);
+    this.#host.emitSynthetic(parsed.words.slice(parsed.start), invocation, child, context);
+  }
+
+  #inspectPrivilege(
+    invocation: ShellInvocation,
+    environment: Environment,
+    context: ExecutionContext,
+  ): void {
+    const options = invocation.head === 'sudo' ? SUDO_OPTIONS : DOAS_OPTIONS;
+    const { start, shell } = parsePrefixOptions(invocation.words, options);
+    const child = wrapperEnvironment(invocation, environment);
+    const commandWords = invocation.words.slice(start);
+
+    if (shell && commandWords.length > 0) {
+      const dynamic = commandWords.find((word) => word.kind !== 'literal');
+
+      if (dynamic === undefined) {
+        this.#host.inspectShellSource(joinShellWords(commandWords), child, context);
+      } else {
+        this.#host.addDiagnostic(
+          'dynamic-shell-source',
+          `${invocation.head} runs a shell command that is computed at runtime.`,
+          dynamic.range,
+        );
+      }
+
+      return;
+    }
+
+    this.#host.emitSynthetic(commandWords, invocation, child, context);
+  }
+
+  #inspectSourceBuiltin(
+    invocation: ShellInvocation,
+    context: ExecutionContext,
+    inlineShellSource: boolean,
+  ): void {
+    const operand = sourceOperand(invocation);
+
+    if (operand !== undefined && operand.kind !== 'literal' && operand.source.startsWith('<(')) {
+      this.#host.addDiagnostic(
+        'dynamic-shell-source',
+        `${invocation.head} runs the output of a process substitution that Tripwire cannot inspect. Write the program to a file first.`,
+        operand.range,
+      );
+    } else if (sourcesStdin(invocation) && !inlineShellSource && !context.inspectedPipelineInput) {
+      this.#host.addDiagnostic(
+        'dynamic-shell-source',
+        `${invocation.head} reads a program from stdin that Tripwire cannot inspect.`,
+        invocation.range,
+      );
+    }
+  }
+
+  #inspectParallel(
+    invocation: ShellInvocation,
+    environment: Environment,
+    context: ExecutionContext,
+  ): void {
+    const parsed = parseParallel(invocation.words);
+
+    if (parsed.kind === 'unresolved') {
+      this.#host.addDiagnostic('dynamic-shell-source', parsed.message, invocation.range);
+
+      return;
+    }
+
+    for (const source of parsed.sources) {
+      this.#host.inspectShellSource(source, environment, context);
+    }
+  }
+
+  #inspectBuildTool(
+    invocation: ShellInvocation,
+    environment: Environment,
+    context: ExecutionContext,
+  ): boolean {
+    const action = inspectBuildTool(invocation.head, invocation.words);
+
+    if (action === null) {
+      return false;
+    }
+
+    if (action.kind === 'unresolved') {
+      this.#host.addDiagnostic('dynamic-shell-source', action.message, invocation.range);
+    } else {
+      this.#host.emitSynthetic(action.words, invocation, environment, context);
+    }
+
+    return true;
   }
 
   #inspectTrap(
@@ -340,7 +486,13 @@ class ExecutionInspector {
     context: ExecutionContext,
   ): void {
     const start = skipHeadRenamingPrefix(invocation);
-    const commandWords = invocation.words.slice(start);
+    const replacement = xargsReplacement(invocation.words.slice(1, start));
+
+    const commandWords = invocation.words
+      .slice(start)
+      .map((word): ShellWord =>
+        replacement !== null && word.value.includes(replacement) ? computedWord(word) : word,
+      );
 
     const executable =
       commandWords[0] ??
@@ -442,18 +594,36 @@ class ExecutionInspector {
     context: ExecutionContext,
   ): void {
     if (spec.shellFlag) {
-      const commandIndex = namedFlagValueIndex(invocation.words, new Set(['-c', '--command']));
+      const command = getoptCommandWord(invocation.words, { short: 'c', long: ['--command'] });
 
-      if (commandIndex !== null) {
-        this.#host.inspectShellSource(invocation.words[commandIndex], environment, context);
+      if (command !== null) {
+        this.#host.inspectShellSource(command, environment, context);
 
         return;
       }
     }
 
-    let index = skipOptions(invocation.words, 1, spec.valueFlags);
-    index += spec.skipPositionals;
-    this.#host.emitSynthetic(invocation.words.slice(index), invocation, environment, context);
+    const variants = [
+      new Set<string>(),
+      ...(spec.ambiguousValueFlags ?? []).map((flag) => new Set([flag])),
+    ];
+
+    const starts = new Set<number>();
+
+    for (const extra of variants) {
+      let index = skipOptions(invocation.words, 1, new Set([...spec.valueFlags, ...extra]));
+
+      const exempt = (spec.skipPositionalsUnless ?? []).some((flag) =>
+        invocation.words.slice(1, index).some((word) => word.value === flag),
+      );
+
+      index += exempt ? 0 : spec.skipPositionals;
+      starts.add(index);
+    }
+
+    for (const index of starts) {
+      this.#host.emitSynthetic(invocation.words.slice(index), invocation, environment, context);
+    }
   }
 }
 

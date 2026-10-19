@@ -2,9 +2,10 @@ import type { Command, SyntaxNode } from 'unbash';
 
 import type { ExecutionCarriers } from './carriers';
 import type { ExecutionContext, ExecutionHost } from './execution-types';
+import { parseShellArguments } from './shell-options';
 import { basename, rangeOf, staticCommandWords } from './static-command';
 import type { Environment } from './values';
-import { SHELL_WRAPPER_HEADS, commandFlagValueIndex } from './wrappers';
+import { SHELL_WRAPPER_HEADS } from './wrappers';
 
 const literalBase64Input = (producer: Command, decoder: Command): string | null => {
   const producerWords = staticCommandWords(producer);
@@ -163,7 +164,7 @@ class PipelineInputInspector {
     }
 
     if (SHELL_WRAPPER_HEADS.has(basename(words[0]?.value ?? ''))) {
-      return commandFlagValueIndex(words, 'c') === null;
+      return parseShellArguments(words).kind !== 'command';
     }
 
     return this.#carriers.isCarrierCommand(command);

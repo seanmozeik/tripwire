@@ -106,6 +106,7 @@ const specs: Readonly<Record<string, WrapperSpec>> = {
   },
   fnm: { subcommands: ['exec'], values: ['--using'], startup: true },
   asdf: { subcommands: ['exec'] },
+  nvm: { subcommands: ['exec'], operands: 1, flags: ['--silent'] },
   rbenv: { subcommands: ['exec'] },
   pyenv: { subcommands: ['exec'] },
   volta: { subcommands: ['run'], values: ['--node', '--npm', '--yarn', '--pnpm'] },

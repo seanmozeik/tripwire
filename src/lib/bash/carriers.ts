@@ -1,10 +1,11 @@
 import type { Command } from 'unbash';
 
 import type { ExecutionContext, ExecutionHost } from './execution-types';
+import { parseShellArguments } from './shell-options';
 import { basename, staticCommandWords } from './static-command';
 import type { ExecutionCarrierAlias, ShellInvocation, ShellWord } from './types';
 import type { Environment } from './values';
-import { SHELL_WRAPPER_HEADS, commandFlagValueIndex } from './wrappers';
+import { SHELL_WRAPPER_HEADS } from './wrappers';
 
 interface CarrierMatch {
   readonly kind: 'ssh';
@@ -203,7 +204,7 @@ class ExecutionCarriers {
     if (
       context.inspectedPipelineInput &&
       SHELL_WRAPPER_HEADS.has(basename(remoteWords[0]?.value ?? '')) &&
-      commandFlagValueIndex(remoteWords, 'c') === null
+      parseShellArguments(remoteWords).kind !== 'command'
     ) {
       this.#host.emitSynthetic(remoteWords, invocation, environment, {
         ...context,
