@@ -61,6 +61,11 @@ const JQ_FLAGS = new Set(['--jq', '-q', '--template', '-t']);
 // Headers that make GitHub treat a POST as another method.
 const METHOD_OVERRIDE_HEADER = /^\s*x-(?:http-)?method(?:-override)?\s*:/iu;
 
+// A custom credential header replaces the token that gh would send.
+const CREDENTIAL_HEADER = /^\s*(?:proxy-)?authorization\s*:/iu;
+
+const DEFAULT_HOST = 'github.com';
+
 const BODY_FLAGS = new Set(['--field', '-F', '--raw-field', '-f', '--input']);
 const FIELD_FLAGS = new Set(['--field', '-F', '--raw-field', '-f']);
 
@@ -151,11 +156,31 @@ const verdict = (
   return method === null ? body : unresolved || !['GET', 'HEAD'].includes(method);
 };
 
+type GhApiClass = 'safe' | 'mutates' | 'unknown-flag' | 'computed' | 'credential' | 'foreign-host';
+
+type OptionRisk = 'credential' | 'foreign-host';
+
+// Options that redirect the credential: a custom header replaces the token that
+// gh sends, and another host receives the request.
+const optionRisk = (option: { name: string; value: string }): OptionRisk | null => {
+  if (['-H', '--header'].includes(option.name) && CREDENTIAL_HEADER.test(option.value)) {
+    return 'credential';
+  }
+
+  return option.name === '--hostname' && option.value !== DEFAULT_HOST ? 'foreign-host' : null;
+};
+
+const settle = (computed: boolean, risk: OptionRisk | null, unknownFlag: boolean): GhApiClass => {
+  if (computed) {
+    return 'computed';
+  }
+
+  return risk ?? (unknownFlag ? 'unknown-flag' : 'safe');
+};
+
 // GH changes its default to POST for fields/body input. An explicit method
 // overrides that default; fields on GET are query parameters, not mutations.
-const classifyGhApi = (
-  invocation: ShellInvocation,
-): 'safe' | 'mutates' | 'unknown-flag' | 'computed' => {
+const classifyGhApi = (invocation: ShellInvocation): GhApiClass => {
   if (invocation.head !== 'gh' || invocation.tokens[1] !== 'api') {
     return 'safe';
   }
@@ -166,6 +191,7 @@ const classifyGhApi = (
   let computed = false;
   let query: string | null = null;
   let unknownFlag = false;
+  let risk: OptionRisk | null = null;
 
   for (let index = 2; index < invocation.words.length; index += 1) {
     const word = invocation.words[index];
@@ -197,6 +223,8 @@ const classifyGhApi = (
           return 'mutates';
         }
 
+        risk ??= optionRisk(option);
+
         if (['--method', '-X'].includes(option.name)) {
           method = option.value.toUpperCase();
         }
@@ -221,11 +249,7 @@ const classifyGhApi = (
     return 'mutates';
   }
 
-  if (computed) {
-    return 'computed';
-  }
-
-  return unknownFlag ? 'unknown-flag' : 'safe';
+  return settle(computed, risk, unknownFlag);
 };
 
 const ghApiMutates = (invocation: ShellInvocation): boolean =>
@@ -237,4 +261,10 @@ const ghApiUnknownFlag = (invocation: ShellInvocation): boolean =>
 const ghApiComputed = (invocation: ShellInvocation): boolean =>
   classifyGhApi(invocation) === 'computed';
 
-export { ghApiComputed, ghApiMutates, ghApiUnknownFlag };
+const ghApiCredentialHeader = (invocation: ShellInvocation): boolean =>
+  classifyGhApi(invocation) === 'credential';
+
+const ghApiForeignHost = (invocation: ShellInvocation): boolean =>
+  classifyGhApi(invocation) === 'foreign-host';
+
+export { ghApiComputed, ghApiCredentialHeader, ghApiForeignHost, ghApiMutates, ghApiUnknownFlag };

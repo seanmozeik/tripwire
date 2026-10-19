@@ -1,3 +1,4 @@
+import { ghExtraRefusal } from './gh-extras';
 import type { ShellInvocation } from './types';
 
 interface GhVerdict {
@@ -241,6 +242,11 @@ const classifyGh = (seg: ShellInvocation): GhVerdict | null => {
   }
 
   const group = GROUP_ALIASES.get(name) ?? name;
+  const refusal = ghExtraRefusal(seg, group);
+
+  if (refusal !== null) {
+    return verdict(refusal.rule, 'deny', refusal.message);
+  }
 
   if (group === 'api') {
     return null;

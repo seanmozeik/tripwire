@@ -4,7 +4,13 @@ import {
   isPureIntegerArithmetic,
   literalGlobPattern,
 } from '../lib/bash/computed-words';
-import { ghApiComputed, ghApiMutates, ghApiUnknownFlag } from '../lib/bash/gh-api';
+import {
+  ghApiComputed,
+  ghApiCredentialHeader,
+  ghApiForeignHost,
+  ghApiMutates,
+  ghApiUnknownFlag,
+} from '../lib/bash/gh-api';
 import { classifyGh } from '../lib/bash/gh-policy';
 import { type Decision, allow, ask, deny, merge } from '../lib/decision';
 import { applyRuleAction, type RuleActions } from '../lib/rule-actions';
@@ -500,6 +506,20 @@ const SPECS: readonly Spec[] = [
     message:
       '`gh api` has a computed endpoint, method or flag, so Tripwire cannot tell whether it mutates. Write the endpoint and flags as literals, or bind them first (`E=repos/o/r; gh api "$E"`). Command substitution and unset variables stay blocked.',
     match: ghApiComputed,
+  },
+  {
+    rule: 'gh-api-credential-header',
+    action: 'deny',
+    message:
+      '`gh api` with an `Authorization` header replaces the credential that gh sends, and a literal token lands in shell history. Drop the header and use the credentials gh already has.',
+    match: ghApiCredentialHeader,
+  },
+  {
+    rule: 'gh-api-foreign-host',
+    action: 'deny',
+    message:
+      '`gh api --hostname` sends the request, and the credential for that host, to another server. Only `github.com` is allowed.',
+    match: ghApiForeignHost,
   },
   {
     rule: 'gh-api-unknown-flag',
