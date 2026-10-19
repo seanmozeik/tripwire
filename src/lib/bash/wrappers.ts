@@ -1,33 +1,10 @@
+import { parseEnvCommand } from './env-command';
+import { parsePrefixOptions, parseShellArguments, type PrefixOptions } from './shell-options';
 import type { ShellInvocation, ShellWord } from './types';
 
-// Shell options stop at a script operand. Later -c arguments belong to the file.
-const hasScriptOperand = (invocation: Pick<ShellInvocation, 'words'>): boolean => {
-  const values = new Set(['-o', '+o', '--rcfile', '--init-file']);
-
-  for (let index = 1; index < invocation.words.length; index += 1) {
-    const word = invocation.words[index];
-
-    if (word?.kind !== 'literal') {
-      return false;
-    }
-
-    if (word.value === '--') {
-      const operand = invocation.words[index + 1];
-
-      return operand?.kind === 'literal' && !['/dev/stdin', '/dev/fd/0'].includes(operand.value);
-    }
-
-    if (values.has(word.value)) {
-      index += 1;
-    } else if (/^-[^-]*[cs]/u.test(word.value)) {
-      return false;
-    } else if (!word.value.startsWith('-') && !word.value.startsWith('+')) {
-      return !['/dev/stdin', '/dev/fd/0'].includes(word.value);
-    }
-  }
-
-  return false;
-};
+// Shell options stop at the first operand. A script operand means file execution.
+const hasScriptOperand = (invocation: Pick<ShellInvocation, 'words'>): boolean =>
+  parseShellArguments(invocation.words).kind === 'script';
 
 const SHELL_WRAPPER_HEADS: ReadonlySet<string> = new Set([
   'sh',
@@ -56,39 +33,42 @@ const HEAD_RENAMING_HEADS: ReadonlySet<string> = new Set([
   'doas',
   'xargs',
   'watch',
+  'arch',
+  'xcrun',
+  'pkexec',
+  'sandbox-exec',
+  'unshare',
+  'nsenter',
 ]);
 
 const HEAD_RENAMING_VALUE_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
-  env: new Set(['-u', '--unset', '-C', '--chdir', '-S', '--split-string', '--block-signal']),
+  exec: new Set(['-a']),
   time: new Set(['-f', '--format', '-o', '--output']),
   nice: new Set(['-n', '--adjustment']),
   ionice: new Set(['-c', '--class', '-n', '--classdata', '-p', '--pid']),
   stdbuf: new Set(['-i', '--input', '-o', '--output', '-e', '--error']),
-  sudo: new Set([
-    '-u',
-    '--user',
-    '-g',
-    '--group',
-    '-C',
-    '--close-from',
-    '-D',
-    '--chdir',
-    '-h',
-    '--host',
-    '-p',
-    '--prompt',
-    '-r',
-    '--role',
-    '-t',
-    '--type',
-    '-U',
-    '--other-user',
+  taskset: new Set(['-c', '--cpu-list']),
+  arch: new Set(['-arch', '-d', '-e']),
+  xcrun: new Set(['-sdk', '--sdk', '-toolchain', '--toolchain']),
+  pkexec: new Set(['--user']),
+  'sandbox-exec': new Set(['-f', '-n', '-p', '-D']),
+  unshare: new Set([
+    '-S',
+    '-G',
     '-R',
-    '--chroot',
-    '-T',
-    '--command-timeout',
+    '-w',
+    '--map-user',
+    '--map-group',
+    '--map-users',
+    '--map-groups',
+    '--propagation',
+    '--setgroups',
+    '--root',
+    '--wd',
+    '--monotonic',
+    '--boottime',
   ]),
-  doas: new Set(['-a', '-C', '-u']),
+  nsenter: new Set(['-t', '--target', '-S', '--setuid', '-G', '--setgid', '--wdns']),
   xargs: new Set([
     '-I',
     '-i',
@@ -108,8 +88,55 @@ const HEAD_RENAMING_VALUE_FLAGS: Readonly<Record<string, ReadonlySet<string>>> =
     '-a',
     '--arg-file',
     '--replace',
+    '-S',
+    '-R',
   ]),
   watch: new Set(['-n', '--interval']),
+};
+
+const SUDO_OPTIONS: PrefixOptions = {
+  valueShort: new Set('ugCDhprtURT'),
+  valueLong: new Set([
+    '--user',
+    '--group',
+    '--close-from',
+    '--chdir',
+    '--host',
+    '--prompt',
+    '--role',
+    '--type',
+    '--other-user',
+    '--chroot',
+    '--command-timeout',
+  ]),
+  shellShort: new Set('si'),
+  shellLong: new Set(['--shell', '--login']),
+  assignments: true,
+};
+
+const DOAS_OPTIONS: PrefixOptions = {
+  valueShort: new Set('aCu'),
+  valueLong: new Set(),
+  shellShort: new Set('s'),
+  shellLong: new Set(),
+  assignments: false,
+};
+
+// A short bundle such as -Hu or -0I consumes the next word when its last flag takes a value.
+const bundleConsumesNext = (value: string, valueFlags: ReadonlySet<string>): boolean => {
+  if (!/^-[A-Za-z0-9]{2,}$/u.test(value)) {
+    return false;
+  }
+
+  const flags = Array.from(value.slice(1));
+
+  for (const [position, flag] of flags.entries()) {
+    if (valueFlags.has(`-${flag}`)) {
+      return position === flags.length - 1;
+    }
+  }
+
+  return false;
 };
 
 const skipOptions = (
@@ -126,7 +153,7 @@ const skipOptions = (
       break;
     }
 
-    if (valueFlags.has(value)) {
+    if (valueFlags.has(value) || bundleConsumesNext(value, valueFlags)) {
       index += 2;
     } else if (value.includes('=') && valueFlags.has(value.slice(0, value.indexOf('=')))) {
       index += 1;
@@ -143,6 +170,23 @@ const skipOptions = (
 };
 
 const skipHeadRenamingPrefix = (invocation: ShellInvocation): number => {
+  if (invocation.head === 'env') {
+    const parsed = parseEnvCommand(invocation.words, invocation.range);
+
+    if ('error' in parsed) {
+      return invocation.words.length;
+    }
+
+    return parsed.splitEnd ?? parsed.start;
+  }
+
+  if (invocation.head === 'sudo' || invocation.head === 'doas') {
+    return parsePrefixOptions(
+      invocation.words,
+      invocation.head === 'sudo' ? SUDO_OPTIONS : DOAS_OPTIONS,
+    ).start;
+  }
+
   const valueFlags = Object.hasOwn(HEAD_RENAMING_VALUE_FLAGS, invocation.head)
     ? (HEAD_RENAMING_VALUE_FLAGS[invocation.head] ?? new Set<string>())
     : new Set<string>();
@@ -160,29 +204,15 @@ const skipHeadRenamingPrefix = (invocation: ShellInvocation): number => {
     return invocation.words.length;
   }
 
-  if (invocation.head === 'env') {
-    while (/^[A-Za-z_][A-Za-z0-9_]*=/u.test(invocation.words[index]?.value ?? '')) {
-      index += 1;
-    }
+  // The taskset command takes a CPU mask operand unless -c supplies a list.
+  if (
+    invocation.head === 'taskset' &&
+    !invocation.words.slice(1, index).some((word) => /^-[A-Za-z]*c|^--cpu-list/u.test(word.value))
+  ) {
+    index += 1;
   }
 
   return index;
-};
-
-const commandFlagValueIndex = (words: readonly ShellWord[], flag: string): number | null => {
-  for (let index = 1; index < words.length - 1; index += 1) {
-    const value = words[index]?.value;
-
-    if (
-      value !== undefined &&
-      (value === `-${flag}` ||
-        (value.startsWith('-') && !value.startsWith('--') && value.slice(1).includes(flag)))
-    ) {
-      return index + 1;
-    }
-  }
-
-  return null;
 };
 
 const namedFlagValueIndex = (
@@ -331,6 +361,10 @@ interface PrefixWrapper {
   readonly valueFlags: ReadonlySet<string>;
   readonly skipPositionals: number;
   readonly shellFlag: boolean;
+  /** A positional operand is absent when one of these options appears. */
+  readonly skipPositionalsUnless?: readonly string[];
+  /** Options that take a value on some platforms only; each variant is inspected. */
+  readonly ambiguousValueFlags?: readonly string[];
 }
 
 const PREFIX_WRAPPERS: Readonly<Record<string, PrefixWrapper>> = {
@@ -351,6 +385,29 @@ const PREFIX_WRAPPERS: Readonly<Record<string, PrefixWrapper>> = {
     shellFlag: true,
   },
   su: { valueFlags: new Set(), skipPositionals: 0, shellFlag: true },
+  runuser: {
+    valueFlags: new Set([
+      '-u',
+      '--user',
+      '-g',
+      '--group',
+      '-G',
+      '--supp-group',
+      '-s',
+      '--shell',
+      '-w',
+      '--whitelist-environment',
+    ]),
+    skipPositionals: 1,
+    skipPositionalsUnless: ['-u', '--user'],
+    shellFlag: true,
+  },
+  script: {
+    valueFlags: new Set(['-F', '-E', '-I', '-O', '-B', '-T', '-m', '-o']),
+    skipPositionals: 1,
+    shellFlag: true,
+    ambiguousValueFlags: ['-t'],
+  },
 };
 
 export type { PrefixWrapper };
@@ -364,10 +421,11 @@ export {
   PREFIX_WRAPPERS,
   RTK_WRAPPER_SUBCOMMANDS,
   SHELL_WRAPPER_HEADS,
-  commandFlagValueIndex,
   hasScriptOperand,
   namedFlagValueIndex,
   pickExecRoot,
   skipHeadRenamingPrefix,
   skipOptions,
+  DOAS_OPTIONS,
+  SUDO_OPTIONS,
 };
