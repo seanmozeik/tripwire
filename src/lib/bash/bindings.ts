@@ -2,7 +2,6 @@ import type { ArithmeticExpression } from 'unbash';
 
 import type { ShellInvocation, ShellWord } from './types';
 import { cloneEnvironment, DYNAMIC_VALUE, type Environment } from './values';
-import { skipOptions } from './wrappers';
 
 const dynamicBinding = (word: ShellWord): ShellWord => {
   const { inherited: _inherited, segmentTemplate: _template, ...rest } = word;
@@ -68,6 +67,15 @@ const replaceBindings = (
   }
 };
 
+// A trusted temp path survives a loop only when every pass kept the same value.
+const intersectTemps = (environment: Environment, branches: readonly Environment[]): void => {
+  for (const [name, temp] of environment.temps) {
+    if (!branches.every((branch) => branch.temps.get(name) === temp)) {
+      environment.temps.delete(name);
+    }
+  }
+};
+
 const MAX_LOOP_ROUNDS = 6;
 
 // Replay the body from a loop head that widens only the variables an earlier pass changed. A
@@ -86,6 +94,7 @@ const visitRepeatedBindings = (
 
     if (!bindingsChanged(head.bindings, outgoing.bindings)) {
       replaceBindings(environment, joinBindings(branches));
+      intersectTemps(environment, branches);
 
       return;
     }
@@ -102,6 +111,7 @@ const visitRepeatedBindings = (
   visit(replay);
   branches.push(replay);
   replaceBindings(environment, joinBindings(branches));
+  intersectTemps(environment, branches);
 };
 
 const invalidateArithmeticBinding = (
@@ -156,6 +166,53 @@ const restoreDeclaredBinding = (
   }
 };
 
+const READ_VALUE_FLAGS: ReadonlySet<string> = new Set(['-d', '-i', '-n', '-N', '-p', '-t', '-u']);
+
+const MAPFILE_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-d',
+  '-n',
+  '-O',
+  '-s',
+  '-u',
+  '-C',
+  '-c',
+]);
+
+// `read -a name` and `mapfile name` assign the name that follows their options; plain `read`
+// assigns every operand.
+const arrayOrReadTargets = (invocation: ShellInvocation): readonly ShellWord[] => {
+  const targets: ShellWord[] = [];
+  const valueFlags = invocation.head === 'read' ? READ_VALUE_FLAGS : MAPFILE_VALUE_FLAGS;
+
+  for (let index = 1; index < invocation.words.length; index += 1) {
+    const word = invocation.words[index];
+
+    if (word === undefined) {
+      break;
+    }
+
+    if (word.value === '--') {
+      targets.push(...invocation.words.slice(index + 1));
+      break;
+    }
+
+    if (invocation.head === 'read' && word.value === '-a') {
+      index += 1;
+      const target = invocation.words[index];
+
+      if (target !== undefined) {
+        targets.push(target);
+      }
+    } else if (valueFlags.has(word.value)) {
+      index += 1;
+    } else if (!word.value.startsWith('-') || word.value === '-') {
+      targets.push(word);
+    }
+  }
+
+  return targets;
+};
+
 const variableWriteTargets = (invocation: ShellInvocation): readonly ShellWord[] | null => {
   if (invocation.head === 'getopts') {
     const index = invocation.tokens[1] === '--' ? 3 : 2;
@@ -163,14 +220,12 @@ const variableWriteTargets = (invocation: ShellInvocation): readonly ShellWord[]
     return invocation.words.slice(index, index + 1);
   }
 
-  if (invocation.head === 'read') {
-    const start = skipOptions(
-      invocation.words,
-      1,
-      new Set(['-a', '-d', '-i', '-n', '-N', '-p', '-t', '-u']),
-    );
-
-    return invocation.words.slice(start);
+  if (
+    invocation.head === 'read' ||
+    invocation.head === 'mapfile' ||
+    invocation.head === 'readarray'
+  ) {
+    return arrayOrReadTargets(invocation);
   }
 
   if (invocation.head !== 'printf') {

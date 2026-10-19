@@ -8,7 +8,8 @@ import type { SafePathsConfig } from '../../src/lib/config';
 import { bashScopedRm } from '../../src/rules/bash-scoped-rm';
 
 const defaultSafePathsConfig: SafePathsConfig = {};
-const repo = '/tripwire-fixture/repo';
+// A real checkout supplies the project marker the cwd rule requires.
+const repo = path.resolve(import.meta.dir, '../..');
 const home = homedir();
 
 const rm = (command: string, cwd: string | null = repo): string =>
@@ -68,7 +69,8 @@ bunTest.test('home and shallow-cwd rules hold for a synthetic home', () => {
   bunTest.expect(scoped(`${fakeHome}/Documents/node_modules`, fakeHome)).toBe(false);
   bunTest.expect(scoped('/usr/build', '/')).toBe(false);
   bunTest.expect(scoped('/usr/local/build', '/usr')).toBe(false);
-  bunTest.expect(scoped('/usr/local/build', '/usr/local')).toBe(true);
+  // Depth alone is not a project: system roots never are, whatever sits below them.
+  bunTest.expect(scoped('/usr/local/build', '/usr/local')).toBe(false);
 });
 
 bunTest.test('a symlink under a scope name still resolves to its real target', () => {

@@ -1,5 +1,6 @@
 import type { AssignmentPrefix } from 'unbash';
 
+import { newTrustedTemp, type TempKind } from './temp-taint';
 import type { ShellInvocation, ShellProgram, ShellWord, SourceRange } from './types';
 import {
   SEGMENT_PLACEHOLDER,
@@ -13,7 +14,7 @@ import {
 interface AssignmentEffect {
   readonly binding: ShellWord;
   readonly name: string;
-  readonly trustedTemp: boolean;
+  readonly trustedTemp: TempKind | null;
 }
 
 const rangeOf = (node: { readonly pos: number; readonly end: number }): SourceRange => ({
@@ -51,14 +52,22 @@ const globSegmentTemplate = (word: ShellWord | undefined): string | null => {
   return !/[*?[]/u.test(directory) && guessed !== segment ? `${directory}${guessed}` : null;
 };
 
+const forgetsEveryVariable = (invocation: ShellInvocation): boolean =>
+  ['let', 'source', '.', 'trap', 'eval'].includes(invocation.head) ||
+  (['declare', 'typeset', 'local', 'export', 'readonly'].includes(invocation.head) &&
+    invocation.flags.some((flag) => /^-[A-Za-z]*n/u.test(flag)));
+
 const applyAssignment = (effect: AssignmentEffect, environment: Environment): void => {
   environment.temps.delete(effect.name);
   environment.bindings.delete(effect.name);
 
-  if (effect.trustedTemp) {
-    environment.temps.set(effect.name, { variable: effect.name });
-  } else {
+  if (effect.trustedTemp === null) {
     environment.bindings.set(effect.name, effect.binding);
+  } else {
+    environment.temps.set(
+      effect.name,
+      newTrustedTemp(effect.name, effect.trustedTemp, environment.taint),
+    );
   }
 };
 
@@ -138,6 +147,7 @@ export {
   applyAssignment,
   basename,
   forgetPositionalsAfterShift,
+  forgetsEveryVariable,
   globSegmentTemplate,
   hasAllowBypass,
   isExactAssignmentBinding,
