@@ -32,6 +32,23 @@ const ENVIRONMENT_WRAPPERS = new Set([
   'watch',
 ]);
 
+// Programs that load variables from a file or a secret store before the next command runs. What
+// they export cannot be read here, and it may include one of the variables above.
+const ENVIRONMENT_LOADERS = new Set([
+  'source',
+  '.',
+  'eval',
+  'dotenvx',
+  'dotenv',
+  'direnv',
+  'op',
+  'doppler',
+  'infisical',
+  'aws-vault',
+]);
+
+const ENV_FILE_VARIABLE = /(?:^|_)ENV_FILE$|^DOTENV/u;
+
 const mentionsAssignment = (word: ShellWord): boolean =>
   ASSIGNMENT.test(word.value) || ASSIGNMENT.test(word.source);
 
@@ -46,7 +63,15 @@ const basename = (head: string): string => head.slice(head.lastIndexOf('/') + 1)
  */
 const setsTemporaryDirectory = (program: ShellProgram, source: string): boolean => {
   if (
-    program.environmentAssignments?.some((name) => TEMP_DIRECTORY_VARIABLES.includes(name)) === true
+    program.environmentAssignments?.some(
+      (name) => TEMP_DIRECTORY_VARIABLES.includes(name) || ENV_FILE_VARIABLE.test(name),
+    ) === true
+  ) {
+    return true;
+  }
+
+  if (
+    program.invocations.some((invocation) => ENVIRONMENT_LOADERS.has(basename(invocation.head)))
   ) {
     return true;
   }

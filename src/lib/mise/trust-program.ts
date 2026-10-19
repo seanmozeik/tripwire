@@ -1,5 +1,6 @@
 import type { ShellInvocation, ShellProgram } from '../bash';
 import { interpreterInput } from '../code/carriers';
+import { commandName } from '../code/interpreter/names';
 import {
   HARMLESS_COMMANDS,
   programWritesByRedirect,
@@ -8,12 +9,12 @@ import {
 } from './earlier-commands';
 
 const isTrust = (invocation: ShellInvocation): boolean =>
-  invocation.head === 'mise' && invocation.words[1]?.value === 'trust';
+  commandName(invocation.head) === 'mise' && invocation.words[1]?.value === 'trust';
 
 const MISE_STATE_VARIABLE = /^(?:MISE_|__MISE|XDG_|HOME$)/u;
 
 const earlierCommandCannotWrite = (command: ShellInvocation): boolean => {
-  if (command.head === 'mise') {
+  if (commandName(command.head) === 'mise') {
     return READ_ONLY_MISE_SUBCOMMANDS.has(command.words[1]?.value ?? '');
   }
 

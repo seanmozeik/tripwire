@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import path from 'node:path';
 
 import type { ReviewedModule } from '../lib/config';
 
@@ -14,6 +15,22 @@ const isSymlink = (file: string): boolean => lstatSync(file).isSymbolicLink();
 
 const sha256Of = (file: string): string =>
   createHash('sha256').update(readFileSync(file)).digest('hex');
+
+// The system keeps these top-level names as links into /private.
+const SYSTEM_LINKS = new Set(['/tmp', '/var', '/etc']);
+
+// A linked directory in front of the module lets one `ln -sfn` swap the reviewed file for another.
+const linkedParent = (target: string): string | null => {
+  for (let current = path.dirname(path.resolve(target)); ; current = path.dirname(current)) {
+    if (current === path.dirname(current)) {
+      return null;
+    }
+
+    if (!SYSTEM_LINKS.has(current) && lstatSync(current).isSymbolicLink()) {
+      return current;
+    }
+  }
+};
 
 interface Match {
   readonly pinned: string | null;
@@ -50,6 +67,12 @@ const reviewedModuleVerdict = (
   try {
     if (isSymlink(target)) {
       return denyModule('Local module imports must not be symbolic links.');
+    }
+
+    const linked = linkedParent(target);
+
+    if (linked !== null) {
+      return denyModule(`Local module imports must not sit under a symbolic link (${linked}).`);
     }
 
     const resolved = realpathSync(target);
