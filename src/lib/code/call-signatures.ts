@@ -1,12 +1,27 @@
 import { bindArguments, type CallArguments, type CallSignature } from './arguments';
-import { validateCodec } from './codecs';
-import { requireData } from './data';
+import { isPureCall } from './builtins';
+import { validateCodec, validateErrorHandler } from './codecs';
+import { pureDataCalls, requireData } from './data';
 import { pythonSignatures } from './python-library';
+import { failInspection } from './syntax';
 import type { Value } from './types';
 import { archiveSignatures, zipSignatures } from './zipfile';
 
 const inert = (value: Value): void => {
   requireData([value]);
+};
+
+// Standard streams and null devices only. A file handle or descriptor would add an
+// uninspected write destination, so it needs its own inspected open().
+const stream = (allowed: readonly string[]) => (value: Value) => {
+  if (value.kind !== 'symbol' || !allowed.includes(value.name)) {
+    failInspection('Subprocess stream redirection needs a standard pipe constant.');
+  }
+};
+
+const processStreams = {
+  stdout: stream(['subprocess.PIPE', 'subprocess.DEVNULL']),
+  stderr: stream(['subprocess.PIPE', 'subprocess.DEVNULL', 'subprocess.STDOUT']),
 };
 
 const signatures: Readonly<Record<string, CallSignature>> = {
@@ -26,7 +41,7 @@ const signatures: Readonly<Record<string, CallSignature>> = {
   },
   'subprocess.check_output': {
     parameters: ['args'],
-    options: { text: inert, encoding: validateCodec, timeout: inert },
+    options: { text: inert, encoding: validateCodec, timeout: inert, ...processStreams },
   },
   'subprocess.run': {
     parameters: ['args'],
@@ -36,8 +51,11 @@ const signatures: Readonly<Record<string, CallSignature>> = {
       capture_output: inert,
       check: inert,
       timeout: inert,
+      ...processStreams,
     },
   },
+  'subprocess.call': { parameters: ['args'], options: { timeout: inert, ...processStreams } },
+  'subprocess.check_call': { parameters: ['args'], options: { timeout: inert, ...processStreams } },
   sorted: { parameters: ['iterable'], options: { reverse: inert } },
 };
 
@@ -52,7 +70,14 @@ const pathSignatures: Readonly<Record<string, CallSignature>> = {
 
 const signatureFor = (fn: Value): CallSignature | undefined => {
   if (fn.kind === 'symbol') {
-    return Object.hasOwn(signatures, fn.name) ? signatures[fn.name] : undefined;
+    if (Object.hasOwn(signatures, fn.name)) {
+      return signatures[fn.name];
+    }
+
+    // Pure calls take inert keyword data, such as dict(a=1) or random.sample(k=2).
+    return isPureCall(fn.name) || pureDataCalls.has(fn.name)
+      ? { parameters: [], anyOption: inert }
+      : undefined;
   }
 
   if (fn.kind !== 'method') {
@@ -65,6 +90,10 @@ const signatureFor = (fn: Value): CallSignature | undefined => {
     fn.name === 'isoformat'
   ) {
     return { parameters: [], options: { timespec: inert, sep: inert } };
+  }
+
+  if (fn.receiver.kind === 'archive' && fn.receiver.format === 'tar') {
+    return undefined;
   }
 
   if (fn.receiver.kind === 'archive') {
@@ -80,28 +109,7 @@ const signatureFor = (fn: Value): CallSignature | undefined => {
   }
 
   if (['string', 'text'].includes(fn.receiver.kind) && ['decode', 'encode'].includes(fn.name)) {
-    return {
-      parameters: ['encoding'],
-      options: {
-        errors: (value) => {
-          if (
-            value.kind !== 'string' ||
-            ![
-              'strict',
-              'ignore',
-              'replace',
-              'backslashreplace',
-              'surrogateescape',
-              'surrogatepass',
-              'xmlcharrefreplace',
-              'namereplace',
-            ].includes(value.value)
-          ) {
-            throw new Error('Uninspected codec error handler.');
-          }
-        },
-      },
-    };
+    return { parameters: ['encoding'], options: { errors: validateErrorHandler } };
   }
 
   return undefined;

@@ -194,7 +194,7 @@ const pythonLiteralCallback = (
     return data;
   }
 
-  if (name === 'sorted' && input.keywords.has('key')) {
+  if (['sorted', 'min', 'max'].includes(name) && input.keywords.has('key')) {
     const callback = input.keywords.get('key');
     requireData(args);
 
@@ -232,6 +232,17 @@ const namedCallback = (name: string, input: CallArguments, invoke: Invoke): Valu
 
   if (literal !== null) {
     return literal;
+  }
+
+  if (name === 'collections.defaultdict') {
+    const [factory, ...initial] = args;
+
+    // A closure factory runs like any other callback, so its effects are inspected here.
+    if (factory?.kind === 'closure' && input.keywords.size === 0 && initial.length <= 1) {
+      requireData([...initial, invoke(factory, [])]);
+
+      return data;
+    }
   }
 
   if (name === 'functools.reduce' || name === 'Array.from') {

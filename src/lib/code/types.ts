@@ -93,7 +93,7 @@ type Value =
   | { readonly kind: 'number'; readonly value: number }
   | { readonly kind: 'symbol'; readonly name: string }
   | { readonly kind: 'path' | 'file'; readonly path: string }
-  | { readonly kind: 'archive'; readonly path: string }
+  | { readonly kind: 'archive'; readonly path: string; readonly format?: 'tar' }
   | { readonly kind: 'method'; readonly receiver: Value; readonly name: string }
   | { readonly kind: 'list'; opaque?: boolean; readonly items: readonly Value[] }
   | { readonly kind: 'sequence'; readonly item: Value }

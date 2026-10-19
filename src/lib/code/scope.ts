@@ -14,6 +14,11 @@ class Scope extends Map<string, Value> {
     return super.get(name) ?? this.parent?.get(name);
   }
 
+  /** The binding held by this scope itself, ignoring parents. */
+  own(name: string): Value | undefined {
+    return super.get(name);
+  }
+
   assign(name: string, value: Value): void {
     if (super.has(name) || this.parent?.get(name) === undefined) {
       this.set(name, value);

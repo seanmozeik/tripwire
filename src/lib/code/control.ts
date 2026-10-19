@@ -114,6 +114,53 @@ const bindTarget = (target: SyntaxNode, value: Value, context: ControlContext): 
   }
 };
 
+const TUPLE_TARGETS = new Set(['TupleExpression', 'ParenthesizedExpression', 'ArrayExpression']);
+
+const checkTargets = (targets: readonly SyntaxNode[]): void => {
+  if (targets.length === 0) {
+    return failInspection('Only simple iteration bindings are inspected.');
+  }
+
+  for (const target of targets) {
+    if (TUPLE_TARGETS.has(target.name)) {
+      checkTargets(
+        children(target).filter((part) => !['(', ')', '[', ']', ','].includes(part.name)),
+      );
+    } else if (!['VariableName', 'VariableDefinition', 'ArrayPattern'].includes(target.name)) {
+      return failInspection('Only simple iteration bindings are inspected.');
+    }
+  }
+};
+
+// Python allows several comma-separated targets and nested tuple targets, such as
+// "for i, (a, b) in ...". Each position reads the matching literal item, else inert data.
+const bindTargets = (
+  targets: readonly SyntaxNode[],
+  value: Value,
+  context: ControlContext,
+): void => {
+  const [only] = targets;
+
+  if (targets.length === 1 && only !== undefined && !TUPLE_TARGETS.has(only.name)) {
+    bindTarget(only, value, context);
+
+    return;
+  }
+
+  const items =
+    targets.length === 1 && only !== undefined
+      ? children(only).filter((part) => !['(', ')', '[', ']', ','].includes(part.name))
+      : targets;
+
+  for (const [index, target] of items.entries()) {
+    bindTargets(
+      [target],
+      value.kind === 'list' && value.opaque !== true ? (value.items[index] ?? data) : data,
+      context,
+    );
+  }
+};
+
 const containerMutated = (value: Extract<Value, { kind: 'list' }>): boolean =>
   value.opaque === true;
 
@@ -132,6 +179,10 @@ const iterationValues = (iterable: Value): readonly Value[] => {
     return [iterable.item];
   }
 
+  if (iterable.kind === 'builtin' && iterable.name === 'xml-element') {
+    return [iterable];
+  }
+
   if (
     ['data', 'text', 'string', 'list', 'object', 'file', 'builtin'].includes(iterable.kind) ||
     (iterable.kind === 'symbol' && iterable.name === 'sys.stdin')
@@ -143,17 +194,15 @@ const iterationValues = (iterable: Value): readonly Value[] => {
 };
 
 const iterate = (
-  target: SyntaxNode | undefined,
+  targets: readonly SyntaxNode[],
   input: SyntaxNode | undefined,
   context: ControlContext,
   visit: () => void,
   body?: SyntaxNode,
 ): void => {
-  if (
-    target === undefined ||
-    !['VariableName', 'VariableDefinition', 'ArrayPattern'].includes(target.name) ||
-    input === undefined
-  ) {
+  checkTargets(targets);
+
+  if (input === undefined) {
     return failInspection('Only simple iteration bindings are inspected.');
   }
 
@@ -174,7 +223,7 @@ const iterate = (
 
   // Empty bodies are also checked; unreachable syntax cannot hide operations.
   for (const value of values.length === 0 ? [unknown] : values) {
-    bindTarget(target, value, context);
+    bindTargets(targets, value, context);
 
     if (iterable.kind === 'list' && !repeated) {
       visit();
@@ -211,7 +260,7 @@ const inspectLoop = (node: SyntaxNode, context: ControlContext): void => {
     }
 
     iterate(
-      target,
+      target === undefined ? [] : [target],
       input,
       context,
       () => {
@@ -231,102 +280,16 @@ const inspectLoop = (node: SyntaxNode, context: ControlContext): void => {
   }
 
   iterate(
-    parts[index - 1],
+    parts.slice(1, index).filter((part) => part.name !== ','),
     parts[index + 1],
     context,
     () => {
-      const targets = parts.slice(1, index).filter((part) => part.name === 'VariableName');
-
-      if (targets.length > 1) {
-        const last = targets.at(-1);
-        const row = last === undefined ? data : context.bindings.get(context.text(last));
-
-        for (const [position, target] of targets.entries()) {
-          context.bindings.set(
-            context.text(target),
-            row?.kind === 'list' && row.opaque !== true ? (row.items[position] ?? data) : data,
-          );
-        }
-      }
-
       context.statement(body);
     },
     body,
   );
 };
 
-const inspectComprehension = (parts: readonly SyntaxNode[], context: ControlContext): Value => {
-  const index = parts.findIndex((part) => part.name === 'for');
-  const expression = parts[index - 1];
-
-  if (
-    index !== 1 ||
-    expression === undefined ||
-    parts[index + 2]?.name !== 'in' ||
-    ![5, 7].includes(parts.length)
-  ) {
-    return failInspection('Only single-generator comprehensions are inspected.');
-  }
-
-  const before = context.snapshot();
-  iterate(
-    parts[index + 1],
-    parts[index + 3],
-    context,
-    () => {
-      if (parts.length === 7) {
-        const [, candidate] = parts.slice(5);
-        const condition = candidate ?? failInspection('Missing comprehension filter.');
-
-        if (parts[5]?.name !== 'if') {
-          failInspection('Unsupported comprehension filter.');
-        }
-
-        requireData([context.evaluate(condition)]);
-        const [left, operator, right] = children(condition);
-        const target = parts[index + 1];
-
-        if (
-          condition.name === 'BinaryExpression' &&
-          left?.name === 'VariableName' &&
-          operator !== undefined &&
-          context.text(operator) === 'in' &&
-          right !== undefined &&
-          target !== undefined &&
-          context.text(left) === context.text(target)
-        ) {
-          const allowed = context.evaluate(right);
-
-          if (
-            allowed.kind === 'list' &&
-            allowed.items.length > 0 &&
-            allowed.items.length <= 128 &&
-            allowed.items.every((value) => value.kind === 'string')
-          ) {
-            const name = context.text(target);
-            const previous = context.bindings.get(name) ?? unknown;
-
-            for (const value of allowed.items) {
-              context.bindings.set(name, value);
-              requireData([context.evaluate(expression)]);
-            }
-
-            context.bindings.set(name, previous);
-
-            return;
-          }
-        }
-      }
-
-      requireData([context.evaluate(expression)]);
-    },
-    expression.parent ?? expression,
-  );
-  context.restore(before);
-
-  return data;
-};
-
-export { forgetLoopWrites, inspectBranches, inspectComprehension, inspectLoop };
+export { forgetLoopWrites, inspectBranches, inspectLoop, iterate };
 
 export type { ControlContext, EvaluationSnapshot };

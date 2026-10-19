@@ -1,4 +1,4 @@
-import { validateCodec } from './codecs';
+import { validateCodec, validateErrorHandler } from './codecs';
 import { failInspection } from './syntax';
 import type { CodeLanguage, Value } from './types';
 
@@ -95,12 +95,18 @@ const textMethod = (
     }
 
     if (name === 'decode' || name === 'encode') {
-      if (args.length > 1) {
-        return failInspection('Text conversion accepts only a standard encoding.');
+      if (args.length > 2) {
+        return failInspection(
+          'Text conversion accepts only a standard encoding and error handler.',
+        );
       }
 
       if (args[0] !== undefined) {
         validateCodec(args[0]);
+      }
+
+      if (args[1] !== undefined) {
+        validateErrorHandler(args[1]);
       }
 
       return text;
@@ -127,6 +133,16 @@ const textMethod = (
         'toFixed',
         'toPrecision',
         'toString',
+        'format',
+        'zfill',
+        'ljust',
+        'rjust',
+        'center',
+        'title',
+        'capitalize',
+        'swapcase',
+        'casefold',
+        'expandtabs',
       ].includes(name)
     ) {
       return text;
@@ -147,6 +163,15 @@ const textMethod = (
         'partition',
         'rpartition',
         'finditer',
+        'rsplit',
+        'isdigit',
+        'isalpha',
+        'isalnum',
+        'isspace',
+        'islower',
+        'isupper',
+        'isnumeric',
+        'isdecimal',
         'start',
         'end',
         'span',
@@ -253,12 +278,29 @@ const regexSubstitution = (args: readonly Value[]): Value => {
   return text;
 };
 
+const pureDataCalls: ReadonlySet<string> = new Set([
+  'len',
+  'int',
+  'float',
+  'abs',
+  'round',
+  'sum',
+  'sorted',
+  'list',
+  'bool',
+  'min',
+  'max',
+  'any',
+  'all',
+  'str',
+]);
+
 const dataCall = (name: string, args: readonly Value[]): Value | null => {
   if (name === 're.sub') {
     return regexSubstitution(args);
   }
 
-  if (name === 'json.load') {
+  if (name === 'json.load' || name === 'tomllib.load') {
     return jsonLoad(args);
   }
 
@@ -272,23 +314,7 @@ const dataCall = (name: string, args: readonly Value[]): Value | null => {
     return ['json.loads', 'JSON.parse'].includes(name) ? data : text;
   }
 
-  if (
-    [
-      'len',
-      'int',
-      'float',
-      'abs',
-      'round',
-      'sum',
-      'sorted',
-      'list',
-      'bool',
-      'min',
-      'max',
-      'any',
-      'all',
-    ].includes(name)
-  ) {
+  if (pureDataCalls.has(name)) {
     requireData(args);
 
     return data;
@@ -322,4 +348,4 @@ const dataCall = (name: string, args: readonly Value[]): Value | null => {
   return null;
 };
 
-export { data, dataCall, dataMethod, isData, requireData, text };
+export { data, dataCall, dataMethod, isData, pureDataCalls, requireData, text };

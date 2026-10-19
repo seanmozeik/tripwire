@@ -5,14 +5,14 @@ import type { SyntaxNode } from '@lezer/common';
 
 import { callArguments, type CallArguments } from './arguments';
 import { bindPattern } from './bindings';
-import { builtinExceptions, isBuiltinException } from './builtins';
+import { builtinExceptions, isBuiltinException, TEMP_DIRECTORY } from './builtins';
 import { resolveCall } from './calls';
 import { defineClass, invokeContract } from './class-contracts';
+import { inspectComprehension } from './comprehensions';
 import { objectValue, dictionaryValue, formatValue } from './containers';
 import {
   forgetLoopWrites,
   inspectBranches,
-  inspectComprehension,
   inspectLoop,
   type ControlContext,
   type EvaluationSnapshot,
@@ -20,6 +20,7 @@ import {
 import { data, isData, requireData, text as unknownText } from './data';
 import { javascriptImport, pythonImport } from './imports';
 import { indexedValue, namedMember } from './members';
+import { recursionKey } from './recursion';
 import { Scopes, Scope } from './scope';
 import { CodeInspectionError, children, failInspection, parseCode, stringLiteral } from './syntax';
 import { syntaxHandlers } from './syntax-handlers';
@@ -47,6 +48,11 @@ const literalValue = (source: string, language: CodeLanguage): Value => {
     : textValue(stringLiteral(source, language));
 };
 
+const isEnvironmentMembership = (container: Value, operator: string): boolean =>
+  container.kind === 'symbol' &&
+  container.name === 'os.environ' &&
+  ['in', 'not'].includes(operator);
+
 class CodeAnalyzer {
   readonly operations: CodeOperation[] = [];
   #bindings: Scope;
@@ -60,6 +66,9 @@ class CodeAnalyzer {
   #evaluatedBytes = 0;
   #steps = 0;
   #nonlocals = new Set<string>();
+  #globals = new Set<string>();
+  readonly #module: Scope;
+  readonly #active = new Set<string>();
   readonly #argv: Value;
   #cwd: string | null;
   #started: ReturnType<typeof cpuUsage> = cpuUsage();
@@ -77,6 +86,7 @@ class CodeAnalyzer {
     this.#source = source;
     this.#language = language;
     this.#bindings = this.#scopes.create(undefined, initialBindings(language));
+    this.#module = this.#bindings;
 
     if (language === 'python') {
       for (const name of builtinExceptions) {
@@ -205,6 +215,12 @@ class CodeAnalyzer {
       },
     ],
     [
+      ['DecoratedStatement'],
+      (_node, parts) => {
+        this.#decorated(parts);
+      },
+    ],
+    [
       ['ReturnStatement'],
       (_node, parts) => {
         const value = parts.find((part) => part.name !== 'return');
@@ -250,8 +266,8 @@ class CodeAnalyzer {
     ],
     [
       ['ScopeStatement'],
-      (_node, parts) => {
-        this.#declareNonlocals(parts);
+      (node, parts) => {
+        this.#declareNonlocals(node, parts);
       },
     ],
     [
@@ -267,6 +283,52 @@ class CodeAnalyzer {
       },
     ],
   ]);
+
+  // Only the functools caches decorate a plain function. They return the same
+  // function body, so inspecting the definition covers every cached call.
+  #decorated(parts: readonly SyntaxNode[]): void {
+    const definition = parts.at(-1);
+
+    if (definition?.name !== 'FunctionDefinition') {
+      return failInspection('Only decorated functions are inspected.');
+    }
+
+    for (const decorator of parts.slice(0, -1)) {
+      this.#decorator(decorator);
+    }
+
+    this.#statement(definition);
+  }
+
+  #decorator(node: SyntaxNode): void {
+    const parts = children(node).filter((part) => !IGNORE.has(part.name) && part.name !== 'At');
+    const names = parts.filter((part) => part.name === 'VariableName');
+    const options = parts.find((part) => part.name === 'ArgList');
+    const [first, ...rest] = names;
+    let target = first === undefined ? undefined : this.#bindings.get(this.#text(first));
+
+    for (const member of rest) {
+      target =
+        target === undefined ? undefined : namedMember(target, this.#text(member), this.#language);
+    }
+
+    const allowed =
+      options === undefined ? ['functools.cache', 'functools.lru_cache'] : ['functools.lru_cache'];
+
+    if (target?.kind !== 'symbol' || !allowed.includes(target.name)) {
+      return failInspection('Decorators other than functools caches are not inspected.');
+    }
+
+    if (options !== undefined) {
+      const given = callArguments(
+        children(options).filter((part) => !['(', ')', ','].includes(part.name)),
+        (part) => this.#eval(part),
+        this.#source,
+      );
+
+      requireData([...given.positional, ...given.keywords.values()]);
+    }
+  }
 
   #block(node: SyntaxNode, parts: readonly SyntaxNode[]): void {
     const outer = this.#bindings;
@@ -290,19 +352,118 @@ class CodeAnalyzer {
     }
   }
 
-  #declareNonlocals(parts: readonly SyntaxNode[]): void {
-    if (parts[0]?.name !== 'nonlocal') {
-      return failInspection('Global rebinding requires inspection.');
+  #declareNonlocals(node: SyntaxNode, parts: readonly SyntaxNode[]): void {
+    const names = parts.filter((candidate) => candidate.name === 'VariableName');
+
+    if (parts[0]?.name === 'global') {
+      this.#declareGlobals(node, names);
+
+      return;
     }
 
-    for (const part of parts.filter((candidate) => candidate.name === 'VariableName')) {
+    if (parts[0]?.name !== 'nonlocal') {
+      return failInspection('Unsupported scope declaration.');
+    }
+
+    for (const part of names) {
       const name = this.#text(part);
 
       if (this.#bindings.parent?.get(name) === undefined) {
         return failInspection('Unbound nonlocal.');
       }
 
+      if (this.#globals.has(name)) {
+        return failInspection('A name cannot be both global and nonlocal.');
+      }
+
       this.#nonlocals.add(name);
+    }
+  }
+
+  // A global declaration sends plain assignments in this function to the module
+  // scope, which the analyzer models like any other binding. Binding forms that
+  // would still create a local shadow (loop targets, "with ... as", imports,
+  // definitions, handlers) fail closed instead of leaving a stale module value.
+  #declareGlobals(node: SyntaxNode, names: readonly SyntaxNode[]): void {
+    const declared = new Set(names.map((part) => this.#text(part)));
+
+    if (declared.size === 0) {
+      return failInspection('Empty global declaration.');
+    }
+
+    let owner = node.parent;
+
+    while (owner !== null && owner.name !== 'FunctionDefinition') {
+      owner = owner.parent;
+    }
+
+    if (owner !== null && this.#bindsOtherwise(owner, declared)) {
+      return failInspection('Global rebinding through this statement requires inspection.');
+    }
+
+    for (const name of declared) {
+      if (this.#nonlocals.has(name)) {
+        return failInspection('A name cannot be both global and nonlocal.');
+      }
+
+      this.#globals.add(name);
+    }
+  }
+
+  // True when this statement itself binds a declared name by a form other than plain assignment.
+  #bindsHere(node: SyntaxNode, names: ReadonlySet<string>): boolean {
+    const parts = children(node);
+
+    const binds = (part: SyntaxNode | undefined): boolean =>
+      part?.name === 'VariableName' && names.has(this.#text(part));
+
+    if (node.name === 'ForStatement') {
+      const end = parts.findIndex((part) => part.name === 'in');
+
+      return parts.slice(0, end).some((part) => this.#hasName(part, names));
+    }
+
+    if (['WithStatement', 'TryStatement'].includes(node.name)) {
+      return parts.some((part, index) => part.name === 'as' && binds(parts[index + 1]));
+    }
+
+    if (node.name === 'ImportStatement') {
+      return parts.some((part) => this.#hasName(part, names));
+    }
+
+    return ['FunctionDefinition', 'ClassDefinition'].includes(node.name)
+      ? binds(parts.find((part) => part.name === 'VariableName'))
+      : false;
+  }
+
+  #bindsOtherwise(node: SyntaxNode, names: ReadonlySet<string>): boolean {
+    if (this.#bindsHere(node, names)) {
+      return true;
+    }
+
+    // Nested definitions and lambdas run later with their own declarations.
+    return children(node).some((part) =>
+      ['FunctionDefinition', 'ClassDefinition', 'LambdaExpression'].includes(part.name)
+        ? this.#bindsHere(part, names)
+        : this.#bindsOtherwise(part, names),
+    );
+  }
+
+  #hasName(node: SyntaxNode, names: ReadonlySet<string>): boolean {
+    return (
+      (node.name === 'VariableName' && names.has(this.#text(node))) ||
+      children(node).some((part) => this.#hasName(part, names))
+    );
+  }
+
+  // Python names bind in the function scope unless declared nonlocal or global.
+  #bindName(name: string, value: Value): void {
+    if (this.#globals.has(name)) {
+      this.#module.set(name, value);
+    } else if (this.#nonlocals.has(name)) {
+      this.#bindings.parent?.assign(name, value);
+    } else {
+      this.#bindings.set(name, value);
     }
   }
 
@@ -373,13 +534,7 @@ class CodeAnalyzer {
       }
 
       for (const [index, target] of targets.entries()) {
-        const name = this.#text(target);
-
-        if (this.#nonlocals.has(name)) {
-          this.#bindings.parent?.assign(name, items[index] ?? data);
-        } else {
-          this.#bindings.set(name, items[index] ?? data);
-        }
+        this.#bindName(this.#text(target), items[index] ?? data);
       }
 
       return true;
@@ -397,7 +552,10 @@ class CodeAnalyzer {
 
     const container = this.#eval(receiver);
 
-    if (container.kind === 'environment') {
+    if (
+      container.kind === 'environment' ||
+      (container.kind === 'symbol' && container.name === 'os.environ')
+    ) {
       return failInspection('Runtime environment mutation can change interpreter startup.');
     }
 
@@ -490,11 +648,7 @@ class CodeAnalyzer {
       this.#language === 'python' ||
       parts.some((part) => ['const', 'let', 'var'].includes(part.name))
     ) {
-      if (this.#nonlocals.has(this.#text(target))) {
-        this.#bindings.parent?.assign(this.#text(target), value);
-      } else {
-        this.#bindings.set(this.#text(target), value);
-      }
+      this.#bindName(this.#text(target), value);
     } else {
       this.#bindings.assign(this.#text(target), value);
     }
@@ -514,6 +668,14 @@ class CodeAnalyzer {
     }
 
     const value = this.#eval(expression);
+
+    if (value.kind === 'builtin' && value.name === 'temp-directory') {
+      // The context manager binds the directory name, not the directory object.
+      this.#bindings.set(this.#text(target), { kind: 'string', value: TEMP_DIRECTORY });
+      this.#statement(body);
+
+      return;
+    }
 
     if (value.kind !== 'file' && value.kind !== 'archive') {
       return failInspection('Context manager callbacks require review.');
@@ -697,16 +859,11 @@ class CodeAnalyzer {
         'SetComprehensionExpression',
         'ComprehensionExpression',
         'DictionaryComprehensionExpression',
+        'ArrayComprehensionExpression',
       ],
       (node) => {
-        return this.#comprehension(node);
-      },
-    ],
-    [
-      ['ArrayComprehensionExpression'],
-      (node) => {
         return inspectComprehension(
-          children(node).filter((part) => !['[', ']'].includes(part.name)),
+          children(node).filter((part) => !['{', '}', '(', ')', '[', ']'].includes(part.name)),
           this.#control(),
         );
       },
@@ -739,6 +896,12 @@ class CodeAnalyzer {
       ['String'],
       (node) => {
         return literalValue(this.#text(node), this.#language);
+      },
+    ],
+    [
+      ['ContinuedString'],
+      (node) => {
+        return this.#continuedString(node);
       },
     ],
     [
@@ -883,6 +1046,22 @@ class CodeAnalyzer {
     }
   }
 
+  // Adjacent literals concatenate at compile time. Resolved literals stay resolved;
+  // any f-string or unknown piece makes the whole value unknown text.
+  #continuedString(node: SyntaxNode): Value {
+    const pieces = children(node)
+      .filter((part) => !IGNORE.has(part.name))
+      .map((part) => this.#eval(part));
+
+    if (pieces.every((piece) => piece.kind === 'string')) {
+      return textValue(pieces.map((piece) => valueString(piece)).join(''));
+    }
+
+    requireData(pieces);
+
+    return unknownText;
+  }
+
   #wrappedExpression(node: SyntaxNode): Value {
     const expression = children(node).find((part) => !['(', ')', 'await'].includes(part.name));
 
@@ -939,6 +1118,13 @@ class CodeAnalyzer {
 
     if (before !== null) {
       this.#join([before, this.#snapshot()]);
+    }
+
+    // Membership tests read only whether a name is set, never its value.
+    if (isEnvironmentMembership(b, operator)) {
+      requireData([a]);
+
+      return data;
     }
 
     if (a.kind === 'string' && b.kind === 'string' && operator === '+') {
@@ -1157,9 +1343,16 @@ class CodeAnalyzer {
     args: CallArguments,
     repeated = this.#iterations > 0,
   ): Value {
+    const key = recursionKey(fn.body, fn.scope, args, this.#cwd);
+
+    if (this.#language === 'python' && this.#active.has(key)) {
+      // Identical arguments and state repeat an active call that is already inspected.
+      return data;
+    }
+
     this.#depth += 1;
 
-    if (this.#depth > 16) {
+    if (this.#depth > (this.#language === 'python' ? 32 : 16)) {
       return failInspection('Function recursion exceeds the inspection depth.');
     }
 
@@ -1174,6 +1367,9 @@ class CodeAnalyzer {
     const returns = this.#returns;
     const nonlocals = this.#nonlocals;
     this.#nonlocals = new Set();
+    const globals = this.#globals;
+    this.#globals = new Set();
+    this.#active.add(key);
     const returnStates = this.#returnStates;
     this.#bindings = this.#scopes.create(fn.scope);
     this.#returns = [];
@@ -1210,6 +1406,8 @@ class CodeAnalyzer {
       this.#bindings = outer;
       this.#returns = returns;
       this.#nonlocals = nonlocals;
+      this.#globals = globals;
+      this.#active.delete(key);
       this.#returnStates = returnStates;
       this.#depth -= 1;
     }
@@ -1272,81 +1470,6 @@ class CodeAnalyzer {
     }
 
     this.#join(states);
-  }
-
-  #comprehensionItem(
-    parts: readonly SyntaxNode[],
-    forIndex: number,
-    inIndex: number,
-    item: Value,
-  ): void {
-    const targets = parts.slice(forIndex + 1, inIndex).filter((part) => part.name !== ',');
-
-    for (const [index, target] of targets.entries()) {
-      if (target.name !== 'VariableName') {
-        return failInspection('Unsupported comprehension binding.');
-      }
-
-      let value = item;
-
-      if (targets.length !== 1) {
-        value = item.kind === 'list' ? (item.items[index] ?? data) : data;
-      }
-
-      this.#bindings.set(this.#text(target), value);
-    }
-
-    for (const part of [...parts.slice(0, forIndex), ...parts.slice(inIndex + 2)].filter(
-      (candidate) => ![':', 'if'].includes(candidate.name),
-    )) {
-      requireData([this.#eval(part)]);
-    }
-  }
-
-  #comprehension(node: SyntaxNode): Value {
-    const parts = children(node).filter(
-      (part) => !['{', '}', '(', ')', '[', ']'].includes(part.name),
-    );
-
-    const forIndex = parts.findIndex((part) => part.name === 'for');
-    const inIndex = parts.findIndex((part) => part.name === 'in');
-    const input = parts[inIndex + 1];
-
-    if (forIndex < 1 || inIndex < forIndex || input === undefined) {
-      return failInspection('Unsupported comprehension.');
-    }
-
-    const iterable = this.#eval(input);
-    requireData([iterable]);
-    const values = iterable.kind === 'list' && iterable.opaque !== true ? iterable.items : [data];
-
-    if (values.length > 128) {
-      return failInspection('Comprehension exceeds the bounded iteration limit.');
-    }
-
-    const before = this.#bindings;
-    this.#bindings = this.#scopes.create(before);
-
-    try {
-      const visit = (): Value => {
-        for (const item of values.length === 0 ? [data] : values) {
-          this.#comprehensionItem(parts, forIndex, inIndex, item);
-
-          if (iterable.kind === 'list' && iterable.opaque === true) {
-            return failInspection('Mutation changes comprehension iteration bounds.');
-          }
-        }
-
-        return data;
-      };
-
-      return iterable.kind === 'list' && iterable.opaque !== true
-        ? visit()
-        : this.#repeat(node, visit);
-    } finally {
-      this.#scopes.release(this.#bindings);
-      this.#bindings = before;
-    }
   }
 
   #resolve(fn: Value, args: CallArguments, range: { start: number; end: number }): Value {

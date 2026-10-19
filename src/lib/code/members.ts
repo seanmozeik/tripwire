@@ -1,12 +1,24 @@
 import path from 'node:path';
 
-import { builtinProperty, dataProperties } from './builtins';
+import { builtinProperty, dataProperties, environmentName } from './builtins';
 import { data, isData, text } from './data';
 import { failInspection } from './syntax';
 import type { CodeLanguage, Value } from './types';
 import { symbol } from './values';
 
-const indexedValue = (value: Value, key: Value): Value => {
+const indexedValue = (value: Value, key: Value): Value =>
+  value.kind === 'symbol' && value.name === 'os.environ'
+    ? environmentValue(key)
+    : indexedData(value, key);
+
+// A literal, non-credential name reads one environment value as unknown text.
+const environmentValue = (key: Value): Value => {
+  environmentName(key);
+
+  return text;
+};
+
+const indexedData = (value: Value, key: Value): Value => {
   if (
     key.kind === 'string' &&
     (key.value.startsWith('_') || ['constructor', 'prototype'].includes(key.value))
@@ -99,7 +111,7 @@ const namedMember = (value: Value, member: string, language: CodeLanguage): Valu
   if (value.kind === 'symbol') {
     const name = `${value.name}.${member}`;
 
-    if (['os.environ', 'process.env'].includes(name)) {
+    if (name === 'process.env') {
       return { kind: 'environment' };
     }
 
