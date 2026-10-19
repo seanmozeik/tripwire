@@ -19,6 +19,15 @@ import {
 
 import { hookTemporaryDirectory } from '../environment';
 import {
+  applyAssignment,
+  type AssignmentEffect,
+  basename,
+  forgetPositionalsAfterShift,
+  globSegmentTemplate,
+  isExactAssignmentBinding,
+  rangeOf,
+} from './analyze-helpers';
+import {
   assignedNameOf,
   dynamicBinding,
   invalidateArithmeticBinding,
@@ -55,7 +64,6 @@ import type {
 } from './types';
 import {
   DYNAMIC_VALUE,
-  SEGMENT_PLACEHOLDER,
   backgroundPidWord,
   boundWord,
   cloneEnvironment,
@@ -78,90 +86,11 @@ interface VisitContext {
   readonly pipeline: PipelinePosition | undefined;
 }
 
-interface AssignmentEffect {
-  readonly binding: ShellWord;
-  readonly name: string;
-  readonly trustedTemp: boolean;
-}
-
 interface FunctionScope {
   readonly localNames: Set<string>;
 }
 
 type ParameterExpansionPart = Extract<WordPart, { readonly type: 'ParameterExpansion' }>;
-
-const rangeOf = (node: { readonly pos: number; readonly end: number }): SourceRange => ({
-  start: node.pos,
-  end: node.end,
-});
-
-const basename = (value: string): string => {
-  const index = value.lastIndexOf('/');
-
-  return index === -1 ? value : value.slice(index + 1);
-};
-
-// A loop variable over `dir/*.ext` holds one path segment under a literal directory.
-const globSegmentTemplate = (word: ShellWord | undefined): string | null => {
-  // A glob that cannot be scanned stays a dynamic word that still holds its pattern text.
-  if (
-    word === undefined ||
-    !/^[\w@%+=:,./*?[\]-]*$/u.test(word.value) ||
-    word.value.includes('\0') ||
-    (word.kind !== 'literal' && word.kind !== 'dynamic') ||
-    word.quoted ||
-    word.value.includes('**') ||
-    word.value.includes('{') ||
-    word.value.split('/').includes('..')
-  ) {
-    return null;
-  }
-
-  const slash = word.value.lastIndexOf('/');
-  const directory = word.value.slice(0, slash + 1);
-  const segment = word.value.slice(slash + 1);
-  const guessed = segment.replaceAll(/\[[^\]]*\]|[*?]+/gu, SEGMENT_PLACEHOLDER);
-
-  return !/[*?[]/u.test(directory) && guessed !== segment ? `${directory}${guessed}` : null;
-};
-
-const applyAssignment = (effect: AssignmentEffect, environment: Environment): void => {
-  environment.temps.delete(effect.name);
-  environment.bindings.delete(effect.name);
-
-  if (effect.trustedTemp) {
-    environment.temps.set(effect.name, { variable: effect.name });
-  } else {
-    environment.bindings.set(effect.name, effect.binding);
-  }
-};
-
-const isExactAssignmentBinding = (
-  assignment: AssignmentPrefix,
-  normalizedValue: ShellWord | undefined,
-  environment: Environment,
-): boolean => {
-  if (
-    assignment.append === true ||
-    assignment.index !== undefined ||
-    assignment.value.type !== 'Word'
-  ) {
-    return false;
-  }
-
-  if (normalizedValue?.kind === 'literal') {
-    return (
-      wordIsStatic(assignment.value) ||
-      staticGeneratedValue(assignment.value, environment) !== null ||
-      boundWord(assignment.value, environment) !== null
-    );
-  }
-
-  return (
-    normalizedValue?.kind === 'background-pid' &&
-    backgroundPidWord(assignment.value, environment) !== null
-  );
-};
 
 class BashAnalyzer {
   readonly #source: string;
@@ -1724,23 +1653,6 @@ class BashAnalyzer {
     return /(?<prefix>^|\s)#\s*tripwire-allow:[ \t]*\S[^\r\n]*/u.test(masked.join(''));
   }
 }
-
-const forgetPositionalsAfterShift = (
-  invocation: ShellInvocation,
-  environment: Environment,
-): void => {
-  if (invocation.head !== 'shift' && invocation.head !== 'set') {
-    return;
-  }
-
-  environment.positionalWords = null;
-
-  for (const bindingName of environment.bindings.keys()) {
-    if (/^[0-9]+$/u.test(bindingName)) {
-      environment.bindings.delete(bindingName);
-    }
-  }
-};
 
 const analyzeBash = (source: string, options: BashAnalysisOptions): ShellProgram => {
   try {

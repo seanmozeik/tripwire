@@ -1497,6 +1497,41 @@ interface GitRuleOptions {
   readonly tempRoots?: readonly string[];
 }
 
+const denyDynamicGit = (
+  seg: ShellInvocation,
+  inv: GitInvocation,
+  tempRoots: readonly string[],
+): Decision | null => {
+  if (seg.words[inv.subcommandIndex]?.kind === 'dynamic') {
+    return deny(
+      'git-dynamic-subcommand',
+      'Tripwire cannot classify a Git subcommand that is computed at runtime.',
+    );
+  }
+
+  const needsProof =
+    !isReadOnlyInvocation(inv, tempRoots) ||
+    (inv.subcommand === 'branch' &&
+      seg.words.slice(inv.subcommandIndex + 1).some((word) => word.kind === 'dynamic')) ||
+    inv.subcommand === 'reflog' ||
+    inv.subcommand === 'symbolic-ref';
+
+  if (
+    needsProof &&
+    seg.words.slice(1).some((word) => word.kind === 'dynamic') &&
+    !computedPathspecsAreGuarded(seg, inv.subcommand, inv.subcommandIndex)
+  ) {
+    return deny(
+      'git-dynamic-mutation',
+      `Tripwire cannot prove that computed arguments to \`git ${inv.subcommand}\` preserve Git safety policy.${
+        inv.subcommand === 'add' || inv.subcommand === 'mv' ? ` ${GUARD_HINT}` : ''
+      }`,
+    );
+  }
+
+  return null;
+};
+
 const bashGit = (
   program: ShellProgram,
   config: GitConfig,
@@ -1513,30 +1548,10 @@ const bashGit = (
     const inv = parseGit(seg);
 
     if (inv !== null) {
-      const subcommandWord = seg.words[inv.subcommandIndex];
+      const dynamicDenial = denyDynamicGit(seg, inv, tempRoots);
 
-      if (subcommandWord?.kind === 'dynamic') {
-        return deny(
-          'git-dynamic-subcommand',
-          'Tripwire cannot classify a Git subcommand that is computed at runtime.',
-        );
-      }
-
-      if (
-        (!isReadOnlyInvocation(inv, tempRoots) ||
-          (inv.subcommand === 'branch' &&
-            seg.words.slice(inv.subcommandIndex + 1).some((word) => word.kind === 'dynamic')) ||
-          inv.subcommand === 'reflog' ||
-          inv.subcommand === 'symbolic-ref') &&
-        seg.words.slice(1).some((word) => word.kind === 'dynamic') &&
-        !computedPathspecsAreGuarded(seg, inv.subcommand, inv.subcommandIndex)
-      ) {
-        return deny(
-          'git-dynamic-mutation',
-          `Tripwire cannot prove that computed arguments to \`git ${inv.subcommand}\` preserve Git safety policy.${
-            inv.subcommand === 'add' || inv.subcommand === 'mv' ? ` ${GUARD_HINT}` : ''
-          }`,
-        );
+      if (dynamicDenial !== null) {
+        return dynamicDenial;
       }
 
       const state: GitState = { probe, stable, initDirectories, tempRoots };
