@@ -39,7 +39,7 @@ bunTest.describe('package command contract', () => {
       .toEqual({
         default: './dist/index.js',
         import: './dist/index.js',
-        types: './dist/types/index.d.ts',
+        types: './dist/index.d.ts',
       });
     bunTest.expect(platformPackageJson.version).toBe(packageJson.version);
     bunTest.expect(platformPackageJson.os).toEqual(['darwin']);

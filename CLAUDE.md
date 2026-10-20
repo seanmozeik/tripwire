@@ -28,7 +28,7 @@ The root registry package is portable. It contains a minified Bun runtime, a lib
 - `tripwire-hook` maps to `dist/tripwire-hook.js`.
 - Both launchers select `@seanmozeik/tripwire-darwin-arm64` on Apple Silicon when it is available.
 - All other hosts run `dist/tripwire.js` with Bun.
-- The public import resolves to `dist/index.js` and `dist/types/index.d.ts` on every host.
+- The public import resolves to `dist/index.js` and `dist/index.d.ts` on every host.
 - Host installers write the direct native executable path on Apple Silicon. This keeps live hook startup free of launcher overhead.
 
 The `@seanmozeik/tripwire-darwin-arm64` workspace package has `os: [darwin]` and `cpu: [arm64]`. The root package lists the exact matching version as an optional dependency. Publish the platform package before the root package.
@@ -41,7 +41,7 @@ dist/tripwire.js
 dist/tripwire-cli.js
 dist/tripwire-hook.js
 dist/tripwire-pi.js
-dist/types/
+dist/index.d.ts
 packages/darwin-arm64/bin/tripwire
 ```
 

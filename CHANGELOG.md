@@ -30,6 +30,7 @@ This release follows the [19 October blocked-call review](docs/friction-2026-10-
 
 ### Changed
 
+- Library, launcher and Pi extension builds use tsdown. Declarations ship as `dist/index.d.ts` (was `dist/types/`).
 - Match `rm` safe scopes (`node_modules`, `build`, `DerivedData`, `.cloudflare`, and others) at any path segment inside a project. A project cwd needs a project marker. Temp roots themselves cannot be deleted.
 - Resolve several variables in one word, `for` loops over literal lists, `..`, `~`, `$TMPDIR`, one dynamic path segment under a literal directory, globs, `rsync --files-from`, and `readlink -f` in redirect and transfer targets.
 - Allow computed pathspecs after `--` for `git add` and `git mv`, local wrapper functions that call `"$@"`, and `chmod` that only narrows access. Tighten `chmod` special bits, recursive `chmod`, `chown`, and `dd` to devices.

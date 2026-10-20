@@ -116,4 +116,4 @@ const codeFixtures: readonly CodeFixture[] = [
   ].map((command, index) => ({ name: `Safe control ${index}`, command, allowed: true })),
 ];
 
-export { codeFixtures };
+export { type CodeFixture, codeFixtures };

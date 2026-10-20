@@ -28,7 +28,7 @@ The main package installs two commands:
 
 Run `tripwire install <host>` after installation. On Apple Silicon, the installer writes the direct native executable path into agent settings to keep hook startup fast. Other platforms use Bun and the portable bundle. Pi and Oh My Pi use the same runtime selection through their adapter.
 
-Library imports always use `dist/index.js` and `dist/types`. They do not load or execute the platform binary.
+Library imports always use `dist/index.js` and `dist/index.d.ts`. They do not load or execute the platform binary.
 
 ## Secret scanner requirement
 
@@ -314,7 +314,7 @@ bun run verify
 `bun run build` creates these artifacts:
 
 - `dist/tripwire.js`: minified portable runtime for Bun 1.4 or later.
-- `dist/index.js` and `dist/types`: public library bundle and declarations.
+- `dist/index.js` and `dist/index.d.ts`: public library bundle and declarations.
 - `dist/tripwire-cli.js` and `dist/tripwire-hook.js`: runtime-selecting command launchers.
 - `dist/tripwire-pi.js`: Pi and Oh My Pi adapter.
 - `packages/darwin-arm64/bin/tripwire`: Apple Silicon bytecode executable.

@@ -63,7 +63,7 @@ PowerShell pre-tool calls are denied because Tripwire has no PowerShell parser. 
 
 ## Package paths
 
-The main registry package installs `tripwire` and `tripwire-hook` as Bun launchers. It also provides the public library bundle at `dist/index.js` and declarations under `dist/types`.
+The main registry package installs `tripwire` and `tripwire-hook` as Bun launchers. It also provides the public library bundle at `dist/index.js` and declarations at `dist/index.d.ts`.
 
 On Darwin arm64, the launchers select the optional `@seanmozeik/tripwire-darwin-arm64` executable. Host installers write this direct executable path into agent settings. On other systems, the launchers and installed hooks run `dist/tripwire.js` with Bun. `TRIPWIRE_FORCE_PORTABLE=1` forces this fallback for diagnostics.
 

@@ -371,7 +371,6 @@ const stagedNative = path.join(compileWorkspace, 'native', 'tripwire');
 const stagedPortable = path.join(stagedDist, 'tripwire.js');
 const stagedLibrary = path.join(stagedDist, 'index.js');
 const stagedExtension = path.join(stagedDist, 'tripwire-pi.js');
-const stagedTypes = path.join(stagedDist, 'types');
 const launcherSmokeRoot = path.join(compileWorkspace, 'launcher-smoke');
 const launcherSmokeDist = path.join(launcherSmokeRoot, 'dist');
 
@@ -444,64 +443,13 @@ try {
   );
   run(
     [
-      'bun',
-      'build',
-      path.join(projectDirectory, 'src/index.ts'),
-      '--target',
-      'bun',
-      '--format',
-      'esm',
-      '--minify',
-      '--packages',
-      'external',
-      '--outfile',
-      stagedLibrary,
-    ],
-    'Tripwire library build',
-    compileWorkspace,
-  );
-  run(
-    [
-      'bun',
-      'build',
-      path.join(projectDirectory, 'src/bin/cli.ts'),
-      path.join(projectDirectory, 'src/bin/hook.ts'),
-      '--target',
-      'bun',
-      '--format',
-      'esm',
-      '--minify',
-      '--outdir',
+      path.join(projectDirectory, 'node_modules', '.bin', 'tsdown'),
+      '--config',
+      path.join(projectDirectory, 'tsdown.config.ts'),
+      '--out-dir',
       stagedDist,
-      '--entry-naming',
-      'tripwire-[name].js',
     ],
-    'Tripwire launcher build',
-    compileWorkspace,
-  );
-  run(
-    [
-      'bun',
-      'build',
-      path.join(projectDirectory, 'src/pi-extension.ts'),
-      '--target',
-      'node',
-      '--minify',
-      '--outfile',
-      stagedExtension,
-    ],
-    'Tripwire Pi extension build',
-    compileWorkspace,
-  );
-  run(
-    [
-      path.join(projectDirectory, 'node_modules', '.bin', 'tsc'),
-      '-p',
-      path.join(projectDirectory, 'tsconfig.build.json'),
-      '--outDir',
-      stagedTypes,
-    ],
-    'Tripwire declaration build',
+    'Tripwire library, launcher, Pi extension and declaration build',
     projectDirectory,
   );
 
