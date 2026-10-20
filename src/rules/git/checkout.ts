@@ -2,7 +2,14 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 
 import { type Decision, allow, ask, deny } from '../../lib/decision';
-import { commitOf, discardsNothing, isCleanTree, isSafeRevision, out } from '../../lib/git-state';
+import {
+  commitOf,
+  discardsNothing,
+  isCleanTree,
+  isSafeRevision,
+  out,
+  restoresOnlyTrackedFilesInLinkedWorktree,
+} from '../../lib/git-state';
 import {
   type HandlerCtx,
   type Handler,
@@ -190,7 +197,10 @@ const pathsDiscardNothing = (
     return false;
   }
 
-  return discardsNothing(ctx.state.probe, dir, { paths, conflictSide: side, source: treeish });
+  return (
+    discardsNothing(ctx.state.probe, dir, { paths, conflictSide: side, source: treeish }) ||
+    restoresOnlyTrackedFilesInLinkedWorktree(ctx.state.probe, dir, paths, treeish)
+  );
 };
 
 // `git checkout <operands>` without `--`: Git reads a first operand that names a
@@ -296,4 +306,4 @@ const handleSwitch: Handler = (ctx) => {
   return allow('bash-git');
 };
 
-export { branchExists, handleCheckout, handleSwitch };
+export { branchExists, handleCheckout, handleSwitch, isPathLike };

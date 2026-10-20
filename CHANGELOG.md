@@ -47,6 +47,15 @@ This release follows the [19 October blocked-call review](docs/friction-2026-10-
 - Make `# tripwire-allow` unable to lift the denials for protected writes, protected reads, `chmod`, `dd`, and `gh`.
 - Set the package author to Sean Lees. Check in `bun run verify` that both packages list and ship `LICENSE` and `README.md`, that their licenses match, and that their authors match.
 - Run tests with a 60 second timeout. The Git tests start real processes.
+- Decide more Git commands from repository state instead of asking. Every probe still uses no shell and a scrubbed environment, and any probe failure keeps the earlier verdict:
+  - `git apply -R` (or `--reverse`) passes when `git apply --check` accepts the patch, whether it is a readable file or piped from `git show` or `git diff`. A checked `--index` apply passes on a dirty tree when none of the files it changes has uncommitted edits. `--3way`, `--reject`, `--unsafe-paths`, and `--directory` still ask.
+  - `git rm <paths>` passes when every path is literal, tracked, and equal to HEAD. A modified, staged-new, untracked, glob, or whole-tree path, `-f`, and a computed path still ask or deny.
+  - `git reset [<tree>] [--] <paths>` passes, because it only unstages. `git reset <rev>`, `--soft`, `--keep`, and `--hard` keep their verdicts.
+  - `git rebase <base>` of the checked-out branch passes when no remote-tracking ref holds any commit in `<base>..HEAD`, and the upstream tracking ref exists when one is configured. A protected current branch, a branch argument, `--exec`, strategies, `--autostash`, and interactive use keep their verdicts. Rebasing onto a protected base no longer asks when the rewritten commits are unpushed. A `git-rebase` rule action still applies to this verdict.
+  - `git checkout [<tree>] -- <files>` and `git restore [--source=<tree>] <files>` pass in a linked worktree, even when the files have uncommitted changes, when every path is one tracked file. A directory, glob, `.`, `:/`, untracked path, `-f`, and a path outside the tree stay denied, and the main checkout keeps its rule.
+  - `git update-ref refs/heads/<name> <new>` passes for an unprotected local branch. Protected names (in any letter case), remote-tracking refs, tags, `HEAD`, `-d`, and `--stdin` stay denied.
+- Allow computed arguments to `git commit-tree`, and computed values for `git update-ref` and `git branch` when each computed word is `$(git rev-parse ...)`, `$(git write-tree)`, `$(git commit-tree ...)`, or a variable assigned from one in the same command. Ref names must stay literal.
+- Exempt `Merge `, `Revert "`, `fixup! `, and `squash! ` subjects from the Conventional Commits rule, and accept `--file=`, `--reuse-message=`, and `--reedit-message=` as message sources.
 
 ### Fixed
 
@@ -56,6 +65,7 @@ This release follows the [19 October blocked-call review](docs/friction-2026-10-
 - Allow a `secrets.json` scratch file under a temporary directory.
 - Show only matching lines in the `lazy-code-marker` warning, and stop flagging `fallback` used as an identifier.
 - Read `env -iu NAME cmd`, `bash -O opt -c`, and `sudo -Hu user cmd` correctly. These ran the wrong word as the command.
+- Keep the unpushed-commit proof for `git commit --amend` behind wrappers. `nice`, `ionice`, `time`, `env`, and similar launchers were counted as commands that change the repository, so `nice -n 19 git commit --amend -F msg` and `nice -n 19 git -C dir commit --amend -F msg` were denied. Staging commands (`add`, `mv`, `rm`, `apply`, `restore`) no longer invalidate a check that reads only HEAD and remote-tracking refs, so `git add file && GIT_EDITOR=true git commit --amend --no-edit` passes. An earlier push, fetch, checkout, or commit in the same command still invalidates it, and a pushed commit is still denied.
 
 ## [0.12.0] - 2026-10-19
 

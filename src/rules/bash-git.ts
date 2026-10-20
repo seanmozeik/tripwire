@@ -21,6 +21,7 @@ import {
   reachableFromRemote,
   realOrSelf,
   realPlanned,
+  restoresOnlyTrackedFilesInLinkedWorktree,
   shortBranch,
   toplevel,
   untrackedCollision,
@@ -31,7 +32,9 @@ import { NEUTRAL_EDITOR_VALUES, unsafeInvocationSetting } from './git-environmen
 import { BUILT_IN_MERGE_STRATEGIES, parseMergeArguments } from './git-merge-options';
 import { parseRebaseArguments } from './git-rebase-options';
 import { type AliasLookup, createAliasLookup, splitAliasExpansion } from './git/alias';
+import { handleApply } from './git/apply';
 import { handleCheckout, handleSwitch } from './git/checkout';
+import { computedValuesAreGuarded } from './git/computed-values';
 import {
   type GitInvocation,
   type GitState,
@@ -41,6 +44,7 @@ import {
   getProtectedBranches,
   has,
   positionalOf,
+  refDirOf,
   repoDirOf,
   SAVE_PATCH_ADVICE,
 } from './git/context';
@@ -52,8 +56,12 @@ import { hasShortOption } from './git/option-match';
 import { createPatchLedger, recordPatches } from './git/patch-ledger';
 import { patchRootAllowed } from './git/patch-output';
 import { evalPush } from './git/push';
+import { rebaseRewritesOnlyLocal, commitCount } from './git/rebase-local';
 import { redirectWritesFile } from './git/redirects';
-import { applyTouchesDirtyTree, branchForceDecision, destructiveRefDecision } from './git/refs';
+import { branchForceDecision, destructiveRefDecision, handleUpdateRef } from './git/refs';
+import { resetOnlyUnstages } from './git/reset-paths';
+import { handleRm } from './git/rm';
+import { PASS_THROUGH_WRAPPERS, REF_NEUTRAL_GIT } from './git/stability';
 import { pullRebaseDecision, upstreamTrackingMissing } from './git/upstream';
 
 // Git policy separates read operations from destructive worktree, history,
@@ -398,17 +406,6 @@ const handleConfig: Handler = ({ subArgs, positional }) => {
   return allow('bash-git');
 };
 
-const handleRm: Handler = ({ subArgs }) => {
-  if (has(subArgs, '--cached')) {
-    return allow('bash-git');
-  }
-
-  return ask(
-    'git-rm',
-    '`git rm <path>` removes from the index AND the working tree. To untrack-only, use `git rm --cached <path>`. To delete the file separately, use `trash` / `rip`. Confirm intent.',
-  );
-};
-
 const RESTORE_PLAIN_FLAGS: ReadonlySet<string> = new Set([
   '-q',
   '--quiet',
@@ -481,14 +478,17 @@ const handleRestore: Handler = (ctx) => {
     const parsed = parseRestore(subArgs);
     const dir = repoDirOf(ctx);
 
+    const source = parsed.source ?? (has(subArgs, '--staged', '-S') ? 'HEAD' : null);
+
     if (
       parsed.plain &&
       dir !== null &&
-      discardsNothing(ctx.state.probe, dir, {
+      (discardsNothing(ctx.state.probe, dir, {
         paths: parsed.paths,
         conflictSide: parsed.side,
-        source: parsed.source ?? (has(subArgs, '--staged', '-S') ? 'HEAD' : null),
-      })
+        source,
+      }) ||
+        restoresOnlyTrackedFilesInLinkedWorktree(ctx.state.probe, dir, parsed.paths, source))
     ) {
       return allow('bash-git');
     }
@@ -500,30 +500,6 @@ const handleRestore: Handler = (ctx) => {
   }
 
   return allow('bash-git');
-};
-
-const handleApply: Handler = (ctx) => {
-  const { positional, flags } = ctx;
-
-  const unsafe = flags.some(
-    (flag) =>
-      flag === '--unsafe-paths' ||
-      flag === '--directory' ||
-      flag.startsWith('--directory=') ||
-      flag === '-',
-  );
-
-  const patchFiles = positional.filter((file) => file !== '/dev/stdin');
-  const readsStdin = positional.length === 0 || positional.includes('/dev/stdin');
-
-  if (unsafe || readsStdin || patchFiles.length === 0) {
-    return ask(
-      'git-apply',
-      '`git apply` writes the working tree. Pass a literal patch file path and avoid `--unsafe-paths`, `--directory`, and stdin, or confirm intent. `git apply -R <patch-file>` reverses a saved patch.',
-    );
-  }
-
-  return applyTouchesDirtyTree(ctx) ?? allow('bash-git');
 };
 
 // A hard reset loses nothing when the tracked tree is clean and either the
@@ -592,6 +568,10 @@ const handleReset: Handler = (ctx) => {
     return allow('bash-git');
   }
 
+  if (resetOnlyUnstages(ctx)) {
+    return allow('bash-git');
+  }
+
   return ask(
     'git-reset-mixed',
     '`git reset` moves HEAD. Confirm intent — if undoing a commit, `git revert` is usually safer.',
@@ -656,12 +636,6 @@ const bindingIsNeutral = (invocation: GitInvocation, key: string): boolean => {
 
 const configIsNeutral = (invocation: GitInvocation, key: string): boolean =>
   NEUTRAL_EDITORS.has(invocation.configOverrides.get(key) ?? '__unset__');
-
-const commitCount = (probe: Probe, dir: string, args: readonly string[]): number | null => {
-  const value = out(probe, dir, ['rev-list', '--count', ...args]);
-
-  return value === null || !/^\d+$/u.test(value) ? null : Number(value);
-};
 
 // An interactive rebase that only autosquashes with the sequence editor
 // neutralised is a non-interactive rewrite. It is safe when it rewrites only
@@ -750,6 +724,10 @@ const handleRebase: Handler = (ctx) => {
 
   if (args.operation !== undefined) {
     return allow('bash-git');
+  }
+
+  if (rebaseRewritesOnlyLocal(ctx, args)) {
+    return allow('git-rebase');
   }
 
   const targets = [args.upstream, args.onto, args.branch].filter((target) => target !== undefined);
@@ -882,7 +860,7 @@ const isTempRepository = (ctx: HandlerCtx): boolean => {
 };
 
 const amendIsLocal = (ctx: HandlerCtx): boolean => {
-  const dir = repoDirOf(ctx);
+  const dir = refDirOf(ctx);
   const { probe } = ctx.state;
 
   if (dir === null) {
@@ -903,6 +881,9 @@ const amendIsLocal = (ctx: HandlerCtx): boolean => {
 
   return reachableFromRemote(probe, dir, head) === false;
 };
+
+// Git writes these subjects itself, so a rule about hand-written messages does not apply.
+const GIT_GENERATED_SUBJECT = /^(?:Merge |Revert "|fixup! |squash! )/u;
 
 const handleCommit: Handler = (ctx) => {
   const { subArgs, config, invocation } = ctx;
@@ -926,7 +907,11 @@ const handleCommit: Handler = (ctx) => {
     has(subArgs, '--dry-run') || hasFixupOrSquash(subArgs) || isTempRepository(ctx);
 
   const msg = messageOf(subArgs);
-  const hasFile = has(subArgs, '-F', '--file', '-c', '-C', '--reuse-message', '--reedit-message');
+
+  const hasFile =
+    has(subArgs, '-F', '--file', '-c', '-C', '--reuse-message', '--reedit-message') ||
+    subArgs.some((argument) => /^--(?:file|reuse-message|reedit-message)=/u.test(argument));
+
   const hasNoEdit = has(subArgs, '--no-edit') || editorNeutralised(invocation);
 
   if (msg === null && !hasFile && !hasNoEdit && !messageIsGenerated) {
@@ -939,6 +924,7 @@ const handleCommit: Handler = (ctx) => {
   if (
     msg !== null &&
     !messageIsGenerated &&
+    !GIT_GENERATED_SUBJECT.test(msg) &&
     config.enforceConventionalCommits === true &&
     !CONVENTIONAL_RE.test(msg)
   ) {
@@ -1271,14 +1257,8 @@ const HANDLERS: ReadonlyMap<string, Handler> = new Map<string, Handler>([
       deny('git-filter', `\`git ${subcommand}\` rewrites entire repo history. Refuse.`),
   ],
   ['gc', handleGc],
-  [
-    'update-ref',
-    () =>
-      deny(
-        'git-update-ref',
-        '`git update-ref` directly mutates refs and bypasses normal git operations. Refuse.',
-      ),
-  ],
+  ['update-ref', handleUpdateRef],
+  ['commit-tree', () => allow('bash-git')],
   ['remote', handleRemote],
   ['submodule', handleSubmoduleOrWorktree],
   ['worktree', handleSubmoduleOrWorktree],
@@ -1535,7 +1515,7 @@ const keepsStateStable = (seg: ShellInvocation, inv: GitInvocation | null): bool
   }
 
   if (inv === null) {
-    return STABLE_HEADS.has(seg.head);
+    return STABLE_HEADS.has(seg.head) || PASS_THROUGH_WRAPPERS.has(seg.head);
   }
 
   // A fetch without a refspec, prune or force writes remote-tracking refs and FETCH_HEAD only. It
@@ -1550,6 +1530,12 @@ const keepsStateStable = (seg: ShellInvocation, inv: GitInvocation | null): bool
     STABLE_GIT.has(inv.subcommand)
   );
 };
+
+const keepsRefsStable = (seg: ShellInvocation, inv: GitInvocation | null): boolean =>
+  keepsStateStable(seg, inv) ||
+  (inv !== null &&
+    REF_NEUTRAL_GIT.has(inv.subcommand) &&
+    !seg.redirects.some((redirect) => redirectWritesFile(redirect)));
 
 const INIT_VALUE_FLAGS: ReadonlySet<string> = new Set(['-b', '--initial-branch']);
 
@@ -1623,7 +1609,8 @@ const denyDynamicGit = (
   if (
     needsProof &&
     seg.words.slice(1).some((word) => word.kind === 'dynamic') &&
-    !computedPathspecsAreGuarded(seg, inv.subcommand, inv.subcommandIndex)
+    !computedPathspecsAreGuarded(seg, inv.subcommand, inv.subcommandIndex) &&
+    !computedValuesAreGuarded(seg, inv)
   ) {
     return deny(
       'git-dynamic-mutation',
@@ -1634,6 +1621,31 @@ const denyDynamicGit = (
   }
 
   return null;
+};
+
+// The Git command that writes to this command's standard input through a pipe, when the stage
+// before it is one.
+const pipedGitProducer = (
+  program: ShellProgram,
+  position: number,
+  seg: ShellInvocation,
+): GitInvocation | null => {
+  const { pipeline } = seg;
+
+  if (pipeline === undefined || pipeline.index === 0) {
+    return null;
+  }
+
+  const producer = program.invocations
+    .slice(0, position)
+    .findLast(
+      (candidate) =>
+        candidate.pipeline?.id === pipeline.id &&
+        candidate.pipeline.index === pipeline.index - 1 &&
+        candidate.head === 'git',
+    );
+
+  return producer === undefined ? null : parseGit(producer);
 };
 
 const bashGit = (
@@ -1649,9 +1661,15 @@ const bashGit = (
   const initDirectories: string[] = [];
   const patches = createPatchLedger();
   let stable = true;
+  let refsStable = true;
 
-  for (const seg of program.invocations) {
-    const inv = parseGit(seg);
+  for (const [position, seg] of program.invocations.entries()) {
+    const parsed = parseGit(seg);
+
+    const inv =
+      parsed === null
+        ? null
+        : { ...parsed, stdinProducer: pipedGitProducer(program, position, seg) };
 
     if (inv !== null) {
       const dynamicDenial = denyDynamicGit(seg, inv, tempRoots);
@@ -1660,7 +1678,16 @@ const bashGit = (
         return dynamicDenial;
       }
 
-      const state: GitState = { probe, stable, initDirectories, tempRoots, aliasLookup, patches };
+      const state: GitState = {
+        probe,
+        stable,
+        refsStable,
+        initDirectories,
+        tempRoots,
+        aliasLookup,
+        patches,
+      };
+
       const decision = applyRuleAction(evalGit(inv, config, state), ruleActions);
 
       if (decision.kind === 'warn') {
@@ -1686,6 +1713,7 @@ const bashGit = (
     }
 
     stable &&= keepsStateStable(seg, inv);
+    refsStable &&= keepsRefsStable(seg, inv);
   }
 
   return advisory;

@@ -1,16 +1,15 @@
 import type { GitConfig } from '../../lib/config';
-import { type Decision, ask, deny } from '../../lib/decision';
-import { isCleanTree } from '../../lib/git-state';
+import { type Decision, allow, ask, deny } from '../../lib/decision';
 import { branchExists } from './checkout';
 import {
   type GitInvocation,
+  type Handler,
   type HandlerCtx,
   getProtectedBranches,
   positionalOf,
   repoDirOf,
 } from './context';
 import { hasShortOption, optionArguments } from './option-match';
-import { applyOnlyReports, patchesAreKnown, resolveOperand } from './patch-ledger';
 
 // Commands that move or delete refs, or rewrite files over local edits. A
 // protected branch is denied; anything else asks, because each of these
@@ -113,71 +112,50 @@ const branchForceDecision = (ctx: HandlerCtx): Decision | null => {
     : null;
 };
 
-const REWRITING_FLAGS: ReadonlySet<string> = new Set([
-  '--reverse',
-  '--index',
-  '--3way',
-  '--reject',
-]);
+const UPDATE_REF_REFUSAL =
+  '`git update-ref` directly mutates refs and bypasses normal git operations. Refuse. Tripwire allows it only for `refs/heads/<name>` of an unprotected branch, with a literal name and no `-d`, `--stdin`, or other option.';
 
-const CONFLICT_FLAGS: ReadonlySet<string> = new Set(['--index', '--3way', '--reject']);
+const BRANCH_REF = /^refs\/heads\/[\w][\w./-]*$/u;
 
-// A plain reverse of a patch file that `git apply --check --reverse` accepts in the current tree
-// removes exactly the patch's hunks, and applying the same file forward puts them back. The
-// check writes nothing.
-const reversesCleanly = (ctx: HandlerCtx): boolean => {
-  const dir = repoDirOf(ctx);
+// `git update-ref refs/heads/<name> <new> [<old>]` moves one local branch pointer. The reflog keeps
+// the old tip, and a remote-tracking ref or a tag cannot be the target, so the move cannot fake
+// pushed state or break a published tag. A protected branch is refused under any letter case,
+// because a case-insensitive file system maps `Main` onto `main`.
+const handleUpdateRef: Handler = (ctx) => {
+  const operands: string[] = [];
+  const { subArgs } = ctx;
+
+  for (let index = 0; index < subArgs.length; index += 1) {
+    const argument = subArgs[index] ?? '';
+
+    if (argument === '-m') {
+      index += 1;
+    } else if (argument.startsWith('-')) {
+      if (argument !== '--no-deref' && argument !== '--create-reflog') {
+        return deny('git-update-ref', UPDATE_REF_REFUSAL);
+      }
+    } else {
+      operands.push(argument);
+    }
+  }
+
+  const [ref] = operands;
+  const protectedNames = getProtectedBranches(ctx.config).map((name) => name.toLowerCase());
 
   if (
-    dir === null ||
-    ctx.positional.length === 0 ||
-    !ctx.flags.every((flag) => flag === '-R' || flag === '--reverse')
+    ref === undefined ||
+    operands.length < 2 ||
+    operands.length > 3 ||
+    !BRANCH_REF.test(ref) ||
+    ref.includes('..') ||
+    ref.endsWith('/') ||
+    ref.endsWith('.lock') ||
+    protectedNames.includes(ref.slice('refs/heads/'.length).toLowerCase())
   ) {
-    return false;
+    return deny('git-update-ref', UPDATE_REF_REFUSAL);
   }
 
-  return ctx.positional.every((operand) => {
-    const file = resolveOperand(dir, operand);
-
-    return (
-      file !== null &&
-      ctx.state.probe(dir, ['apply', '--check', '--reverse', '--', file])?.status === 0
-    );
-  });
+  return allow('bash-git');
 };
 
-// `git apply -R / --index / --3way / --reject` writes over local edits or leaves
-// conflict markers in them. It is safe only on a clean tracked tree. A plain reverse of a patch
-// that this program saved from `git diff`, that `git apply --check` accepted, or that the probe
-// shows reverses cleanly, is also safe: the patch undoes the removal, and a checked patch applies
-// without conflicts.
-const applyTouchesDirtyTree = (ctx: HandlerCtx): Decision | null => {
-  const rewrites =
-    hasShortOption(ctx.flags, 'R3') || ctx.flags.some((flag) => REWRITING_FLAGS.has(flag));
-
-  if (!rewrites || applyOnlyReports(ctx.flags)) {
-    return null;
-  }
-
-  const conflicts =
-    hasShortOption(ctx.flags, '3') || ctx.flags.some((flag) => CONFLICT_FLAGS.has(flag));
-
-  if (
-    !conflicts &&
-    (patchesAreKnown(ctx.state.patches, ctx.invocation.repoDir, ctx.flags, ctx.positional) ||
-      reversesCleanly(ctx))
-  ) {
-    return null;
-  }
-
-  const dir = repoDirOf(ctx);
-
-  return dir !== null && isCleanTree(ctx.state.probe, dir)
-    ? null
-    : ask(
-        'git-apply-dirty-tree',
-        '`git apply -R / --index / --3way / --reject` rewrites files that have uncommitted changes or leaves conflict markers in them. Commit or save the changes first, or confirm intent.',
-      );
-};
-
-export { applyTouchesDirtyTree, branchForceDecision, destructiveRefDecision };
+export { branchForceDecision, destructiveRefDecision, handleUpdateRef };

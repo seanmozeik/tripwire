@@ -15,7 +15,8 @@ interface ProbeResult {
   readonly stdout: string;
 }
 
-type Probe = (cwd: string, args: readonly string[]) => ProbeResult | null;
+// `input` is written to the command's standard input; it never reaches a shell.
+type Probe = (cwd: string, args: readonly string[], input?: string) => ProbeResult | null;
 
 const PROBE_TIMEOUT_MS = 3000;
 const PROBE_MAX_BUFFER = 1_048_576;
@@ -56,8 +57,8 @@ const probeEnvironment = (): Record<string, string> => {
 const createGitProbe = (): Probe => {
   const cache = new Map<string, ProbeResult | null>();
 
-  return (cwd, args) => {
-    const key = JSON.stringify([cwd, args]);
+  return (cwd, args, input) => {
+    const key = JSON.stringify([cwd, args, input ?? null]);
 
     if (cache.has(key)) {
       return cache.get(key) ?? null;
@@ -75,7 +76,8 @@ const createGitProbe = (): Probe => {
           killSignal: 'SIGKILL',
           maxBuffer: PROBE_MAX_BUFFER,
           shell: false,
-          stdio: ['ignore', 'pipe', 'ignore'],
+          stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'ignore'],
+          ...(input !== undefined && { input }),
         });
 
         if (run.error === undefined && run.status !== null) {
@@ -200,6 +202,26 @@ const isLiteralPath = (value: string): boolean =>
 
 const MAX_PATHS = 25;
 
+// A linked worktree has its own git directory under the common one. The main checkout and a
+// plain repository have one directory for both.
+const isLinkedWorktree = (probe: Probe, dir: string): boolean => {
+  const listing = out(probe, dir, [
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-dir',
+    '--git-common-dir',
+  ]);
+
+  const [gitDirectory, commonDirectory, extra] = listing?.split('\n') ?? [];
+
+  return (
+    gitDirectory !== undefined &&
+    commonDirectory !== undefined &&
+    extra === undefined &&
+    realOrSelf(gitDirectory) !== realOrSelf(commonDirectory)
+  );
+};
+
 const pathHasNoChange = (probe: Probe, dir: string, file: string): boolean => {
   const base = ['--literal-pathspecs', 'diff', '--quiet', '--no-ext-diff', '--no-textconv'];
   const worktree = probe(dir, [...base, 'HEAD', '--', file]);
@@ -316,6 +338,74 @@ const discardsNothing = (probe: Probe, dir: string, check: DiscardCheck): boolea
   );
 };
 
+const trackedEntries = (probe: Probe, dir: string, args: readonly string[]): string[] | null =>
+  rawOutput(probe, dir, args);
+
+// True when the path names one tracked file, not a directory, a glob, or a missing entry. A path
+// that only the source revision tracks counts when nothing exists at the path, so the restore
+// cannot replace an untracked file.
+const isTrackedFile = (probe: Probe, dir: string, file: string, source: string | null): boolean => {
+  if (!isLiteralPath(file) || path.isAbsolute(file) || file.split('/').includes('..')) {
+    return false;
+  }
+
+  const wanted = path.posix.normalize(file);
+
+  if (wanted === '.' || wanted.endsWith('/')) {
+    return false;
+  }
+
+  const indexed = trackedEntries(probe, dir, [
+    '--literal-pathspecs',
+    'ls-files',
+    '-z',
+    '--',
+    wanted,
+  ]);
+
+  if (indexed?.length === 1 && path.posix.normalize(indexed[0] ?? '') === wanted) {
+    return true;
+  }
+
+  if (
+    source === null ||
+    indexed === null ||
+    indexed.length > 0 ||
+    existsSync(path.resolve(dir, wanted))
+  ) {
+    return false;
+  }
+
+  const inSource = trackedEntries(probe, dir, [
+    '--literal-pathspecs',
+    'ls-tree',
+    '-r',
+    '--name-only',
+    '-z',
+    source,
+    '--',
+    wanted,
+  ]);
+
+  return inSource?.length === 1 && path.posix.normalize(inSource[0] ?? '') === wanted;
+};
+
+// A linked worktree is private to one agent, and each file listed here is one tracked file. A
+// restore of such a file replaces edits that live only in this worktree, and the agent that
+// asked for it owns them. Whole-tree and directory forms never qualify.
+const restoresOnlyTrackedFilesInLinkedWorktree = (
+  probe: Probe,
+  dir: string,
+  paths: readonly string[],
+  source: string | null,
+): boolean =>
+  paths.length > 0 &&
+  paths.length <= MAX_PATHS &&
+  (source === null || isSafeRevision(source)) &&
+  (source === null || commitOf(probe, dir, source) !== null) &&
+  isLinkedWorktree(probe, dir) &&
+  paths.every((file) => isTrackedFile(probe, dir, file, source));
+
 const toplevel = (probe: Probe, dir: string): string | null => {
   const value = out(probe, dir, ['rev-parse', '--show-toplevel']);
 
@@ -376,11 +466,14 @@ export {
   headCommit,
   isAncestor,
   isCleanTree,
+  isLinkedWorktree,
   isLiteralPath,
   isSafeRevision,
   isUnderTemp,
   out,
+  pathHasNoChange,
   reachableFromRemote,
+  restoresOnlyTrackedFilesInLinkedWorktree,
   realOrSelf,
   realPlanned,
   sourceIsSafe,
