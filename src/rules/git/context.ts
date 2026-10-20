@@ -19,6 +19,8 @@ interface GitInvocation {
   readonly repoDir: string | null;
   /** Source offset where the Git invocation starts. */
   readonly invocationStart?: number;
+  /** The Git command that feeds this one through a pipe, when the previous stage is one. */
+  readonly stdinProducer?: GitInvocation | null;
 }
 
 // Read-only repository facts for one Git invocation. `stable` is false when an
@@ -27,6 +29,11 @@ interface GitInvocation {
 interface GitState {
   readonly probe: Probe;
   readonly stable: boolean;
+  /**
+   * False when an earlier command could have moved HEAD, a branch, or a remote-tracking ref.
+   * Staging and file changes keep it true, because they cannot change which commits are pushed.
+   */
+  readonly refsStable: boolean;
   readonly initDirectories: readonly string[];
   readonly tempRoots: readonly string[];
   readonly aliasLookup: AliasLookup;
@@ -68,9 +75,15 @@ const repoDirOf = (ctx: HandlerCtx): string | null =>
     ? ctx.invocation.repoDir
     : null;
 
+// Like `repoDirOf` for checks that read only refs and the remote-tracking refs.
+const refDirOf = (ctx: HandlerCtx): string | null =>
+  ctx.state.refsStable && unsafeInvocationSetting(ctx.invocation) === null
+    ? ctx.invocation.repoDir
+    : null;
+
 const SAVE_PATCH_ADVICE =
   'Save the change first with `git diff -- <path> > <patch-file>`, then restore. Undo with `git apply <patch-file>`. Do not use `git stash`: the stash is shared by every worktree on this machine.';
 
 export type { GitInvocation, GitState, Handler, HandlerCtx };
 
-export { flagsOf, getProtectedBranches, has, positionalOf, repoDirOf, SAVE_PATCH_ADVICE };
+export { flagsOf, getProtectedBranches, has, positionalOf, refDirOf, repoDirOf, SAVE_PATCH_ADVICE };
