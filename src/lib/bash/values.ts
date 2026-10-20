@@ -888,6 +888,136 @@ const boundWord = (word: Word, environment: Environment): ShellWord | null => {
   };
 };
 
+const SPLIT_OR_GLOB = /[\s*?[]/u;
+
+// A word whose only unknown part is one variable. The variable holds one of several known
+// values, or a loop fills it from computed words. The word stays dynamic: only a rule that judges
+// every value (or every list source) may rely on the extra facts.
+const computedWord = (word: Word, environment: Environment): ShellWord | null => {
+  const expansion = scalarExpansion(word, environment);
+
+  if (expansion === null || expansion.prefix.startsWith('~')) {
+    return null;
+  }
+
+  const binding = environment.bindings.get(expansion.variable);
+
+  if (
+    binding?.kind !== 'dynamic' ||
+    binding.segmentTemplate !== undefined ||
+    (binding.candidates === undefined && binding.listSources === undefined)
+  ) {
+    return null;
+  }
+
+  const { prefix, quoted, suffix, variable } = expansion;
+
+  // An unquoted value with a space or a glob character becomes several words or a pattern.
+  const candidates =
+    binding.candidates !== undefined &&
+    (quoted || binding.candidates.every((value) => !SPLIT_OR_GLOB.test(value)))
+      ? binding.candidates.map((value) => `${prefix}${value}${suffix}`)
+      : undefined;
+
+  return {
+    source: word.text,
+    value: word.value,
+    kind: 'dynamic',
+    range: rangeOf(word),
+    quoted,
+    variable,
+    ...(candidates !== undefined && { candidates }),
+    origin: {
+      variable,
+      prefix,
+      suffix,
+      quoted,
+      ...(binding.listSources !== undefined && { listSources: binding.listSources }),
+    },
+  };
+};
+
+const MAX_TARGET_PLACEHOLDERS = 4;
+
+// Text where each variable with an unknown value became a SEGMENT_PLACEHOLDER, or null when a
+// part of the word cannot be read.
+const templateText = (fragments: readonly Fragment[], environment: Environment): string | null => {
+  let text = '';
+
+  for (const fragment of fragments) {
+    if (fragment.kind === 'literal') {
+      const expanded =
+        fragment.tilde === true ? expandTilde(fragment.value, environment) : fragment.value;
+
+      if (expanded === null) {
+        return null;
+      }
+
+      text += expanded;
+    } else if (fragment.kind === 'segment' || fragment.fallback !== undefined) {
+      return null;
+    } else {
+      const binding = environment.bindings.get(fragment.variable);
+
+      if (binding?.kind === 'literal' && (fragment.quoted || !SPLIT_OR_GLOB.test(binding.value))) {
+        text += binding.value;
+      } else if (binding === undefined || binding.kind === 'dynamic') {
+        text += SEGMENT_PLACEHOLDER;
+      } else {
+        return null;
+      }
+    }
+  }
+
+  return text;
+};
+
+// Every component with an unknown part must start with literal text, and the path must start at a
+// known place. A component that opens with an unknown part can be `..` or a whole path.
+const targetTemplateIsSafe = (text: string): boolean => {
+  const components = text.split('/');
+
+  return (
+    text.split(SEGMENT_PLACEHOLDER).length - 1 <= MAX_TARGET_PLACEHOLDERS &&
+    !components.includes('..') &&
+    !text.startsWith('~') &&
+    !text.startsWith(SEGMENT_PLACEHOLDER) &&
+    components.every(
+      (component) =>
+        !component.includes(SEGMENT_PLACEHOLDER) ||
+        (!component.startsWith(SEGMENT_PLACEHOLDER) &&
+          component.split(SEGMENT_PLACEHOLDER).length === 2),
+    )
+  );
+};
+
+// A redirect target such as `fu-lead-$l.txt` or `"$S/st$i.log"`: a known directory (the working
+// directory or a literal prefix) and file names that spell some unknown text next to literal
+// text. A redirect with a multi-word expansion is an error in the shell, so splitting adds no
+// risk here. Rules judge the template under every fill that could complete a protected name.
+const redirectTargetWord = (word: Word, environment: Environment): ShellWord | null => {
+  const fragments = wordFragments(word, environment);
+
+  if (fragments === null || fragments.every((fragment) => fragment.kind === 'literal')) {
+    return null;
+  }
+
+  const text = templateText(fragments, environment);
+
+  if (text === null || !text.includes(SEGMENT_PLACEHOLDER) || !targetTemplateIsSafe(text)) {
+    return null;
+  }
+
+  return {
+    source: word.text,
+    value: word.value,
+    kind: 'dynamic',
+    range: rangeOf(word),
+    quoted: (word.parts ?? []).some((part) => isQuotedPart(part)),
+    segmentTemplate: text,
+  };
+};
+
 const backgroundPidWord = (word: Word, environment: Environment): ShellWord | null => {
   const expansion = scalarExpansion(word, environment);
 
@@ -991,8 +1121,10 @@ export {
   backgroundPidWord,
   boundWord,
   cloneEnvironment,
+  computedWord,
   emptyEnvironment,
   isQuotedPart,
+  redirectTargetWord,
   trustedMktempKind,
   positionalExpansion,
   SPLITTABLE_ARGUMENT_STRING,

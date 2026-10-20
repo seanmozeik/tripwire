@@ -18,7 +18,9 @@ const collectFunctionWrites = (
       !/^[0-9]+$/u.test(variable) &&
       (previous?.kind !== word.kind ||
         previous.value !== word.value ||
-        previous.segmentTemplate !== word.segmentTemplate)
+        previous.segmentTemplate !== word.segmentTemplate ||
+        JSON.stringify(previous.candidates) !== JSON.stringify(word.candidates) ||
+        JSON.stringify(previous.listSources) !== JSON.stringify(word.listSources))
     ) {
       written.add(variable);
     }

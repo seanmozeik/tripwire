@@ -1,10 +1,19 @@
 import type { ArithmeticExpression } from 'unbash';
 
+import { currentEnvironment } from '../environment';
 import type { ShellInvocation, ShellWord } from './types';
 import { cloneEnvironment, DYNAMIC_VALUE, type Environment } from './values';
 
+// Every fact a dynamic binding keeps beyond its kind is dropped here. A caller that can show the
+// fact still holds on every path adds it back.
 const dynamicBinding = (word: ShellWord): ShellWord => {
-  const { inherited: _inherited, segmentTemplate: _template, ...rest } = word;
+  const {
+    inherited: _inherited,
+    segmentTemplate: _template,
+    candidates: _candidates,
+    listSources: _listSources,
+    ...rest
+  } = word;
 
   return { ...rest, kind: 'dynamic', value: DYNAMIC_VALUE };
 };
@@ -14,24 +23,72 @@ const assignedNameOf = (word: ShellWord): string | undefined =>
     word.kind === 'literal' ? word.value : word.source.replace(/^['"]/u, ''),
   )?.groups?.['name'];
 
+const sameFacts = (left: ShellWord, right: ShellWord): boolean =>
+  left.segmentTemplate === right.segmentTemplate &&
+  JSON.stringify(left.candidates) === JSON.stringify(right.candidates) &&
+  JSON.stringify(left.listSources) === JSON.stringify(right.listSources);
+
 const sameBinding = (left: ShellWord | undefined, right: ShellWord): boolean =>
   left === right ||
   (left?.kind === 'literal' && right.kind === 'literal' && left.value === right.value) ||
-  (left?.kind === 'dynamic' &&
-    right.kind === 'dynamic' &&
-    left.segmentTemplate === right.segmentTemplate);
+  (left?.kind === 'dynamic' && right.kind === 'dynamic' && sameFacts(left, right));
+
+const MAX_CANDIDATES = 8;
+
+// The values a variable can hold after paths that disagree. A path that never assigned the
+// variable leaves it unset (the empty string), unless the hook process itself defines the name:
+// then the shell may hold a value that Tripwire cannot see. Any other kind of binding on any
+// path makes the join unknown.
+const candidateValues = (
+  name: string,
+  words: readonly (ShellWord | undefined)[],
+): readonly string[] | null => {
+  const values = new Set<string>();
+  const ambient = currentEnvironment();
+
+  for (const word of words) {
+    if (word === undefined) {
+      if (ambient[name] !== undefined) {
+        return null;
+      }
+
+      values.add('');
+    } else if (word.kind === 'literal') {
+      values.add(word.value);
+    } else if (word.kind === 'dynamic' && word.candidates !== undefined) {
+      for (const value of word.candidates) {
+        values.add(value);
+      }
+    } else {
+      return null;
+    }
+  }
+
+  return values.size > MAX_CANDIDATES ? null : [...values];
+};
+
+const joinBinding = (
+  name: string,
+  word: ShellWord,
+  environments: readonly Environment[],
+): ShellWord => {
+  const words = environments.map((candidate) => candidate.bindings.get(name));
+
+  if (words.every((candidate) => candidate !== undefined && sameBinding(candidate, word))) {
+    return word;
+  }
+
+  const candidates = word.segmentTemplate === undefined ? candidateValues(name, words) : null;
+
+  return candidates === null ? dynamicBinding(word) : { ...dynamicBinding(word), candidates };
+};
 
 const joinBindings = (environments: readonly Environment[]): Map<string, ShellWord> => {
   const bindings = new Map<string, ShellWord>();
 
   for (const environment of environments) {
     for (const [name, word] of environment.bindings) {
-      bindings.set(
-        name,
-        environments.every((candidate) => sameBinding(candidate.bindings.get(name), word))
-          ? word
-          : dynamicBinding(word),
-      );
+      bindings.set(name, joinBinding(name, word, environments));
     }
   }
 

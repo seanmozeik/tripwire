@@ -64,10 +64,12 @@ import {
   DYNAMIC_VALUE,
   backgroundPidWord,
   boundWord,
+  computedWord,
   cloneEnvironment,
   emptyEnvironment,
   type Environment,
   isQuotedPart,
+  redirectTargetWord,
   trustedMktempKind,
   positionalExpansion,
   SPLITTABLE_ARGUMENT_STRING,
@@ -541,6 +543,21 @@ class BashAnalyzer {
           quoted: false,
           segmentTemplate: template,
         });
+      } else if (
+        node.type === 'For' &&
+        name.kind === 'literal' &&
+        /^[A-Za-z_][A-Za-z0-9_]*$/u.test(name.value) &&
+        values.length > 0
+      ) {
+        // The loop variable takes each word of the list. A rule may judge the list itself.
+        iteration.bindings.set(name.value, {
+          source: name.value,
+          value: DYNAMIC_VALUE,
+          kind: 'dynamic',
+          range: rangeOf(node),
+          quoted: false,
+          listSources: values.map((value) => value.source),
+        });
       }
 
       visitRepeatedBindings(iteration, (repeated) => {
@@ -849,7 +866,7 @@ class BashAnalyzer {
       : environment.cwd;
 
     if (normalized.value.includes('**') || cwd === null) {
-      return [{ ...normalized, kind: 'dynamic' }];
+      return [{ ...normalized, kind: 'dynamic', candidates: [normalized.value] }];
     }
 
     try {
@@ -861,7 +878,7 @@ class BashAnalyzer {
         dot: true,
       })) {
         if (matches.length === 128) {
-          return [{ ...normalized, kind: 'dynamic' }];
+          return [{ ...normalized, kind: 'dynamic', candidates: [normalized.value] }];
         }
 
         matches.push(match);
@@ -891,7 +908,9 @@ class BashAnalyzer {
       const missing =
         path.isAbsolute(directory) && !/[*?[]/u.test(directory) && !existsSync(directory);
 
-      return [missing ? normalized : { ...normalized, kind: 'dynamic' }];
+      return [
+        missing ? normalized : { ...normalized, kind: 'dynamic', candidates: [normalized.value] },
+      ];
     }
   }
 
@@ -916,6 +935,12 @@ class BashAnalyzer {
 
     if (bound !== null) {
       return bound;
+    }
+
+    const computed = computedWord(word, environment);
+
+    if (computed !== null) {
+      return computed;
     }
 
     if (wordIsStatic(word)) {
@@ -1262,6 +1287,14 @@ class BashAnalyzer {
         };
       } else {
         target = this.#normalizeWord(word, environment, context);
+
+        if (
+          target.kind === 'dynamic' &&
+          target.segmentTemplate === undefined &&
+          ['>', '>>', '>|', '&>', '&>>'].includes(redirect.operator)
+        ) {
+          target = redirectTargetWord(word, environment) ?? target;
+        }
       }
 
       let op: ShellRedirect['op'];
@@ -1557,9 +1590,15 @@ class BashAnalyzer {
     context: VisitContext,
   ): void {
     if (word?.kind !== 'literal') {
+      // Text with no expansion that still counts as computed holds an `xargs` replacement string:
+      // each input item is pasted into the script, so a hostile file name becomes code.
+      const pasted = word?.value === DYNAMIC_VALUE && !/[$`]/u.test(word.source);
+
       this.#addDiagnostic(
         'dynamic-shell-source',
-        'A shell wrapper receives source that is computed at runtime.',
+        pasted
+          ? 'A shell wrapper receives a script that xargs fills in at runtime: a hostile file name that holds shell syntax would run as code. Pass the value as a positional parameter instead: xargs -I{} sh -c \'cmd "$1"\' _ {}'
+          : 'A shell wrapper receives source that is computed at runtime.',
         word?.range ?? { start: 0, end: 0 },
       );
 

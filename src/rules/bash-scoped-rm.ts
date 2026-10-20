@@ -14,7 +14,9 @@ import {
 import { resolveShellPath } from '../lib/bash/cwd';
 import type { SafePathsConfig } from '../lib/config';
 import { type Decision, allow, deny } from '../lib/decision';
+import { createGitProbe, type Probe } from '../lib/git-state';
 import { resolveWritePath } from './path-protect';
+import { rmLosesNoWork } from './rm-git-files';
 import { inTempRoots } from './write-scope';
 import {
   belowHazard,
@@ -51,16 +53,37 @@ const escapesThroughLinks = (actual: string, seg: ShellInvocation, scope: Scope)
   );
 };
 
-const safeTarget = (target: string, seg: ShellInvocation, scope: Scope): boolean => {
-  const { relative, absolute, home } = scope;
+// A computed word whose every value is known: a variable that holds one of several literals, or
+// that was never assigned on a path that skipped its assignment. The empty value is a word that
+// vanishes, and `rm` with no operand deletes nothing. Every other value must be a safe target.
+const knownValues = (target: string, seg: ShellInvocation): readonly string[] | null => {
+  const words = seg.words.filter((word) => word.kind === 'dynamic' && word.value === target);
 
+  return words.length > 0 && words.every((word) => word.candidates !== undefined)
+    ? words.flatMap((word) => word.candidates ?? [])
+    : null;
+};
+
+const safeTarget = (target: string, seg: ShellInvocation, scope: Scope): boolean => {
   if (
     seg.words.some(
       (word) => word.value === target && ['dynamic', 'background-pid'].includes(word.kind),
     )
   ) {
-    return false;
+    const values = knownValues(target, seg);
+
+    return (
+      values?.every(
+        (value) => value === '' || (!value.startsWith('-') && judgeTarget(value, seg, scope)),
+      ) === true
+    );
   }
+
+  return judgeTarget(target, seg, scope);
+};
+
+const judgeTarget = (target: string, seg: ShellInvocation, scope: Scope): boolean => {
+  const { relative, absolute, home } = scope;
 
   if (target === '' || target.includes('\0') || target.includes(DYNAMIC_VALUE)) {
     return false;
@@ -110,7 +133,12 @@ const safeTarget = (target: string, seg: ShellInvocation, scope: Scope): boolean
   );
 };
 
-const analyzeRm = (seg: ShellInvocation, scope: Scope): readonly string[] => {
+const analyzeRm = (
+  seg: ShellInvocation,
+  scope: Scope,
+  program: ShellProgram,
+  probe: () => Probe,
+): readonly string[] => {
   // `rm -- foo` ends flag parsing. Treat -- as flag-like and stop after it.
   let endOfFlags = false;
   const targets: string[] = [];
@@ -123,7 +151,10 @@ const analyzeRm = (seg: ShellInvocation, scope: Scope): readonly string[] => {
     }
   }
 
-  return targets.filter((t) => !safeTarget(t, seg, scope));
+  const unsafe = targets.filter((t) => !safeTarget(t, seg, scope));
+
+  // Files that Git can restore, or that Git never held, lose no work.
+  return unsafe.length > 0 && rmLosesNoWork(seg, program, unsafe, probe()) ? [] : unsafe;
 };
 
 const analyzeFindDelete = (seg: ShellInvocation, scope: Scope): readonly string[] | null => {
@@ -151,8 +182,11 @@ const bashScopedRm = (
   program: ShellProgram,
   config: SafePathsConfig,
   home: string = homedir(),
+  options: { readonly probe?: Probe } = {},
 ): Decision => {
   const issues: Issue[] = [];
+  let created: Probe | undefined;
+  const probe = (): Probe => options.probe ?? (created ??= createGitProbe());
 
   const scope: Scope = {
     relative: config.relative ?? [],
@@ -163,7 +197,7 @@ const bashScopedRm = (
 
   for (const seg of program.invocations) {
     if (seg.head === 'rm') {
-      const unsafe = analyzeRm(seg, scope);
+      const unsafe = analyzeRm(seg, scope, program, probe);
 
       if (unsafe.length > 0) {
         issues.push({ kind: 'rm', targets: unsafe });
@@ -190,7 +224,7 @@ const bashScopedRm = (
 
   return deny(
     'destructive-outside-safe-paths',
-    `Destructive deletion outside known-safe scopes is blocked. Use a recoverable deletion tool or limit the target to an ephemeral build, cache, state, or temporary directory:\n${safeScopesSummary(extraRelative, extraAbsolute)}\n\nFlagged targets:\n${detail}\n\nIf raw deletion is genuinely needed, append \` # tripwire-allow: <reason>\` to the command.`,
+    `Destructive deletion outside known-safe scopes is blocked. Use a recoverable deletion tool or limit the target to an ephemeral build, cache, state, or temporary directory:\n${safeScopesSummary(extraRelative, extraAbsolute)}\n\nA plain \`rm\` of a few literal files passes inside a Git repository when each file is untracked, ignored, or tracked with no change from HEAD (no -r, no directory, no earlier command that writes files). A tracked file with an edit does not pass: save it with \`git diff -- <path> > <patch-file>\` first.\n\nFlagged targets:\n${detail}\n\nIf raw deletion is genuinely needed, append \` # tripwire-allow: <reason>\` to the command.`,
   );
 };
 

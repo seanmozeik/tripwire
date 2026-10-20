@@ -1,4 +1,4 @@
-import type { ShellInvocation, ShellWord } from '../lib/bash';
+import type { ShellInvocation, ShellProgram, ShellWord } from '../lib/bash';
 import { deny, type Decision } from '../lib/decision';
 
 // An unquoted computed word can split into options, so it can turn a harmless call into a
@@ -101,7 +101,77 @@ const isValue = (seg: ShellInvocation, previous: ShellWord | undefined, index: n
   );
 };
 
-const dynamicFlagDecision = (seg: ShellInvocation): Decision | null => {
+// A word that begins with one variable and then literal text: `$S/x`, `"$S"/x`, `${S}.bak`.
+const VARIABLE_THEN_TEXT =
+  /^"?\$(?:\{(?<braced>[A-Za-z_][A-Za-z0-9_]*)\}|(?<bare>[A-Za-z_][A-Za-z0-9_]*))"?(?<rest>[^$`"'(){}]+)$/u;
+
+const WHITESPACE = /\s/u;
+
+// A word that starts with a variable cannot start with `-` when the variable holds a known
+// value that does not, and a literal tail after the variable keeps the word one argument.
+const knownBase = (word: ShellWord, seg: ShellInvocation): boolean => {
+  const match = VARIABLE_THEN_TEXT.exec(word.source);
+  const name = match?.groups?.['braced'] ?? match?.groups?.['bare'];
+  const binding = name === undefined ? undefined : seg.bindings.get(name);
+
+  if (match === null || binding === undefined) {
+    return false;
+  }
+
+  const rest = match.groups?.['rest'] ?? '';
+  const values = binding.kind === 'literal' ? [binding.value] : (binding.candidates ?? null);
+
+  // An unquoted value that holds a space splits into words. A tail with a path separator or a
+  // dot cannot end a word that `rm`, `cp`, `mv` and the other guarded commands read as options.
+  return (
+    values?.every(
+      (value) =>
+        !value.startsWith('-') && (word.quoted || !WHITESPACE.test(value) || /[/.]/u.test(rest)),
+    ) === true
+  );
+};
+
+// A variable that holds a known value starting with `/` is a path, never an option.
+const knownPathBase = (word: ShellWord, seg: ShellInvocation): boolean => {
+  const match =
+    /^"?\$(?:\{(?<braced>[A-Za-z_][A-Za-z0-9_]*)\}|(?<bare>[A-Za-z_][A-Za-z0-9_]*))"?$/u.exec(
+      word.source,
+    );
+
+  const name = match?.groups?.['braced'] ?? match?.groups?.['bare'];
+  const binding = name === undefined ? undefined : seg.bindings.get(name);
+
+  return (
+    binding?.kind === 'literal' &&
+    binding.value.startsWith('/') &&
+    (word.quoted || !WHITESPACE.test(binding.value))
+  );
+};
+
+// A variable that a sourced file may have set, followed at once by `/` and literal text, in a
+// `cp` or `mv` operand: `$STAGE/fixtures/a.pdf`. A word that starts `-` and continues with `/`
+// is not an option these commands act on (`cp` and `mv` read `-t/dir` only as a destination
+// that the command line spells out). This is the one place where an unknown variable passes.
+// `rm` and the other guarded commands keep the stricter rule.
+const SOURCED_OPERAND =
+  /^"?\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"?\/[^$`"'(){}]*$/u;
+
+const sourcedOperand = (word: ShellWord, seg: ShellInvocation, program: ShellProgram): boolean =>
+  ['cp', 'mv'].includes(seg.head) &&
+  SOURCED_OPERAND.test(word.source) &&
+  program.invocations.some((other) => other.id < seg.id && ['.', 'source'].includes(other.head));
+
+const harmlessComputation = (
+  word: ShellWord,
+  seg: ShellInvocation,
+  program: ShellProgram,
+): boolean =>
+  word.candidates?.every((value) => value === '' || !value.startsWith('-')) === true ||
+  knownBase(word, seg) ||
+  knownPathBase(word, seg) ||
+  sourcedOperand(word, seg, program);
+
+const dynamicFlagDecision = (seg: ShellInvocation, program: ShellProgram): Decision | null => {
   if (
     !GUARDED_HEADS.has(seg.head) ||
     seg.synthetic ||
@@ -126,7 +196,11 @@ const dynamicFlagDecision = (seg: ShellInvocation): Decision | null => {
       return null;
     }
 
-    if (startsWithComputation(word) && !isValue(seg, seg.words[index - 1], index)) {
+    if (
+      startsWithComputation(word) &&
+      !isValue(seg, seg.words[index - 1], index) &&
+      !harmlessComputation(word, seg, program)
+    ) {
       return deny(
         'dynamic-option-word',
         `The computed word ${word.source} in \`${seg.head}\` could expand into options such as -exec, -X, -delete, or -rf, and Tripwire cannot see which. Put the value in double quotes so it stays one argument, assign it a literal value first, or write the options out.`,

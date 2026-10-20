@@ -33,6 +33,26 @@ interface ShellWord {
    * Each unknown segment is a SEGMENT_PLACEHOLDER; it never contains a slash.
    */
   readonly segmentTemplate?: string;
+  /**
+   * Every value a dynamic word can take when the analysis knows all of them: a variable that holds
+   * one of several literals, or is still unset on a path that skipped its assignment. An empty
+   * string stands for an unset variable. A binding carries the values of the variable, and a
+   * word carries the values of the whole word. Rules must judge every value.
+   */
+  readonly candidates?: readonly string[];
+  /** Source text of each word that a loop variable iterates over. Only a loop binding has this. */
+  readonly listSources?: readonly string[];
+  /** The single variable inside a dynamic word, with the literal text around it. */
+  readonly origin?: ShellWordOrigin;
+}
+
+interface ShellWordOrigin {
+  readonly variable: string;
+  readonly prefix: string;
+  readonly suffix: string;
+  readonly quoted: boolean;
+  /** Source text of each word that the loop variable iterates over. */
+  readonly listSources?: readonly string[];
 }
 
 interface ShellRedirect {
@@ -101,6 +121,7 @@ export type {
   ShellRedirect,
   ShellWord,
   ShellWordKind,
+  ShellWordOrigin,
   SourceRange,
 };
 
