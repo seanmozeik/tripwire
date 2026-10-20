@@ -57,7 +57,7 @@ const names = (...list: readonly string[]): ReadonlySet<string> => new Set([...l
 
 // Subcommands that only read shared GitHub state (or write only local files).
 const READ_ONLY: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-  ['pr', names('view', 'list', 'status', 'checks', 'diff')],
+  ['pr', names('view', 'list', 'status', 'checks', 'diff', 'update-branch')],
   ['issue', names('view', 'list', 'status')],
   ['repo', names('view', 'list', 'clone', 'gitignore', 'license')],
   ['release', names('view', 'list', 'download')],
@@ -104,10 +104,17 @@ const verdict = (rule: string, action: 'deny' | 'ask', message: string): GhVerdi
   message,
 });
 
+// Workflow runs are routine agent work: confirm each one instead of refusing it. `delete` stays
+// denied.
+const CONFIRMED_SUBCOMMANDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['run', new Set(['rerun', 'cancel'])],
+  ['workflow', new Set(['run', 'enable', 'disable'])],
+]);
+
 const WRITE_ADVICE: ReadonlyMap<string, string> = new Map([
   [
     'pr',
-    'Pull request writes (merge, close, edit, comment, review, create, ready, reopen) normally go through `prdr`; this one needs confirmation. Read with `gh pr view|list|status|checks|diff`.',
+    'Pull request writes (merge, close, edit, comment, review, create, ready, reopen) normally go through `prdr`; this one needs confirmation. `gh pr update-branch` needs none. `gh pr merge <number> --match-head-commit <40-hex sha>` needs none: the merge fails when the head moved. Read with `gh pr view|list|status|checks|diff`.',
   ],
   [
     'auth',
@@ -124,6 +131,9 @@ const WRITE_ADVICE: ReadonlyMap<string, string> = new Map([
     '`gh codespace` create, delete, stop, ssh, cp and code change or run code on shared state. Use `gh codespace list|view|logs` to read.',
   ],
 ]);
+
+const confirmMessage = (group: string, sub: string): string =>
+  `\`gh ${group} ${sub}\` starts, stops or switches GitHub Actions work on shared state. It needs confirmation. Read with \`gh ${group} view|list\`${group === 'run' ? ' or `gh run watch`' : ''}.`;
 
 const writeMessage = (group: string, sub: string): string =>
   WRITE_ADVICE.get(group) ??
@@ -159,6 +169,89 @@ const nestedVerdict = (group: string, sub: string, seg: ShellInvocation): GhVerd
     : verdict('gh-write', 'deny', writeMessage(group, `${sub} ${action}`));
 };
 
+const SHA_40 = /^[0-9a-f]{40}$/u;
+const PR_NUMBER = /^\d+$/u;
+const REPO_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/u;
+
+// Options of `gh pr merge` that take a value.
+const MERGE_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-b',
+  '--body',
+  '-t',
+  '--subject',
+  '-F',
+  '--body-file',
+  '--author-email',
+  '-R',
+  '--repo',
+  '--match-head-commit',
+]);
+
+interface MergeArguments {
+  readonly flags: ReadonlyMap<string, string>;
+  readonly operands: readonly string[];
+  readonly admin: boolean;
+}
+
+const mergeArguments = (args: readonly string[]): MergeArguments => {
+  const flags = new Map<string, string>();
+  const operands: string[] = [];
+  let admin = false;
+
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index] ?? '';
+    const equals = arg.startsWith('--') ? arg.indexOf('=') : -1;
+    const flag = equals === -1 ? arg : arg.slice(0, equals);
+
+    if (flag === '--admin') {
+      admin = true;
+    } else if (MERGE_VALUE_FLAGS.has(flag)) {
+      flags.set(flag, equals === -1 ? (args[(index += 1)] ?? '') : arg.slice(equals + 1));
+    } else if (!arg.startsWith('-')) {
+      operands.push(arg);
+    }
+  }
+
+  return { flags, operands, admin };
+};
+
+// `gh pr merge` that names its pull request and the head commit it expects. GitHub refuses the
+// merge when the head moved, so the merge cannot take in a commit the agent never saw. A literal
+// number (and a literal `-R` repository) keeps the target fixed. `--admin` skips the branch
+// rules, so it still needs confirmation.
+const mergeIsPinned = (seg: ShellInvocation): boolean => {
+  if (seg.words.some((word) => word.kind !== 'literal')) {
+    return false;
+  }
+
+  const { flags, operands, admin } = mergeArguments(seg.tokens.slice(3));
+  const repo = flags.get('-R') ?? flags.get('--repo');
+
+  return (
+    !admin &&
+    SHA_40.test(flags.get('--match-head-commit') ?? '') &&
+    (repo === undefined || REPO_NAME.test(repo)) &&
+    operands.length === 1 &&
+    PR_NUMBER.test(operands[0] ?? '')
+  );
+};
+
+// A subcommand that is not read-only. Pull request writes and workflow runs are routine agent
+// work: confirm each one instead of refusing it. A pinned merge needs no confirmation.
+const writeVerdict = (seg: ShellInvocation, group: string, sub: string): GhVerdict | null => {
+  if (group === 'pr' && sub === 'merge' && mergeIsPinned(seg)) {
+    return null;
+  }
+
+  if (CONFIRMED_SUBCOMMANDS.get(group)?.has(sub) === true) {
+    return verdict('gh-write', 'ask', confirmMessage(group, sub));
+  }
+
+  return group === 'pr'
+    ? verdict('gh-write', 'ask', writeMessage(group, sub))
+    : verdict('gh-write', 'deny', writeMessage(group, sub));
+};
+
 const groupVerdict = (seg: ShellInvocation, group: string, sub: string): GhVerdict | null => {
   if (group === 'alias' && sub !== 'list') {
     return verdict('gh-alias', 'deny', ALIAS_MESSAGE);
@@ -184,10 +277,7 @@ const groupVerdict = (seg: ShellInvocation, group: string, sub: string): GhVerdi
     return null;
   }
 
-  // Pull request writes are routine agent work: confirm each one instead of refusing it.
-  return group === 'pr'
-    ? verdict('gh-write', 'ask', writeMessage(group, sub))
-    : verdict('gh-write', 'deny', writeMessage(group, sub));
+  return writeVerdict(seg, group, sub);
 };
 
 const browseVerdict = (seg: ShellInvocation): GhVerdict | null =>

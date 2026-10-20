@@ -1,4 +1,4 @@
-import type { ShellInvocation, ShellProgram } from '../lib/bash';
+import { expandCandidates, type ShellInvocation, type ShellProgram } from '../lib/bash';
 import { type Decision, allow } from '../lib/decision';
 import { tarCreateDecision } from './bulk-copy';
 import { fileTransfer } from './file-transfer';
@@ -70,7 +70,11 @@ const bashRedirect = (program: ShellProgram): Decision => {
   }
 
   for (const seg of program.invocations) {
-    const decision = segmentDecision(seg, links);
+    // A word with a few known values is judged once for each value.
+    const decision =
+      (expandCandidates(seg) ?? [seg])
+        .map((variant) => segmentDecision(variant, links))
+        .find((candidate) => candidate !== null) ?? null;
 
     if (decision !== null) {
       return decision;

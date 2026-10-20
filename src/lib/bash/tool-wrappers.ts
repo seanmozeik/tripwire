@@ -33,6 +33,8 @@ interface WrapperSpec {
   readonly shell?: boolean;
   /** The wrapper may run without a command, as `ssh-agent -s` does. */
   readonly commandOptional?: boolean;
+  /** Options whose value is data that no program runs, so a computed value passes. */
+  readonly dataValues?: readonly string[];
 }
 
 const specs: Readonly<Record<string, WrapperSpec>> = {
@@ -127,11 +129,14 @@ const specs: Readonly<Record<string, WrapperSpec>> = {
   rbenv: { subcommands: ['exec'] },
   pyenv: { subcommands: ['exec'] },
   volta: { subcommands: ['run'], values: ['--node', '--npm', '--yarn', '--pnpm'] },
+  // `-w pid` and `-t seconds` only wait. Without a command, caffeinate waits and runs nothing.
   caffeinate: {
     flagBundle: /^-[dimsu]+$/u,
     subcommands: [],
     flags: ['-i', '-d', '-m', '-s', '-u'],
     values: ['-t', '-w'],
+    dataValues: ['-t', '-w'],
+    commandOptional: true,
   },
 };
 
@@ -160,7 +165,10 @@ const optionValue = (
     ? { ...word, value: word.value.slice(word.value.indexOf('=') + 1) }
     : invocation.words[cursor.index + 1];
 
-  if (target?.kind !== 'literal') {
+  if (
+    target === undefined ||
+    (target.kind !== 'literal' && spec.dataValues?.includes(flag ?? '') !== true)
+  ) {
     return false;
   }
 

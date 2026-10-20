@@ -1,5 +1,6 @@
 import { parse } from 'graphql/language/parser';
 
+import { loopIdEndpoint } from './gh-loop';
 import type { ShellInvocation, ShellWord } from './types';
 
 const readOnlyGraphql = (source: string): boolean => {
@@ -80,7 +81,9 @@ const pick = (next: string | null, current: string | null): string | null => nex
 const LITERAL_PATH_HEAD = /^[A-Za-z][^\s$`]*\//u;
 
 const isComputed = (word: ShellWord): boolean =>
-  word.kind !== 'literal' && !(word.quoted && LITERAL_PATH_HEAD.test(word.value));
+  word.kind !== 'literal' &&
+  !(word.quoted && LITERAL_PATH_HEAD.test(word.value)) &&
+  !loopIdEndpoint(word);
 
 const overridesMethod = (option: { name: string; value: string }): boolean =>
   ['-H', '--header'].includes(option.name) && METHOD_OVERRIDE_HEADER.test(option.value);

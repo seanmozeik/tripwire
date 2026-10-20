@@ -132,7 +132,7 @@ bunTest.describe('computed arguments to harmless commands', () => {
   });
 
   bunTest.test('keeps computed kill targets blocked and names the safe alternative', () => {
-    for (const command of ['kill -TERM $(cat app.pid)', 'kill $PID']) {
+    for (const command of ['kill -TERM $(cat app.list)', 'kill $PID']) {
       bunTest.expect(shellDecision(command).kind, command).toBe('deny');
       bunTest.expect(messageOf(command), command).toContain('kill <literal pid>');
     }

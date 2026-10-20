@@ -18,6 +18,7 @@ import { applyRuleAction, type RuleActions } from '../lib/rule-actions';
 import { applyShellBypass } from './bash-bypass';
 import { chmodDdDecision } from './chmod-dd';
 import { dynamicFlagDecision } from './dynamic-flags';
+import { killTargetDecision } from './kill-targets';
 
 interface Spec {
   readonly rule: string;
@@ -50,7 +51,6 @@ const STATIC_SUBCOMMAND_DEPTH: ReadonlyMap<string, number> = new Map([
 
 const STATIC_POLICY_ARGUMENTS: ReadonlySet<string> = new Set([
   'dd',
-  'kill',
   'chmod',
   'softwareupdate',
   'pmset',
@@ -165,10 +165,6 @@ const hasComputedPolicyDiscriminator = (seg: ShellInvocation): boolean => {
 };
 
 const computedArgumentMessage = (seg: ShellInvocation): string => {
-  if (seg.head === 'kill') {
-    return 'Tripwire cannot classify a computed `kill` target or signal. Read the PID first (for example `cat app.pid` or `lsof -t -i :PORT`), then run `kill <literal pid>` with the value you saw.';
-  }
-
   if (seg.head === 'chmod') {
     return 'Tripwire cannot classify computed `chmod` arguments. Use a plain mode (`+x`, `755`, `644`) with a glob under a literal directory (`S=scripts; chmod +x $S/*.sh`); recursion, setuid modes, and unresolved bases stay blocked.';
   }
@@ -590,10 +586,16 @@ const bashDeny = (program: ShellProgram, ruleActions: RuleActions = {}): Decisio
 
       hits.push(applyShellBypass(program, decision));
     } else {
-      const optionWord = dynamicFlagDecision(seg);
+      const optionWord = dynamicFlagDecision(seg, program);
 
       if (optionWord !== null) {
         hits.push(applyShellBypass(program, optionWord));
+      }
+
+      const killTarget = killTargetDecision(seg, program);
+
+      if (killTarget !== null) {
+        hits.push(applyShellBypass(program, killTarget));
       }
 
       const modeOrDevice = chmodDdDecision(seg);

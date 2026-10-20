@@ -43,6 +43,8 @@ bunTest.test.each([
   'gh pr status',
   'gh pr checks 1',
   'gh pr diff 1',
+  'gh pr update-branch 1',
+  'gh pr update-branch 1 --rebase',
   'gh issue view 1',
   'gh issue list',
   'gh issue status',
@@ -127,11 +129,6 @@ bunTest.test.each([
   'gh release delete v1',
   'gh release upload v1 file',
   'gh release edit v1',
-  'gh workflow run ci.yml',
-  'gh workflow enable ci.yml',
-  'gh workflow disable ci.yml',
-  'gh run rerun 1',
-  'gh run cancel 1',
   'gh run delete 1',
   'gh secret set NAME',
   'gh secret delete NAME',
@@ -171,6 +168,70 @@ bunTest.test.each([
   'gh skill install example/project',
 ])('denies gh write or GUI surface: %s', (command) => {
   bunTest.expect(kind(command)).toBe('deny');
+});
+
+bunTest.test.each([
+  'gh run rerun 1',
+  'gh run rerun 1 --failed',
+  'gh run cancel 1',
+  'gh workflow run ci.yml',
+  'gh workflow run ci.yml --ref main',
+  'gh workflow enable ci.yml',
+  'gh workflow disable ci.yml',
+])('asks before a workflow run change: %s', (command) => {
+  bunTest.expect(kind(command)).toBe('ask');
+});
+
+bunTest.test('the workflow run prompt names the action and a read-only alternative', () => {
+  const decision = decideBash('gh run rerun 1', {}, { cwd: '/tripwire-policy-fixture' });
+
+  bunTest.expect(JSON.stringify(decision)).toContain('gh run rerun');
+  bunTest.expect(JSON.stringify(decision)).toContain('gh run view|list');
+});
+
+const SHA = '0123456789abcdef0123456789abcdef01234567';
+
+bunTest.test.each([
+  `gh pr merge 12 --match-head-commit ${SHA}`,
+  `gh pr merge 12 --squash --match-head-commit ${SHA}`,
+  `gh pr merge 12 --match-head-commit=${SHA} --delete-branch`,
+  `gh pr merge --squash 12 --match-head-commit ${SHA} -R example/project`,
+  `gh pr merge 12 --repo example/project --match-head-commit ${SHA} --auto`,
+  `gh pr merge 12 --match-head-commit ${SHA} --subject "chore: land the change" --body "Fictional body"`,
+])('allows a merge that pins the head commit: %s', (command) => {
+  bunTest.expect(kind(command)).toBe('allow');
+});
+
+bunTest.test.each([
+  // No pin, a short or non-hex pin, or a pin that is computed.
+  'gh pr merge 12',
+  'gh pr merge 12 --squash --delete-branch',
+  'gh pr merge 12 --match-head-commit abc1234',
+  `gh pr merge 12 --match-head-commit ${SHA.toUpperCase()}`,
+  `gh pr merge 12 --match-head-commit ${SHA}0`,
+  'gh pr merge 12 --match-head-commit',
+  'gh pr merge 12 --match-head-commit "$SHA"',
+  'gh pr merge 12 --match-head-commit $(git rev-parse HEAD)',
+  // The pull request or the repository is not a literal.
+  `gh pr merge --match-head-commit ${SHA}`,
+  `gh pr merge "$PR" --match-head-commit ${SHA}`,
+  `gh pr merge 12 13 --match-head-commit ${SHA}`,
+  `gh pr merge example/project#12 --match-head-commit ${SHA}`,
+  `gh pr merge https://github.com/example/project/pull/12 --match-head-commit ${SHA}`,
+  `gh pr merge 12 --match-head-commit ${SHA} -R "$REPO"`,
+  `gh pr merge 12 --match-head-commit ${SHA} -R example`,
+  `gh pr merge 12 --match-head-commit ${SHA} --repo ../other`,
+  // `--admin` skips the branch rules.
+  `gh pr merge 12 --admin --match-head-commit ${SHA}`,
+])('still asks for a merge without a complete pin: %s', (command) => {
+  bunTest.expect(kind(command)).toBe('ask');
+});
+
+bunTest.test('the pull request prompt tells the agent how to avoid it', () => {
+  const decision = decideBash('gh pr merge 12', {}, { cwd: '/tripwire-policy-fixture' });
+
+  bunTest.expect(JSON.stringify(decision)).toContain('--match-head-commit');
+  bunTest.expect(JSON.stringify(decision)).toContain('update-branch');
 });
 
 bunTest.test('gh pr checkout asks instead of denying', () => {

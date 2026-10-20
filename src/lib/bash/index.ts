@@ -250,10 +250,13 @@ export type {
   ShellRedirect,
   ShellWord,
   ShellWordKind,
+  ShellWordOrigin,
   SourceRange,
 } from './types';
 
 export { analyzeBash } from './analyze';
+
+export { expandCandidates } from './candidate-expansion';
 
 export { DYNAMIC_VALUE } from './values';
 
