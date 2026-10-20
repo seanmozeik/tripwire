@@ -165,6 +165,15 @@ bunTest.describe('pkill and killall', () => {
       'pkill -9 -f "bun run dev"',
       'killall node',
       'killall -9 example-daemon',
+      'pkill -TERM -P 22057; kill -TERM 22057',
+      'pkill -P 22057',
+      'pkill -9 -g 4242',
+      'pkill -s 4242',
+      'pkill -t ttys004',
+      'pkill -u example-user',
+      'pkill -U 1001',
+      'pkill -P22057',
+      'pkill -u example-user -f vite',
     ]);
   });
 
@@ -175,9 +184,11 @@ bunTest.describe('pkill and killall', () => {
       'pkill -9 .',
       'pkill',
       'pkill -9',
-      'pkill -u example-user',
       'killall',
-      'killall -u example-user',
+      "pkill -P '*'",
+      'pkill -u',
+      'pkill -P "$PPID_VALUE" .',
+      'pkill -P 4242 .',
       "pkill ''",
       'pkill -f ^',
     ]);

@@ -376,9 +376,20 @@ const PATTERN_VALUE_FLAGS: ReadonlySet<string> = new Set([
   '-s',
 ]);
 
-// `pkill` and `killall` match by name, so only a missing or all-matching name is broad.
+const ATTACHED_SELECTOR = /^-(?<flag>[uUgGtP])(?<value>.+)$/u;
+const WILDCARD = /[*?[\]]/u;
+
+// A selector value names one parent, group, session, terminal or user. An empty value or a pattern
+// character would name many.
+const specificSelector = (value: string): boolean =>
+  value !== '' && !value.startsWith('-') && !WILDCARD.test(value) && /[A-Za-z0-9]/u.test(value);
+
+// `pkill` and `killall` match by name or by a selector (`-P ppid`, `-g pgrp`, `-s sid`, `-t tty`,
+// `-u user`). A call is broad when it has neither a specific selector nor a name, or when a name
+// matches everything.
 const patternDecision = (seg: ShellInvocation): Decision | null => {
   const operands: string[] = [];
+  let selected = false;
 
   for (let index = 1; index < seg.words.length; index += 1) {
     const word = seg.words[index];
@@ -387,14 +398,22 @@ const patternDecision = (seg: ShellInvocation): Decision | null => {
       return null;
     }
 
+    const attached = ATTACHED_SELECTOR.exec(word.value)?.groups;
+
     if (PATTERN_VALUE_FLAGS.has(word.value)) {
       index += 1;
+      selected ||=
+        seg.words[index]?.kind === 'literal' && specificSelector(seg.words[index]?.value ?? '');
+    } else if (attached !== undefined) {
+      selected ||= specificSelector(attached['value'] ?? '');
     } else if (!word.value.startsWith('-')) {
       operands.push(word.value);
     }
   }
 
-  return operands.length === 0 || operands.some((operand) => !specificPattern(operand))
+  const named = operands.length > 0;
+
+  return (!named && !selected) || operands.some((operand) => !specificPattern(operand))
     ? deny('kill-broad-pattern', BROAD_MESSAGE)
     : null;
 };
