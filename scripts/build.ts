@@ -17,6 +17,9 @@ import { pathToFileURL } from 'node:url';
 import packageManifest from '../package.json' with { type: 'json' };
 import { allCodeFixtures } from '../test/fixtures/code-corpus';
 
+// Smoke runs must not write to the real decision log.
+process.env['TRIPWIRE_LOG'] = '0';
+
 const packageVersion = packageManifest.version;
 
 const run = (arguments_: readonly string[], label: string, cwd = process.cwd()): void => {

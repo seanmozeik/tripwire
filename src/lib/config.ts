@@ -112,6 +112,18 @@ const ReadProtectConfigSchema = Schema.Struct({
   allowPaths: Schema.optional(Schema.Array(ReadAllowPathSchema).check(Schema.isMaxLength(64))),
 });
 
+const LogConfigSchema = Schema.Struct({
+  enabled: Schema.Boolean,
+  path: Schema.optional(
+    Schema.String.check(
+      Schema.makeFilter((value: string) =>
+        nodePath.isAbsolute(value) ? true : 'log.path must be an absolute path',
+      ),
+    ),
+  ),
+  includeAllows: Schema.optional(Schema.Boolean),
+});
+
 const ConfigSchema = Schema.Struct({
   git: Schema.optional(GitConfigSchema),
   safePaths: Schema.optional(SafePathsConfigSchema),
@@ -123,6 +135,7 @@ const ConfigSchema = Schema.Struct({
   shell: Schema.optional(ShellConfigSchema),
   inlineImports: Schema.optional(InlineImportsConfigSchema),
   readProtect: Schema.optional(ReadProtectConfigSchema),
+  log: Schema.optional(LogConfigSchema),
 });
 
 const CONFIG_PATH = `${homedir()}/.config/tripwire/config.json`;
@@ -165,6 +178,7 @@ const getDefaultConfig = (): ResolvedConfig => ({
   shell: { executionCarrierAliases: [] },
   inlineImports: { reviewedModules: [] },
   readProtect: { allowPaths: [] },
+  log: { enabled: true, includeAllows: false },
 });
 
 const mergeWithDefaults = (partial: Config): ResolvedConfig => {
@@ -191,6 +205,7 @@ const mergeWithDefaults = (partial: Config): ResolvedConfig => {
         partial.inlineImports?.reviewedModules ?? defaults.inlineImports.reviewedModules,
     },
     readProtect: { allowPaths: partial.readProtect?.allowPaths ?? defaults.readProtect.allowPaths },
+    log: partial.log ?? defaults.log,
   };
 };
 
@@ -242,6 +257,8 @@ export type SafePathsConfig = typeof SafePathsConfigSchema.Type;
 
 export type ToolPolicy = typeof ToolPolicySchema.Type;
 
+export type LogConfig = typeof LogConfigSchema.Type;
+
 export type SecretScannerConfig = typeof SecretScannerConfigSchema.Type;
 
 export type InlineImportsConfig = typeof InlineImportsConfigSchema.Type;
@@ -266,6 +283,7 @@ export interface ResolvedConfig {
   readonly shell: { readonly executionCarrierAliases: readonly ExecutionCarrierAlias[] };
   readonly inlineImports: { readonly reviewedModules: readonly ReviewedModule[] };
   readonly readProtect: { readonly allowPaths: readonly string[] };
+  readonly log: LogConfig;
 }
 
 export type { ConfigLoad };

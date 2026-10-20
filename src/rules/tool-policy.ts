@@ -37,25 +37,37 @@ const matches = (segment: ShellInvocation, policy: ToolPolicy): boolean => {
   );
 };
 
-// A package-manager policy yields only to a project that declares the same
-// manager as the command. `pnpx` belongs to pnpm and `npx` to npm.
-const OWN_MANAGER: Readonly<Record<string, PackageManagerName>> = {
-  npm: 'npm',
-  npx: 'npm',
-  pnpm: 'pnpm',
-  pnpx: 'pnpm',
-  yarn: 'yarn',
-};
+// A package-manager policy with no `unlessProject` yields to any project that
+// declares a non-bun manager. `npm` and `npx` never need to be rewritten to
+// `bun` inside an npm, pnpm, or yarn project.
+const DEFAULT_UNLESS: readonly PackageManagerName[] = ['npm', 'pnpm', 'yarn'];
 
-// Read-only registry queries that never need npm. `pack:remote` only exempts
-// `npm pack <registry package spec>`; packing the working directory, a path,
-// a URL, or a git spec still applies the policy.
+const PACKAGE_MANAGER_HEADS: ReadonlySet<string> = new Set(['npm', 'npx', 'pnpm', 'pnpx', 'yarn']);
+
+// Npm subcommands with no bun equivalent, or that only read the registry or
+// the config. `config:get`, `config:list`, `config:ls`, and `audit:signatures`
+// name a subcommand and its first argument; `config set`, `edit`, and `delete`
+// stay denied because `script-shell` and `registry` change what npm runs.
+// `pack:remote` exempts only `npm pack <registry package spec>`; `pack` exempts
+// every form.
 const DEFAULT_NPM_EXEMPT_SUBCOMMANDS: readonly string[] = [
   'view',
   'info',
   'show',
   'search',
-  'pack:remote',
+  'pack',
+  'publish',
+  'cache',
+  'whoami',
+  'login',
+  'dist-tag',
+  'owner',
+  'token',
+  'access',
+  'config:get',
+  'config:list',
+  'config:ls',
+  'audit:signatures',
 ];
 
 // These flags redirect npm configuration, so the shipped exemptions ignore
@@ -143,6 +155,12 @@ const isExemptSubcommand = (
     return true;
   }
 
+  const [first] = rest;
+
+  if (first !== undefined && exempt.includes(`${subcommand}:${first}`)) {
+    return true;
+  }
+
   return (
     exempt.includes(`${subcommand}:remote`) &&
     rest.length > 0 &&
@@ -151,8 +169,8 @@ const isExemptSubcommand = (
 };
 
 const projectOverrides = (segment: ShellInvocation, policy: ToolPolicy): boolean => {
-  const own = OWN_MANAGER[segment.head];
-  const unless = policy.unlessProject ?? (own === undefined ? [] : [own]);
+  const unless =
+    policy.unlessProject ?? (PACKAGE_MANAGER_HEADS.has(segment.head) ? DEFAULT_UNLESS : []);
 
   if (unless.length === 0) {
     return false;

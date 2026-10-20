@@ -202,7 +202,8 @@ Personal workflow preferences belong in `~/.config/tripwire/config.json`. A miss
       { "path": "/Users/example/bin/helper.ts", "sha256": "<sha256 of the reviewed file>" }
     ]
   },
-  "readProtect": { "allowPaths": ["~/.local/share/example/fake-seeds"] }
+  "readProtect": { "allowPaths": ["~/.local/share/example/fake-seeds"] },
+  "log": { "enabled": true, "includeAllows": false }
 }
 ```
 
@@ -236,14 +237,27 @@ Tripwire does not read HEAD to determine the current branch. Allowing `git-cherr
 
 A tool policy also accepts these optional keys:
 
-- `unlessProject`: a list of `bun`, `npm`, `pnpm`, or `yarn`. The policy is skipped (allow, no warning) when the project the command runs in declares one of these managers. Tripwire resolves the command's working directory, applies `--dir`, `-C`, `--prefix`, or `--cwd`, walks up to the nearest `package.json`, and reads its `packageManager` field. Without the field it uses the nearest lockfile (`bun.lock`, `bun.lockb`, `pnpm-lock.yaml`, `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`) next to or above that file. The skip is ignored when the evidence conflicts: a symlinked `package.json`, a `packageManager` field that disagrees with the nearest lockfile, or lockfiles for several managers. When the key is absent, a policy for `npm`/`npx`, `pnpm`/`pnpx`, or `yarn` skips only projects that declare that same manager, so `npm` in a pnpm project is still denied. Set `[]` to turn this off. An unresolved directory (for example `-C "$DIR"`) never skips the policy.
-- `exemptSubcommands`: a list of subcommand names the policy ignores, such as `["audit"]`. The entry `pack:remote` exempts `pack` only when every argument is a registry package name with an optional version or dist-tag (`name`, `@scope/name`, `name@1.2.3`, `name@latest`); paths, URLs, git specs, and `owner/repo` shorthand stay denied. When the key is absent, `npm` exempts only `view`, `info`, `show`, `search`, and `pack:remote`, because they read the registry. These shipped exemptions do not apply when the command sets `--registry`, `--userconfig`, `--globalconfig`, `--prefix`, or `--cache`. `config`, `ping`, and `whoami` are never exempt unless you list them. `npm view`, `npm info`, and `npm show` still emit the `consider-bun-info` hint, which suggests `bun info <package>`. Set `[]` to turn this off.
+- `unlessProject`: a list of `bun`, `npm`, `pnpm`, or `yarn`. The policy is skipped (allow, no warning) when the project the command runs in declares one of these managers. Tripwire resolves the command's working directory (including `cd X &&`), applies `--dir`, `-C`, `--prefix`, or `--cwd`, walks up to the nearest `package.json`, and reads its `packageManager` field. Without the field it uses the nearest lockfile (`bun.lock`, `bun.lockb`, `pnpm-lock.yaml`, `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`) next to or above that file. The skip is ignored when the evidence conflicts: a symlinked `package.json`, a `packageManager` field that disagrees with the nearest lockfile, or lockfiles for several managers. When the key is absent, a policy for `npm`/`npx`, `pnpm`/`pnpx`, or `yarn` skips any project that declares `npm`, `pnpm`, or `yarn`. A `bun` project, a mixed project, and a directory with no `package.json` keep the policy. Set `[]` to turn this off. An unresolved directory (for example `-C "$DIR"`) never skips the policy.
+- `exemptSubcommands`: a list of subcommand names the policy ignores, such as `["audit"]`. An entry `name:argument` exempts the subcommand only with that first argument (`config:get`, `audit:signatures`). The entry `pack:remote` exempts `pack` only when every argument is a registry package name with an optional version or dist-tag. When the key is absent, `npm` exempts `view`, `info`, `show`, `search`, `pack`, `publish`, `cache`, `whoami`, `login`, `dist-tag`, `owner`, `token`, `access`, `config get`, `config list`, `config ls`, and `audit signatures`, because they read the registry or have no bun equivalent. These shipped exemptions do not apply when the command sets `--registry`, `--userconfig`, `--globalconfig`, `--prefix`, or `--cache`. `config set`, `config edit`, `config delete`, `ping`, and `audit` stay denied unless you list them. `npm view`, `npm info`, and `npm show` still emit the `consider-bun-info` hint, which suggests `bun info <package>`. Set `[]` to turn this off.
 
 The advisory hints `consider-rg`, `consider-fd`, `consider-duf`, `consider-procs`, `consider-dust`, `consider-bun-info`, and `rg-r-is-replace` show once for each session and rule. Tripwire keys on `session_id` and falls back to the working directory and tool name. It keeps a small state file in the OS temporary directory, expires entries after six hours, caps it at 500 entries, and shows the hint again when the file cannot be read or written. A deny or ask is never throttled.
 
 The lazy-code warning ignores `fallback` when it is an identifier in code (`fallback` parameter, `x ?? fallback`). It still flags `fallback` in comments and string literals. The warning lists only the lines that matched.
 
 Custom blocked commands can use `requiresFlags` and `forbidsFlagValues`. Patterns are parsed as shell tokens, so `git push` matches that command path and does not match `git push-mirror`.
+
+### Decision log
+
+Tripwire appends one JSON line for each hook decision that is not a plain allow (`warn`, `ask`, `deny`) to `$XDG_STATE_HOME/tripwire/decisions.jsonl`. The default is `~/.local/state/tripwire/decisions.jsonl`. Each line has `ts`, `host`, `tool`, `decision`, `rule`, `command` or `path`, `cwd`, and `session_id`. Tripwire scrubs common credential shapes, cuts `command` and `path` at 400 characters, and never records Write or Edit content or tool output. The file rotates at 5 MiB and keeps one `.1` file. Every write is one append, and any write error is ignored, so the log never blocks a tool call.
+
+The `log` config key takes `enabled` (required, default `true`), `path` (an absolute path), and `includeAllows` (default `false`; also logs plain allows). The environment variable `TRIPWIRE_LOG=0` turns logging off. Only the hook writes the log. `tripwire test` does not.
+
+```bash
+tripwire stats --since 24h
+tripwire stats --since 7d --json
+```
+
+`tripwire stats` prints counts by decision and by rule, with the five most frequent commands or paths for each rule. `--file` reads another log.
 
 ## Rule bypass
 

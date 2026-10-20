@@ -17,6 +17,7 @@ import { Effect, Option } from 'effect';
 import { Argument, Command, Flag } from 'effect/cli';
 
 import pkg from '../../package.json' with { type: 'json' };
+import { currentEnvironment } from '../lib/environment';
 import {
   installAll,
   installClaude,
@@ -26,6 +27,7 @@ import {
   installPi,
 } from '../lib/install';
 import { runCheckedScript } from './run-script';
+import { runStats } from './stats';
 
 const hookCommand = (): string[] => {
   const isBunCli = /(?:^|[/\\])bun(?:\.exe)?$/iu.test(process.execPath);
@@ -146,6 +148,7 @@ const runTest = (config: {
     const result = Bun.spawnSync(hookCommand(), {
       stdin: new TextEncoder().encode(JSON.stringify(event)),
       timeout: 10_000,
+      env: { ...currentEnvironment(), TRIPWIRE_LOG: '0' },
       stdout: 'pipe',
       stderr: 'pipe',
     });
@@ -307,9 +310,25 @@ const runScriptCommand = Command.make(
   Command.withDescription('Inspect one script snapshot, then execute those exact bytes with Bash'),
 );
 
+const statsCommand = Command.make(
+  'stats',
+  {
+    file: Flag.String('file').pipe(
+      Flag.optional,
+      Flag.withDescription('Decision log to read (default: the configured log path)'),
+    ),
+    json: Flag.Boolean('json').pipe(Flag.withDefault(false), Flag.withDescription('Print JSON')),
+    since: Flag.String('since').pipe(
+      Flag.withDefault('24h'),
+      Flag.withDescription('Window such as 30m, 24h, or 7d'),
+    ),
+  },
+  ({ file, json, since }) => runStats({ file: Option.getOrUndefined(file), json, since }),
+).pipe(Command.withDescription('Summarise logged ask, deny, and warn decisions by rule'));
+
 const app = Command.make('tripwire').pipe(
   Command.withDescription('Opinionated hooks dispatcher for AI coding agents'),
-  Command.withSubcommands([testCommand, installCommand, runScriptCommand]),
+  Command.withSubcommands([testCommand, installCommand, runScriptCommand, statsCommand]),
 );
 
 const program = Command.run(app, { version: pkg.version });

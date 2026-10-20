@@ -10,6 +10,8 @@ This release follows the [19 October blocked-call review](docs/friction-2026-10-
 
 ### Added
 
+- Add a decision log. Tripwire appends one JSON line for each `warn`, `ask`, and `deny` decision to `$XDG_STATE_HOME/tripwire/decisions.jsonl` (default `~/.local/state/tripwire/decisions.jsonl`). It scrubs secrets, cuts text at 400 characters, rotates at 5 MiB, and ignores write errors. The `log` config key (`enabled`, `path`, `includeAllows`) and `TRIPWIRE_LOG=0` control it. `tripwire test` and the build smoke tests do not write it.
+- Add `tripwire stats [--since 24h] [--json] [--file path]`. It prints counts by decision and rule with the top five example commands for each rule.
 - Check Git state before a decision. `commit --amend` passes when HEAD is on no remote ref. `branch -D` passes when the tip is on a remote ref or merged. `reset --hard` passes on a clean tree when no commit is lost. `checkout` and `restore` pass when the paths have no uncommitted change. Any probe failure keeps the earlier deny. The probe uses no shell, a scrubbed environment, and no user hooks.
 - Gate program execution on every Git command: `-c` keys and environment variables that name a program or path, aliases (`-c alias.*`, `GIT_CONFIG_*`, and aliases from config, which are resolved and judged), `fetch` and `pull` options and refspecs, `ext::` and other helper remotes, editors, `difftool`, `bisect run`, `submodule foreach`, and `git config --list`.
 - Classify read-only Git plumbing as free reads and handle `git apply` of a literal patch file. Allow `apply -R` for a patch the same command saved.
@@ -30,6 +32,8 @@ This release follows the [19 October blocked-call review](docs/friction-2026-10-
 
 ### Changed
 
+- A package-manager tool policy with no `unlessProject` now skips any project that declares `npm`, `pnpm`, or `yarn` (by `packageManager` field or lockfile), not only the same manager. `npx tsc` and `pnpm install` no longer trip `use-bunx-not-npx` and `use-bun-not-npm` in a pnpm project. Bun projects, mixed lockfiles, and directories with no `package.json` keep the denial.
+- The shipped `npm` exemptions now also cover `pack` (every form), `publish`, `cache`, `whoami`, `login`, `dist-tag`, `owner`, `token`, `access`, `config get|list|ls`, and `audit signatures`. `config set|edit|delete` stay denied.
 - Library, launcher and Pi extension builds use tsdown. Declarations ship as `dist/index.d.ts` (was `dist/types/`).
 - Match `rm` safe scopes (`node_modules`, `build`, `DerivedData`, `.cloudflare`, and others) at any path segment inside a project. A project cwd needs a project marker. Temp roots themselves cannot be deleted.
 - Resolve several variables in one word, `for` loops over literal lists, `..`, `~`, `$TMPDIR`, one dynamic path segment under a literal directory, globs, `rsync --files-from`, and `readlink -f` in redirect and transfer targets.
