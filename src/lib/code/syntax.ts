@@ -19,11 +19,16 @@ const failInspection = (message: string): never => {
   throw new CodeInspectionError(message);
 };
 
+const COMMENTS = new Set(['Comment', 'LineComment', 'BlockComment']);
+
+// Comments carry no behavior, so no handler should see one between arguments or items.
 const children = (node: SyntaxNode): SyntaxNode[] => {
   const result: SyntaxNode[] = [];
 
   for (let child = node.firstChild; child !== null; child = child.nextSibling) {
-    result.push(child);
+    if (!COMMENTS.has(child.name)) {
+      result.push(child);
+    }
   }
 
   return result;

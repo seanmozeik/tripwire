@@ -1,6 +1,7 @@
 import path from 'node:path';
 
 import type { CallSignature } from './arguments';
+import { hashConstructor } from './builtins';
 import { data, requireData } from './data';
 import { recordOperation, type OperationContext } from './operations';
 import { failInspection } from './syntax';
@@ -51,6 +52,24 @@ const pythonSignatures: Readonly<Record<string, CallSignature>> = {
   'glob.iglob': { parameters: ['pathname'], options: { recursive: inert } },
   'difflib.unified_diff': diffSignature,
   'difflib.context_diff': diffSignature,
+  // The factory is a built-in type name. Any other callable would run inside the instance.
+  'dataclasses.field': {
+    parameters: [],
+    options: {
+      default_factory: (value: Value) => {
+        if (
+          value.kind !== 'symbol' ||
+          !['list', 'dict', 'set', 'tuple', 'int', 'float', 'str', 'bool'].includes(value.name)
+        ) {
+          failInspection('A dataclass field factory must be a built-in type name.');
+        }
+      },
+    },
+    anyOption: inert,
+  },
+  'hmac.new': { parameters: ['key', 'msg', 'digestmod'] },
+  'io.StringIO': { parameters: ['initial_value'], options: { newline: inert } },
+  'io.BytesIO': { parameters: ['initial_bytes'] },
   'csv.reader': csvSignature(['csvfile', 'dialect']),
   'csv.DictReader': csvSignature(['f', 'fieldnames', 'restkey', 'restval', 'dialect']),
   'csv.writer': csvSignature(['csvfile', 'dialect']),
@@ -61,7 +80,9 @@ const pythonSignatures: Readonly<Record<string, CallSignature>> = {
 };
 
 const isStream = (value: Value | undefined, names: readonly string[]): boolean =>
-  value?.kind === 'file' || (value?.kind === 'symbol' && names.includes(value.name));
+  value?.kind === 'file' ||
+  (value?.kind === 'builtin' && value.name === 'io-buffer') ||
+  (value?.kind === 'symbol' && names.includes(value.name));
 
 // CSV readers decode rows into inert data. Writers serialize inert rows to a
 // file handle whose open() call was already checked, or to standard output.
@@ -90,9 +111,6 @@ const csvCall = (name: string, args: readonly Value[]): Value | null => {
 
   return null;
 };
-
-const hashConstructor =
-  /^hashlib\.(?:md5|sha1|sha224|sha256|sha384|sha512|sha3_224|sha3_256|sha3_384|sha3_512|shake_128|shake_256|blake2b|blake2s|new)$/u;
 
 const collectionsCall = (name: string, args: readonly Value[]): Value | null => {
   if (name === 'collections.Counter') {

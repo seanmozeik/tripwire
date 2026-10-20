@@ -50,6 +50,7 @@ This release follows the [19 October blocked-call review](docs/friction-2026-10-
 
 ### Fixed
 
+- Accept ordinary Python standard-library work in inline code. The 57 false blocks of one day came from `uuid`, `time.mktime`, `re.subn`, `secrets`, `io`, `Module "…" can execute code that was not inspected`, comments inside brackets or call arguments, `del name`, generators, computed dictionary keys, and keyword arguments on data methods. Pure calls are now modelled for `uuid`, `time`, `re`, `secrets`, `math`, `statistics`, `itertools`, `functools`, `operator`, `struct`, `binascii`, `hmac`, `hashlib`, `unicodedata`, `decimal`, `fractions`, `string`, `base64`, `urllib.parse`, `dataclasses`, `enum`, and `typing`. `io.StringIO` and `io.BytesIO` work as in-memory buffers (also for `csv`); `io.open` and `io.FileIO` stay uninspected. Field-only `Enum`, `NamedTuple`, `TypedDict`, and `@dataclass` classes pass. The evaluation CPU budget rises from 40 ms to 100 ms. Process, socket, `ctypes`, `importlib`, `pickle`, `marshal`, `eval`, `exec`, `urllib.request`, `http.*`, and every third-party module (PIL included) stay denied, and paired tests prove each.
 - Deduplicate secret findings and redact in one pass. Repeated secrets no longer produce nested `[REDACTED:…]` tags.
 - Emit post-tool warnings. They were dropped before.
 - Allow a `secrets.json` scratch file under a temporary directory.
