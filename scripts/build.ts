@@ -369,7 +369,6 @@ const compileWorkspace = mkdtempSync(path.join(tmpdir(), 'tripwire-build-'));
 const stagedDist = path.join(compileWorkspace, 'dist');
 const stagedNative = path.join(compileWorkspace, 'native', 'tripwire');
 const stagedPortable = path.join(stagedDist, 'tripwire.js');
-const stagedLibrary = path.join(stagedDist, 'index.js');
 const stagedExtension = path.join(stagedDist, 'tripwire-pi.js');
 const launcherSmokeRoot = path.join(compileWorkspace, 'launcher-smoke');
 const launcherSmokeDist = path.join(launcherSmokeRoot, 'dist');
@@ -456,8 +455,6 @@ try {
   const stagedCliLauncher = path.join(stagedDist, 'tripwire-cli.js');
   const stagedHookLauncher = path.join(stagedDist, 'tripwire-hook.js');
   chmodSync(stagedPortable, 0o755);
-  chmodSync(stagedCliLauncher, 0o755);
-  chmodSync(stagedHookLauncher, 0o755);
 
   run([stagedNative, '--version'], 'Tripwire native version smoke test');
   assertAllowed(
@@ -576,21 +573,19 @@ try {
   smokePackageScripts([stagedNative]);
   smokePackageScripts([process.execPath, stagedPortable]);
 
-  const library: unknown = await import(
-    `${pathToFileURL(stagedLibrary).href}?build=${Date.now().toString()}`
+  run(
+    ['bun', path.join(projectDirectory, 'scripts', 'check-built-package.ts'), stagedDist],
+    'Tripwire built package check',
+    compileWorkspace,
   );
 
-  if (
-    typeof library !== 'object' ||
-    library === null ||
-    !('decide' in library) ||
-    typeof library.decide !== 'function' ||
-    !('decideBash' in library) ||
-    typeof library.decideBash !== 'function' ||
-    !('loadConfig' in library) ||
-    typeof library.loadConfig !== 'function'
-  ) {
-    throw new Error('Tripwire library export smoke test failed');
+  // The library also loads under Node, because Pi hosts may run there.
+  for (const runtime of ['bun', 'node']) {
+    run(
+      [runtime, path.join(projectDirectory, 'scripts', 'check-built-runtime.ts'), stagedDist],
+      `Tripwire built library ${runtime} check`,
+      compileWorkspace,
+    );
   }
 
   mkdirSync(launcherSmokeDist, { recursive: true });
