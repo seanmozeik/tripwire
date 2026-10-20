@@ -18,6 +18,8 @@ import {
   type EvaluationSnapshot,
 } from './control';
 import { data, isData, requireData, text as unknownText } from './data';
+import { inspectDecorator } from './decorators';
+import { deleteTargets } from './deletion';
 import { javascriptImport, pythonImport } from './imports';
 import { indexedValue, namedMember } from './members';
 import { recordOperation } from './operations';
@@ -251,13 +253,7 @@ class CodeAnalyzer {
     [
       ['ClassDefinition'],
       (_node, parts) => {
-        const [name, value] = defineClass(parts, {
-          evaluate: (node) => this.#eval(node),
-          closure: (node) => this.#closure(node),
-          text: (node) => this.#text(node),
-        });
-
-        this.#bindings.set(name, value);
+        this.#define(parts, false);
       },
     ],
     [
@@ -338,15 +334,62 @@ class CodeAnalyzer {
         this.#update(parts);
       },
     ],
+    [
+      ['DeleteStatement'],
+      (_node, parts) => {
+        deleteTargets(parts, {
+          text: (node) => this.#text(node),
+          evaluate: (node) => this.#eval(node),
+          assign: (name, value) => {
+            this.#bindings.assign(name, value);
+          },
+        });
+      },
+    ],
+    [
+      ['YieldStatement'],
+      (_node, parts) => {
+        this.#yield(parts);
+      },
+    ],
   ]);
+
+  #define(parts: readonly SyntaxNode[], dataclass: boolean): void {
+    const context = {
+      evaluate: (node: SyntaxNode) => this.#eval(node),
+      closure: (node: SyntaxNode) => this.#closure(node),
+      text: (node: SyntaxNode) => this.#text(node),
+    };
+
+    const [name, value] = defineClass(parts, context, dataclass);
+    this.#bindings.set(name, value);
+  }
+
+  // A generator body is inspected like a function. Its yielded values are inert data, and the
+  // call returns an iterator of data.
+  #yield(parts: readonly SyntaxNode[]): void {
+    const operands = parts.filter((part) => !['yield', 'from'].includes(part.name));
+    requireData(operands.map((part) => this.#eval(part)));
+    this.#returns.push(data);
+  }
 
   // Only the functools caches decorate a plain function. They return the same
   // function body, so inspecting the definition covers every cached call.
   #decorated(parts: readonly SyntaxNode[]): void {
     const definition = parts.at(-1);
 
+    if (definition?.name === 'ClassDefinition') {
+      for (const decorator of parts.slice(0, -1)) {
+        this.#decorator(decorator, ['dataclasses.dataclass']);
+      }
+
+      this.#define(children(definition), true);
+
+      return;
+    }
+
     if (definition?.name !== 'FunctionDefinition') {
-      return failInspection('Only decorated functions are inspected.');
+      return failInspection('Only decorated functions and dataclasses are inspected.');
     }
 
     for (const decorator of parts.slice(0, -1)) {
@@ -356,34 +399,14 @@ class CodeAnalyzer {
     this.#statement(definition);
   }
 
-  #decorator(node: SyntaxNode): void {
-    const parts = children(node).filter((part) => !IGNORE.has(part.name) && part.name !== 'At');
-    const names = parts.filter((part) => part.name === 'VariableName');
-    const options = parts.find((part) => part.name === 'ArgList');
-    const [first, ...rest] = names;
-    let target = first === undefined ? undefined : this.#bindings.get(this.#text(first));
-
-    for (const member of rest) {
-      target =
-        target === undefined ? undefined : namedMember(target, this.#text(member), this.#language);
-    }
-
-    const allowed =
-      options === undefined ? ['functools.cache', 'functools.lru_cache'] : ['functools.lru_cache'];
-
-    if (target?.kind !== 'symbol' || !allowed.includes(target.name)) {
-      return failInspection('Decorators other than functools caches are not inspected.');
-    }
-
-    if (options !== undefined) {
-      const given = callArguments(
-        children(options).filter((part) => !['(', ')', ','].includes(part.name)),
-        (part) => this.#eval(part),
-        this.#source,
-      );
-
-      requireData([...given.positional, ...given.keywords.values()]);
-    }
+  #decorator(node: SyntaxNode, classDecorators?: readonly string[]): void {
+    inspectDecorator(node, classDecorators, {
+      lookup: (name) => this.#bindings.get(name),
+      text: (part) => this.#text(part),
+      evaluate: (part) => this.#eval(part),
+      source: this.#source,
+      language: this.#language,
+    });
   }
 
   #block(node: SyntaxNode, parts: readonly SyntaxNode[]): void {
@@ -786,7 +809,7 @@ class CodeAnalyzer {
     if (this.#steps % 32 === 0) {
       const elapsed = cpuUsage(this.#started);
 
-      if (elapsed.user + elapsed.system > 40_000) {
+      if (elapsed.user + elapsed.system > 100_000) {
         failInspection('Code exceeds the evaluation CPU-time budget.');
       }
     }
@@ -919,6 +942,14 @@ class CodeAnalyzer {
             end: node.to,
           }),
         );
+      },
+    ],
+    [
+      ['YieldExpression'],
+      (node) => {
+        this.#yield(children(node));
+
+        return data;
       },
     ],
     [

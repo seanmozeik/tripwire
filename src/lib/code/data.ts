@@ -237,6 +237,82 @@ const javascriptDataMethod = (
   return name === 'includes' || JS_PURE_ARRAY_METHODS.has(name) ? data : null;
 };
 
+// Methods of stdlib values held as inert data: numbers (decimal, fractions), dates, sets, lists,
+// templates, and structs. None reads or writes outside the value, and every argument is data.
+const PYTHON_DATA_METHODS: ReadonlySet<string> = new Set([
+  'quantize',
+  'to_integral_value',
+  'to_integral_exact',
+  'sqrt',
+  'as_tuple',
+  'as_integer_ratio',
+  'is_nan',
+  'is_finite',
+  'is_infinite',
+  'adjusted',
+  'compare',
+  'copy_abs',
+  'limit_denominator',
+  'bit_length',
+  'bit_count',
+  'to_bytes',
+  'hex',
+  'fromhex',
+  'conjugate',
+  'strftime',
+  'isoformat',
+  'astimezone',
+  'timestamp',
+  'weekday',
+  'isoweekday',
+  'isocalendar',
+  'timetuple',
+  'utctimetuple',
+  'toordinal',
+  'total_seconds',
+  'utcoffset',
+  'date',
+  'time',
+  'copy',
+  'update',
+  'pop',
+  'popitem',
+  'append',
+  'extend',
+  'insert',
+  'remove',
+  'add',
+  'discard',
+  'union',
+  'intersection',
+  'difference',
+  'symmetric_difference',
+  'issubset',
+  'issuperset',
+  'isdisjoint',
+  'reverse',
+  'clear',
+  'translate',
+  'maketrans',
+  'isidentifier',
+  'istitle',
+  'isprintable',
+  'isascii',
+  'format_map',
+  'fullmatch',
+  'expand',
+  'span',
+  'pack',
+  'unpack',
+  'unpack_from',
+  'iter_unpack',
+  'substitute',
+  'safe_substitute',
+  'elements',
+  'subtract',
+  'total',
+]);
+
 const dataMethod = (
   receiver: Value,
   name: string,
@@ -274,6 +350,10 @@ const dataMethod = (
       receiver.opaque = true;
     }
 
+    return data;
+  }
+
+  if (language === 'python' && PYTHON_DATA_METHODS.has(name) && isData(receiver)) {
     return data;
   }
 

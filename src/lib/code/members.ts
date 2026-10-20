@@ -141,6 +141,55 @@ const namedMember = (value: Value, member: string, language: CodeLanguage): Valu
   return dataMember(value, member, language);
 };
 
+// Attributes of inert stdlib values (UUID, Fraction, match objects, struct_time, stat results).
+const PYTHON_DATA_PROPERTIES: ReadonlySet<string> = new Set([
+  'st_size',
+  'st_mtime',
+  'st_mode',
+  'year',
+  'month',
+  'day',
+  'size',
+  'hex',
+  'int',
+  'bytes',
+  'urn',
+  'version',
+  'node',
+  'fields',
+  'numerator',
+  'denominator',
+  'real',
+  'imag',
+  'pattern',
+  'flags',
+  'groups',
+  'groupindex',
+  'lastindex',
+  'lastgroup',
+  'string',
+  'tm_year',
+  'tm_mon',
+  'tm_mday',
+  'tm_hour',
+  'tm_min',
+  'tm_sec',
+  'tm_wday',
+  'tm_yday',
+  'tm_isdst',
+  'args',
+  'scheme',
+  'netloc',
+  'path',
+  'query',
+  'fragment',
+  'hostname',
+  'port',
+  'username',
+  'password',
+  'params',
+]);
+
 const dataMember = (value: Value, member: string, language: CodeLanguage): Value => {
   if (value.kind === 'environment') {
     environmentName({ kind: 'string', value: member });
@@ -158,7 +207,9 @@ const dataMember = (value: Value, member: string, language: CodeLanguage): Value
 
   if (
     isData(value) &&
-    ['st_size', 'st_mtime', 'st_mode', 'year', 'month', 'day', 'size'].includes(member)
+    (language === 'python'
+      ? PYTHON_DATA_PROPERTIES.has(member)
+      : ['st_size', 'st_mtime', 'st_mode', 'year', 'month', 'day', 'size'].includes(member))
   ) {
     return data;
   }

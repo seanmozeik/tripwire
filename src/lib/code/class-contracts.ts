@@ -68,10 +68,126 @@ const classContract = (
   return baseClassContract(context.evaluate(base));
 };
 
+// Enum, NamedTuple, TypedDict, and dataclass bodies that only declare fields. Without methods
+// there is no user code to run, so the class and its instances are inert records.
+const RECORD_BASES: ReadonlySet<string> = new Set([
+  'enum.Enum',
+  'enum.IntEnum',
+  'enum.StrEnum',
+  'enum.Flag',
+  'enum.IntFlag',
+  'typing.NamedTuple',
+  'typing.TypedDict',
+]);
+
+const ANNOTATION_NODES: ReadonlySet<string> = new Set([
+  'TypeDef',
+  ':',
+  'VariableName',
+  'PropertyName',
+  'MemberExpression',
+  '.',
+  '[',
+  ']',
+  ',',
+  'String',
+  'None',
+  'Number',
+  'Boolean',
+  'TupleExpression',
+  'ArrayExpression',
+  'BinaryExpression',
+  'ArithOp',
+  '|',
+  '(',
+  ')',
+]);
+
+const plainAnnotation = (node: SyntaxNode): boolean =>
+  ANNOTATION_NODES.has(node.name) && children(node).every((part) => plainAnnotation(part));
+
+const recordField = (member: SyntaxNode, context: ClassContext): boolean => {
+  if (member.name === 'PassStatement') {
+    return true;
+  }
+
+  const [first] = children(member);
+
+  if (member.name === 'ExpressionStatement') {
+    return first?.name === 'String';
+  }
+
+  if (member.name !== 'AssignStatement') {
+    return false;
+  }
+
+  const [name, ...rest] = children(member);
+  const annotation = rest.find((part) => part.name === 'TypeDef');
+  const assign = rest.findIndex((part) => part.name === 'AssignOp');
+  const values = assign === -1 ? [] : rest.slice(assign + 1);
+
+  if (
+    name?.name !== 'VariableName' ||
+    (annotation !== undefined && !plainAnnotation(annotation)) ||
+    values.length > 1
+  ) {
+    return false;
+  }
+
+  requireData(values.map((value) => context.evaluate(value)));
+
+  return true;
+};
+
+const recordClass = (
+  parts: readonly SyntaxNode[],
+  context: ClassContext,
+  dataclass: boolean,
+): readonly [string, Value] | null => {
+  const name = parts.find((part) => part.name === 'VariableName');
+  const body = parts.find((part) => part.name === 'Body');
+  const bases = parts.find((part) => part.name === 'ArgList');
+
+  if (name === undefined || body === undefined) {
+    return null;
+  }
+
+  if (bases === undefined ? !dataclass : dataclass) {
+    return null;
+  }
+
+  if (bases !== undefined) {
+    const values = children(bases).filter((part) => !['(', ')'].includes(part.name));
+    const [base] = values;
+    const target = values.length === 1 && base !== undefined ? context.evaluate(base) : undefined;
+
+    if (target?.kind !== 'symbol' || !RECORD_BASES.has(target.name)) {
+      return null;
+    }
+  }
+
+  const members = children(body).filter((part) => part.name !== ':');
+
+  return members.every((member) => recordField(member, context))
+    ? [context.text(name), { kind: 'builtin', name: 'record-class' }]
+    : null;
+};
+
 const defineClass = (
   parts: readonly SyntaxNode[],
   context: ClassContext,
+  dataclass = false,
 ): readonly [string, Value] => {
+  const record = recordClass(parts, context, dataclass);
+
+  if (record !== null) {
+    return record;
+  }
+
+  if (dataclass) {
+    return failInspection('Only field-only dataclasses are inspected.');
+  }
+
   const name = parts.find((part) => part.name === 'VariableName');
   const body = parts.find((part) => part.name === 'Body');
 

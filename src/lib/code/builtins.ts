@@ -5,6 +5,16 @@ import { failInspection } from './syntax';
 import { transpiler, transpile } from './transpiler';
 import type { Value } from './types';
 
+const hashConstructor =
+  /^hashlib\.(?:md5|sha1|sha224|sha256|sha384|sha512|sha3_224|sha3_256|sha3_384|sha3_512|shake_128|shake_256|blake2b|blake2s|new)$/u;
+
+const PURE_FACTORIES: ReadonlySet<string> = new Set([
+  'operator.itemgetter',
+  'operator.attrgetter',
+  'operator.methodcaller',
+  'functools.cmp_to_key',
+]);
+
 const builtinExceptions: ReadonlySet<string> = new Set([
   'BaseException',
   'BaseExceptionGroup',
@@ -91,6 +101,90 @@ const isBuiltinException = (value: Value): boolean =>
 
 // Each entry is a callable contract. Import permission never authorizes a module's members.
 const pureMembers = {
+  uuid: ['uuid1', 'uuid3', 'uuid4', 'uuid5', 'UUID'],
+  secrets: [
+    'token_hex',
+    'token_urlsafe',
+    'token_bytes',
+    'choice',
+    'randbelow',
+    'randbits',
+    'compare_digest',
+  ],
+  operator: [
+    'add',
+    'sub',
+    'mul',
+    'truediv',
+    'floordiv',
+    'mod',
+    'pow',
+    'matmul',
+    'neg',
+    'pos',
+    'abs',
+    'not_',
+    'truth',
+    'eq',
+    'ne',
+    'lt',
+    'le',
+    'gt',
+    'ge',
+    'and_',
+    'or_',
+    'xor',
+    'inv',
+    'invert',
+    'lshift',
+    'rshift',
+    'concat',
+    'contains',
+    'countOf',
+    'indexOf',
+    'getitem',
+    'index',
+    'is_',
+    'is_not',
+    'length_hint',
+  ],
+  functools: ['total_ordering'],
+  struct: ['pack', 'unpack', 'calcsize', 'unpack_from', 'iter_unpack', 'Struct'],
+  binascii: [
+    'hexlify',
+    'unhexlify',
+    'b2a_hex',
+    'a2b_hex',
+    'b2a_base64',
+    'a2b_base64',
+    'b2a_uu',
+    'a2b_uu',
+    'crc32',
+    'crc_hqx',
+  ],
+  hmac: ['digest', 'compare_digest'],
+  hashlib: ['pbkdf2_hmac', 'scrypt'],
+  unicodedata: [
+    'normalize',
+    'is_normalized',
+    'category',
+    'name',
+    'lookup',
+    'numeric',
+    'decimal',
+    'digit',
+    'east_asian_width',
+    'bidirectional',
+    'combining',
+    'mirrored',
+    'decomposition',
+  ],
+  decimal: ['Decimal', 'getcontext'],
+  fractions: ['Fraction'],
+  string: ['capwords', 'Template'],
+  dataclasses: ['asdict', 'astuple', 'fields', 'field', 'is_dataclass', 'replace'],
+  enum: ['auto', 'unique'],
+  typing: ['cast', 'get_args', 'get_origin', 'TypeVar', 'NewType'],
   plistlib: ['loads', 'dumps'],
   util: ['isDeepStrictEqual'],
   'Bun.TOML': ['parse'],
@@ -143,6 +237,39 @@ const pureMembers = {
   path: ['dirname', 'basename', 'extname'],
   math: [
     'ceil',
+    'asin',
+    'acos',
+    'atan',
+    'atan2',
+    'sinh',
+    'cosh',
+    'tanh',
+    'asinh',
+    'acosh',
+    'atanh',
+    'hypot',
+    'dist',
+    'copysign',
+    'fmod',
+    'frexp',
+    'ldexp',
+    'modf',
+    'isinf',
+    'isqrt',
+    'comb',
+    'perm',
+    'expm1',
+    'log1p',
+    'erf',
+    'erfc',
+    'gamma',
+    'lgamma',
+    'remainder',
+    'nextafter',
+    'ulp',
+    'cbrt',
+    'exp2',
+    'sumprod',
     'floor',
     'trunc',
     'sqrt',
@@ -168,6 +295,13 @@ const pureMembers = {
   ],
   time: [
     'time',
+    'mktime',
+    'asctime',
+    'time_ns',
+    'monotonic_ns',
+    'perf_counter_ns',
+    'process_time_ns',
+    'thread_time',
     'monotonic',
     'perf_counter',
     'process_time',
@@ -179,9 +313,11 @@ const pureMembers = {
     'ctime',
   ],
   platform: ['system', 'machine', 'python_version', 'python_implementation'],
-  datetime: ['date', 'datetime', 'timedelta', 'timezone'],
+  datetime: ['date', 'datetime', 'timedelta', 'timezone', 'time'],
   'datetime.datetime': [
     'now',
+    'today',
+    'fromordinal',
     'utcnow',
     'fromtimestamp',
     'utcfromtimestamp',
@@ -189,8 +325,8 @@ const pureMembers = {
     'strptime',
     'combine',
   ],
-  'datetime.date': ['today', 'fromtimestamp', 'fromisoformat'],
-  re: ['search', 'match', 'fullmatch', 'findall', 'finditer', 'split', 'escape'],
+  'datetime.date': ['today', 'fromtimestamp', 'fromisoformat', 'fromordinal'],
+  re: ['search', 'match', 'fullmatch', 'findall', 'finditer', 'split', 'escape', 'subn', 'purge'],
   statistics: [
     'mean',
     'fmean',
@@ -209,6 +345,7 @@ const pureMembers = {
     'quantiles',
     'correlation',
     'covariance',
+    'linear_regression',
   ],
   textwrap: ['dedent', 'indent', 'fill', 'wrap', 'shorten'],
   shlex: ['split', 'quote', 'join'],
@@ -227,6 +364,10 @@ const pureMembers = {
     'b85decode',
     'encodebytes',
     'decodebytes',
+    'a85encode',
+    'a85decode',
+    'b32hexencode',
+    'b32hexdecode',
   ],
   'urllib.parse': [
     'urlparse',
@@ -241,6 +382,9 @@ const pureMembers = {
     'urlencode',
     'parse_qs',
     'parse_qsl',
+    'urldefrag',
+    'quote_from_bytes',
+    'unquote_to_bytes',
   ],
   html: ['escape', 'unescape'],
   random: [
@@ -260,6 +404,11 @@ const pureMembers = {
     'triangular',
     'betavariate',
     'randbytes',
+    'binomialvariate',
+    'gammavariate',
+    'vonmisesvariate',
+    'paretovariate',
+    'weibullvariate',
   ],
   itertools: [
     'chain',
@@ -278,6 +427,11 @@ const pureMembers = {
     'compress',
     'tee',
     'chain.from_iterable',
+    'groupby',
+    'filterfalse',
+    'takewhile',
+    'dropwhile',
+    'starmap',
   ],
   Math: [
     'abs',
@@ -438,6 +592,44 @@ const environmentRead = (args: readonly Value[]): Value => {
   return text;
 };
 
+// Objects built from the stdlib that stay inside the process: memory buffers, digests, and
+// functions over inert data.
+const moduleObjectCall = (name: string, args: readonly Value[]): Value | null => {
+  // In-memory buffers only. io.open and io.FileIO stay uninspected.
+  if (name === 'io.StringIO' || name === 'io.BytesIO') {
+    requireData(args);
+
+    return { kind: 'builtin', name: 'io-buffer' };
+  }
+
+  // These build a function over inert data. Calling it can only pass inert data and return it.
+  if (PURE_FACTORIES.has(name)) {
+    requireData(args);
+
+    return { kind: 'builtin', name: 'pure-callable' };
+  }
+
+  if (name === 'hmac.new') {
+    const [key, message, digest] = args;
+    requireData([key ?? data, message ?? data]);
+
+    // The digest is a name, a hashlib constructor, or absent.
+    if (
+      args.length < 1 ||
+      args.length > 3 ||
+      (digest !== undefined &&
+        digest.kind !== 'string' &&
+        !(digest.kind === 'symbol' && hashConstructor.test(digest.name)))
+    ) {
+      return failInspection('hmac.new needs a key, a message, and a named digest.');
+    }
+
+    return { kind: 'hash' };
+  }
+
+  return null;
+};
+
 // Constructors and helpers whose results are inert objects or data.
 const objectCall = (name: string, args: readonly Value[]): Value | null => {
   if (name === 'os.getenv' || name === 'os.environ.get') {
@@ -448,6 +640,12 @@ const objectCall = (name: string, args: readonly Value[]): Value | null => {
     requireData(args);
 
     return { kind: 'builtin', name: 'python-type' };
+  }
+
+  const module = moduleObjectCall(name, args);
+
+  if (module !== null) {
+    return module;
   }
 
   if (name === 're.compile') {
@@ -559,6 +757,19 @@ const builtinMethods: Readonly<Record<string, Readonly<Record<string, Value>>>> 
     split: { kind: 'data' as const },
     subn: { kind: 'data' as const },
     sub: { kind: 'text' as const },
+  },
+  'io-buffer': {
+    write: { kind: 'data' as const },
+    writelines: { kind: 'data' as const },
+    getvalue: { kind: 'text' as const },
+    read: { kind: 'text' as const },
+    readline: { kind: 'text' as const },
+    readlines: { kind: 'data' as const },
+    seek: { kind: 'data' as const },
+    tell: { kind: 'data' as const },
+    truncate: { kind: 'data' as const },
+    flush: { kind: 'data' as const },
+    close: { kind: 'data' as const },
   },
   'sequence-matcher': {
     get_opcodes: { kind: 'data' as const },
@@ -761,13 +972,66 @@ const builtinProperties: Readonly<Record<string, Readonly<Record<string, Value>>
   },
 };
 
-const builtinProperty = (receiver: string, member: string): Value | null =>
+// A record class has no code of its own: its members and its instances are inert records, and
+// an instance field is inert data.
+const builtinProperty = (receiver: string, member: string): Value | null => {
+  if (receiver === 'record-class') {
+    return { kind: 'builtin', name: 'record' };
+  }
+
+  if (receiver === 'record') {
+    return data;
+  }
+
+  return tableProperty(receiver, member);
+};
+
+const tableProperty = (receiver: string, member: string): Value | null =>
   Object.hasOwn(builtinProperties, receiver) &&
   Object.hasOwn(builtinProperties[receiver] ?? {}, member)
     ? (builtinProperties[receiver]?.[member] ?? null)
     : null;
 
 const dataProperties = new Set([
+  'uuid.NAMESPACE_DNS',
+  'uuid.NAMESPACE_URL',
+  'uuid.NAMESPACE_OID',
+  'uuid.NAMESPACE_X500',
+  'uuid.RESERVED_NCS',
+  'uuid.RFC_4122',
+  'time.timezone',
+  'time.altzone',
+  'time.daylight',
+  'time.tzname',
+  'math.tau',
+  're.U',
+  're.L',
+  're.VERBOSE',
+  're.ASCII',
+  're.UNICODE',
+  're.error',
+  'string.printable',
+  'string.octdigits',
+  'io.SEEK_SET',
+  'io.SEEK_CUR',
+  'io.SEEK_END',
+  'decimal.ROUND_UP',
+  'decimal.ROUND_DOWN',
+  'decimal.ROUND_CEILING',
+  'decimal.ROUND_FLOOR',
+  'decimal.ROUND_HALF_UP',
+  'decimal.ROUND_HALF_DOWN',
+  'decimal.ROUND_HALF_EVEN',
+  'decimal.ROUND_05UP',
+  'decimal.InvalidOperation',
+  'struct.error',
+  'binascii.Error',
+  'json.JSONDecodeError',
+  'datetime.UTC',
+  'datetime.MINYEAR',
+  'datetime.MAXYEAR',
+  'dataclasses.MISSING',
+  'typing.TYPE_CHECKING',
   'process.argv',
   'process.platform',
   'process.version',
@@ -831,6 +1095,7 @@ export {
   builtinExceptions,
   isBuiltinException,
   environmentName,
+  hashConstructor,
   isPureCall,
   TEMP_DIRECTORY,
 };

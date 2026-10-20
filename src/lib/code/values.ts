@@ -70,6 +70,18 @@ const PYTHON_MODULES = new Set([
   'xml.etree',
   'xml.etree.ElementTree',
   'fnmatch',
+  'secrets',
+  'io',
+  'operator',
+  'struct',
+  'binascii',
+  'hmac',
+  'decimal',
+  'fractions',
+  'unicodedata',
+  'enum',
+  'dataclasses',
+  'typing',
 ]);
 
 const JS_MODULES = new Set(['fs', 'fs/promises', 'path', 'child_process', 'crypto', 'util', 'os']);

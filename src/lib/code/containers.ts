@@ -105,6 +105,7 @@ const objectValue = (
 const dictionaryValue = (node: SyntaxNode, evaluate: (node: SyntaxNode) => Value): Value => {
   const parts = children(node).filter((part) => !['{', '}', ','].includes(part.name));
   const entries = new Map<string, Value>();
+  const computed: Value[] = [];
 
   for (let index = 0; index < parts.length; index += 3) {
     const [keyNode, separator, valueNode] = parts.slice(index, index + 3);
@@ -115,11 +116,20 @@ const dictionaryValue = (node: SyntaxNode, evaluate: (node: SyntaxNode) => Value
 
     const key = evaluate(keyNode);
 
-    if (key.kind !== 'string') {
-      return failInspection('Dictionary keys must be literal strings.');
+    if (key.kind === 'string') {
+      entries.set(key.value, evaluate(valueNode));
+    } else {
+      // A key computed from inert data cannot be looked up by name. The dictionary then only
+      // holds inert data, so nothing in it can later authorize a path.
+      requireData([key]);
+      computed.push(evaluate(valueNode));
     }
+  }
 
-    entries.set(key.value, evaluate(valueNode));
+  if (computed.length > 0) {
+    requireData([...computed, ...entries.values()]);
+
+    return { kind: 'data' };
   }
 
   return { kind: 'object', entries };

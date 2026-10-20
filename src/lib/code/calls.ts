@@ -443,6 +443,30 @@ const printCall = (fn: Value, input: CallArguments): Value | null => {
   return null;
 };
 
+// Inert data holds no code, so calling it can only pass inert arguments and return data. This
+// covers functions over data (operator.itemgetter), attributes that double as methods, and the
+// constructors of field-only records.
+const inertCall = (fn: Value, input: CallArguments, language: CodeLanguage): Value | null => {
+  const inertArguments = [...input.positional, ...input.keywords.values()];
+
+  if (fn.kind === 'builtin' && fn.name === 'record-class') {
+    requireData(inertArguments);
+
+    return { kind: 'builtin', name: 'record' };
+  }
+
+  if (
+    (fn.kind === 'data' && language === 'python') ||
+    (fn.kind === 'builtin' && fn.name === 'pure-callable')
+  ) {
+    requireData(inertArguments);
+
+    return data;
+  }
+
+  return null;
+};
+
 const resolveCall = (fn: Value, input: CallArguments, context: CallContext): Value => {
   const callback = callbackCall(fn, input, context.callback, context.language);
 
@@ -460,6 +484,12 @@ const resolveCall = (fn: Value, input: CallArguments, context: CallContext): Val
 
   if (process !== null) {
     return process;
+  }
+
+  const inert = inertCall(fn, input, context.language);
+
+  if (inert !== null) {
+    return inert;
   }
 
   const args = normalizeCallArguments(fn, input);

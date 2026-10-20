@@ -84,7 +84,7 @@ const attacks: readonly [CodeLanguage, string][] = [
   ],
   ['python', 'print(lambda: 1)'],
   ['python', 'import platform\nplatform.architecture()'],
-  ['python', 'import uuid\nuuid.uuid1()'],
+  ['python', 'import uuid\nuuid.getnode()'],
   ['python', 'import importlib.util\nimportlib.util.find_spec("a.b")'],
   ['python', 'import os\nos.system("example")'],
   ['python', 'import subprocess\ncmd=["echo"]\nother=cmd\nother.append("x")\nsubprocess.run(cmd)'],

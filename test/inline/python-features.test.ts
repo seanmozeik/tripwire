@@ -243,7 +243,7 @@ bunTest.describe('pure language features', () => {
     'import os\nprint(sorted(["a"], key=os.unlink))',
     'import os\nprint(max(["a"], key=os.unlink))',
     'import os\nprint(isinstance(os.unlink, (str,)))',
-    'def g():\n    yield 1\nprint(list(g()))',
+    'import os\ndef g():\n    yield os.system("id")\nprint(list(g()))',
     'import os\ndef walk(n):\n    os.unlink("/tripwire-policy-fixture/.ssh")\n    walk(n - 1)\nwalk(2)',
     'import os\ndef walk(p):\n    os.unlink(p)\n    walk(p + "/x")\nwalk("/tripwire-policy-fixture/.ssh")',
     'def deep(p):\n    deep(p + "/x")\ndeep("a")',

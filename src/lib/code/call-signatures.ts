@@ -29,8 +29,19 @@ const signatures: Readonly<Record<string, CallSignature>> = {
   'difflib.SequenceMatcher': { parameters: ['isjunk', 'a', 'b'], options: { autojunk: inert } },
   ...zipSignatures,
   // The csv module documents newline='' for every file it reads or writes.
-  open: { parameters: ['file', 'mode'], options: { encoding: validateCodec, newline: inert } },
-  'json.dump': { parameters: ['obj', 'fp'], options: { indent: inert } },
+  open: {
+    parameters: ['file', 'mode'],
+    options: {
+      encoding: validateCodec,
+      errors: validateErrorHandler,
+      newline: inert,
+      buffering: inert,
+    },
+  },
+  'json.dump': {
+    parameters: ['obj', 'fp'],
+    options: { indent: inert, sort_keys: inert, ensure_ascii: inert, separators: inert },
+  },
   'json.dumps': {
     parameters: ['obj'],
     options: { indent: inert, sort_keys: inert, ensure_ascii: inert, separators: inert },
@@ -110,6 +121,14 @@ const signatureFor = (fn: Value): CallSignature | undefined => {
 
   if (['string', 'text'].includes(fn.receiver.kind) && ['decode', 'encode'].includes(fn.name)) {
     return { parameters: ['encoding'], options: { errors: validateErrorHandler } };
+  }
+
+  // Methods of inert data and of in-memory objects take keywords that are plain data, such as
+  // split(maxsplit=1) or format(name=value). A callback keyword is not data and stays rejected.
+  if (
+    ['string', 'text', 'data', 'list', 'object', 'counter', 'builtin'].includes(fn.receiver.kind)
+  ) {
+    return { parameters: [], anyOption: inert };
   }
 
   return undefined;
