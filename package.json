@@ -57,7 +57,8 @@
     "prepare": "bunx effect-tsgo patch",
     "test": "bun test --timeout 60000",
     "typecheck": "tsc --noEmit",
-    "verify": "bun run format:check && bun run lint && bun run typecheck && bun run test && bun run build"
+    "package:check": "publint --strict && attw --pack . --profile esm-only",
+    "verify": "bun run format:check && bun run lint && bun run typecheck && bun run test && bun run build && bun run package:check"
   },
   "dependencies": {
     "@lezer/common": "1.5.3",
@@ -67,6 +68,7 @@
     "unbash": "6.0.0"
   },
   "devDependencies": {
+    "@arethetypeswrong/cli": "0.18.5",
     "@effect/platform-bun": "4.0.5",
     "@effect/tsgo": "0.53.4",
     "@seanmozeik/de-clank": "0.1.11",
@@ -75,6 +77,7 @@
     "oxfmt": "0.73.0",
     "oxlint": "1.88.0",
     "oxlint-tsgolint": "7.0.2004",
+    "publint": "0.3.25",
     "tsdown": "0.23.0",
     "typescript": "7.0.2"
   },

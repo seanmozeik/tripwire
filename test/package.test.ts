@@ -25,6 +25,16 @@ bunTest.describe('package command contract', () => {
     }
   });
 
+  bunTest.test('pins the build and package check tools and runs the checks in verify', () => {
+    for (const name of ['@arethetypeswrong/cli', 'publint', 'tsdown'] as const) {
+      bunTest.expect(packageJson.devDependencies[name]).toMatch(/^\d+\.\d+\.\d+$/u);
+    }
+
+    bunTest.expect(packageJson.scripts['package:check']).toContain('publint');
+    bunTest.expect(packageJson.scripts['package:check']).toContain('attw');
+    bunTest.expect(packageJson.scripts.verify).toEndWith('bun run build && bun run package:check');
+  });
+
   bunTest.test('publishes a portable root package with an optional native executable', () => {
     bunTest
       .expect(packageJson.bin)

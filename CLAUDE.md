@@ -16,7 +16,7 @@ bun run build
 bun run verify
 ```
 
-`bun run verify` runs the non-mutating format check, lint, TypeScript 7 strict type check, all tests, and the build. Run it before release work. Use `bun run format` when files need formatting.
+`bun run verify` runs the non-mutating format check, lint, TypeScript 7 strict type check, all tests, the build, and the package checks (`publint` and are-the-types-wrong against the published `dist`). Run it before release work. Use `bun run format` when files need formatting.
 
 The runtime uses Effect 4.0.0-rc.115. Read the installed Effect source and types before changing an API that may differ from Effect 3 or an earlier release candidate.
 
@@ -33,7 +33,7 @@ The root registry package is portable. It contains a minified Bun runtime, a lib
 
 The `@seanmozeik/tripwire-darwin-arm64` workspace package has `os: [darwin]` and `cpu: [arm64]`. The root package lists the exact matching version as an optional dependency. Publish the platform package before the root package.
 
-`scripts/build.ts` compiles to a temporary directory, runs executable and Pi adapter smoke tests, and publishes the files with same-directory atomic replacement. The build produces:
+`scripts/build.ts` compiles to a temporary directory, runs executable and Pi adapter smoke tests, checks that the staged files are the exact expected set with only declared imports and loadable declarations, loads the library under Bun and Node, and publishes the files with same-directory atomic replacement. The build produces:
 
 ```text
 dist/index.js
