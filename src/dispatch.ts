@@ -13,11 +13,13 @@ import {
   loadConfigResult,
   mergeWithDefaults,
   type Config,
+  type LogConfig,
   type ResolvedConfig,
   type SecretScannerConfig,
 } from './lib/config';
 import { cursorHost, normalizeHookInput, type HookHost } from './lib/cursor';
 import { type Decision, allow, deny, merge } from './lib/decision';
+import { recordDecision } from './lib/decision-log';
 import {
   type BashInput,
   type HookEvent,
@@ -684,6 +686,29 @@ const prepareHookInput = (input: unknown): Effect.Effect<PreparedHookInput> =>
     return { ok: true, events, firstEvent, host, phase };
   });
 
+const hostLabel = (event: ResolvedHookEvent, host: HookHost): string => {
+  if (host.kind === 'cursor') {
+    return 'cursor';
+  }
+
+  return isCodex(event) ? 'codex' : 'native';
+};
+
+const logDecision = (
+  config: LogConfig | undefined,
+  decision: Decision,
+  event: ResolvedHookEvent,
+  host: HookHost,
+): void => {
+  recordDecision(config, decision, {
+    host: hostLabel(event, host),
+    tool: normalizeToolName(event.tool_name ?? ''),
+    toolInput: event.tool_input,
+    cwd: event.cwd,
+    sessionId: event.session_id,
+  });
+};
+
 const program = Effect.gen(function* tripwireProgram() {
   const configLoad = yield* loadConfigResult();
   const raw = yield* Effect.promise(readStdin);
@@ -712,7 +737,10 @@ const program = Effect.gen(function* tripwireProgram() {
 
   if (phase === 'PreToolUse') {
     if (!configLoad.ok) {
-      writePreToolGate(phase, deny('config-error', configErrorMessage(configLoad.error)), host);
+      const failure = deny('config-error', configErrorMessage(configLoad.error));
+
+      logDecision(undefined, failure, firstEvent, host);
+      writePreToolGate(phase, failure, host);
 
       return;
     }
@@ -731,6 +759,8 @@ const program = Effect.gen(function* tripwireProgram() {
     }
 
     const decision = mergedDecisions(decisions);
+
+    logDecision(configLoad.config.log, decision, firstEvent, host);
 
     if (decision.kind === 'deny' || decision.kind === 'ask') {
       writePreToolGate(phase, decision, host);
@@ -761,6 +791,8 @@ const program = Effect.gen(function* tripwireProgram() {
     }
 
     const decision = mergedDecisions(decisions);
+
+    logDecision(configLoad.ok ? configLoad.config.log : undefined, decision, firstEvent, host);
 
     if (decision.kind === 'deny') {
       writePostToolBlock(decision, host);
