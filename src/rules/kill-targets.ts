@@ -87,17 +87,86 @@ const lsofSelector = (words: readonly string[]): boolean => {
 
 const PGREP_FLAG = /^-[fxino]+$/u;
 
-const specificPattern = (pattern: string): boolean =>
-  pattern.replaceAll(/[^A-Za-z0-9]/gu, '').length >= 2;
+// Paths that every process of the user, or of the system, can show in its command line.
+const SYSTEM_ROOTS = ['/Users', '/Library', '/System', '/usr', '/bin', '/private'];
+
+const namesTheUser = (text: string, home: string): boolean => {
+  const names = [userInfo().username, path.basename(home)].map((name) => name.toLowerCase());
+
+  return (
+    names.includes(text) ||
+    [home, ...SYSTEM_ROOTS].some((root) => root.toLowerCase().includes(text))
+  );
+};
+
+const LITERAL_RUN_LENGTH = 3;
+
+// The longest run of literal letters and digits in one regex branch. A bracket expression of one
+// character is that character. A character before `*`, `?` or `{` may be absent, so it does not
+// count, and `.`, a class such as `\d` or a range such as `[a-z]` ends a run.
+const longestLiteralRun = (branch: string): number => {
+  let longest = 0;
+  let run = 0;
+
+  const end = (): void => {
+    longest = Math.max(longest, run);
+    run = 0;
+  };
+
+  for (let index = 0; index < branch.length; index += 1) {
+    const char = branch[index] ?? '';
+
+    if (char === '\\') {
+      index += 1;
+      end();
+    } else if (char === '[') {
+      const close = branch.indexOf(']', index + 2);
+      const body = close === -1 ? '' : branch.slice(index + 1, close);
+
+      if (/^[A-Za-z0-9]$/u.test(body)) {
+        run += 1;
+      } else {
+        end();
+      }
+
+      index = close === -1 ? branch.length : close;
+    } else if (char === '*' || char === '?' || char === '{') {
+      run = Math.max(0, run - 1);
+      end();
+    } else if (/[A-Za-z0-9]/u.test(char)) {
+      run += 1;
+    } else {
+      end();
+    }
+  }
+
+  end();
+
+  return longest;
+};
+
+// A kill pattern is an extended regular expression. Every branch must hold a literal run of three
+// letters or digits, must not be only digits, and must not be the user name or a part of the home
+// directory or a system directory, because such a branch matches every process of the user.
+const specificPattern = (pattern: string, home: string): boolean =>
+  pattern
+    .split(/\\?\|/u)
+    .map((branch) => branch.replaceAll(/[()^$]/gu, ''))
+    .every(
+      (branch) =>
+        longestLiteralRun(branch) >= LITERAL_RUN_LENGTH &&
+        !/^\d+$/u.test(branch) &&
+        !namesTheUser(branch.toLowerCase(), home),
+    );
 
 // `-l`, `-a` and `-d` change the output from bare PIDs, and any other option is unread.
-const pgrepPattern = (words: readonly string[]): boolean => {
+const pgrepPattern = (words: readonly string[], home: string): boolean => {
   const operands = words.filter((word) => !PGREP_FLAG.test(word));
 
   return (
     operands.length === 1 &&
     !operands.some((word) => word.startsWith('-')) &&
-    specificPattern(operands[0] ?? '')
+    specificPattern(operands[0] ?? '', home)
   );
 };
 
@@ -140,7 +209,7 @@ const isProducer = (seg: ShellInvocation): boolean => {
   }
 
   if (seg.head === 'pgrep') {
-    return pgrepPattern(args);
+    return pgrepPattern(args, seg.home ?? homedir());
   }
 
   return seg.head === 'cat' && catPidFile(args);
@@ -385,6 +454,8 @@ const PKILL_VALUE_FLAGS: ReadonlySet<string> = new Set([
 
 const KILLALL_VALUE_FLAGS: ReadonlySet<string> = new Set(['-u', '-t', '-c']);
 
+// `-f'sleep 600'`: flags that end in `-f`, then a pattern that no flag letter run could spell.
+const ATTACHED_PATTERN = /^-[ILafilnovx]*f(?<pattern>.*[^ILafilnovx].*|.{3,})$/u;
 const ATTACHED_SELECTOR = /^-(?<flag>[uUgGtPFc])(?<value>.+)$/u;
 const SELECTOR_WITH_NUMBER = /^-[uUgGtPFc]\d+$/u;
 const WILDCARD = /[*?[\]]/u;
@@ -421,12 +492,13 @@ interface PatternScan {
   readonly users: string[];
   selected: boolean;
   optionAfterOperand: boolean;
+  computed: boolean;
 }
 
 // One selector option: `-c` adds a name pattern, a user selector adds a user name that a pattern
 // must not repeat, and the rest may name one specific target.
 const scanSelector = (scan: PatternScan, flag: string, value: string): void => {
-  if (flag === 'c') {
+  if (flag === 'c' || flag === 'pattern') {
     scan.operands.push(value);
   } else if (flag === 'u' || flag === 'U') {
     scan.users.push(value);
@@ -435,28 +507,45 @@ const scanSelector = (scan: PatternScan, flag: string, value: string): void => {
   }
 };
 
+const attachedOption = (text: string): { flag: string; value: string } | undefined => {
+  const selector = ATTACHED_SELECTOR.exec(text)?.groups;
+  const pattern = ATTACHED_PATTERN.exec(text)?.groups?.['pattern'];
+
+  if (selector !== undefined) {
+    return { flag: selector['flag'] ?? '', value: selector['value'] ?? '' };
+  }
+
+  return pattern === undefined ? undefined : { flag: 'pattern', value: pattern };
+};
+
 const literalValue = (word: ShellWord | undefined): string =>
   word?.kind === 'literal' ? word.value : '';
 
 // `pkill` and `killall` match by name or by a selector (`-P ppid`, `-g pgrp`, `-t tty`, `-F file`).
 // A call is broad when it has neither a specific selector nor a name, or when a name matches
-// everything. Options must come before the first operand. Returns null for a computed word.
-const scanPattern = (seg: ShellInvocation): PatternScan | null => {
+// everything. Options must come before the first operand. A computed operand cannot be judged.
+const scanPattern = (seg: ShellInvocation): PatternScan => {
   const valueFlags = seg.head === 'killall' ? KILLALL_VALUE_FLAGS : PKILL_VALUE_FLAGS;
-  const scan: PatternScan = { operands: [], users: [], selected: false, optionAfterOperand: false };
+
+  const scan: PatternScan = {
+    operands: [],
+    users: [],
+    selected: false,
+    optionAfterOperand: false,
+    computed: false,
+  };
+
   let endOfFlags = false;
 
   for (let index = 1; index < seg.words.length; index += 1) {
     const word = seg.words[index];
 
-    if (word?.kind !== 'literal') {
-      return null;
-    }
+    const text = word?.kind === 'literal' ? word.value : null;
+    const attached = attachedOption(text ?? '');
 
-    const text = word.value;
-    const attached = ATTACHED_SELECTOR.exec(text)?.groups;
-
-    if (endOfFlags || !text.startsWith('-')) {
+    if (text === null) {
+      scan.computed = true;
+    } else if (endOfFlags || !text.startsWith('-')) {
       scan.operands.push(text);
     } else if (text === '--') {
       endOfFlags = true;
@@ -466,36 +555,19 @@ const scanPattern = (seg: ShellInvocation): PatternScan | null => {
       index += 1;
       scanSelector(scan, text.slice(1), literalValue(seg.words[index]));
     } else if (attached !== undefined && !isSignal(text, seg, index)) {
-      scanSelector(scan, attached['flag'] ?? '', attached['value'] ?? '');
+      scanSelector(scan, attached.flag, attached.value);
     }
   }
 
   return scan;
 };
 
-// The home directory and user name come from the hook environment. A pattern that is part of the
-// home path, or a user name, matches every process that was started from the home directory.
-const namesTheUser = (pattern: string, home: string): boolean => {
-  const text = pattern.toLowerCase();
-  const names = [userInfo().username, path.basename(home)].map((name) => name.toLowerCase());
-
-  return home.toLowerCase().includes(text) || names.includes(text);
-};
-
-// A pattern of only digits matches any command line that holds that number, and a pattern that
-// repeats a `-u` or `-U` user name matches every process that shows the name.
+// A pattern that repeats a `-u` or `-U` user name matches every process that shows the name.
 const specificOperand = (operand: string, users: readonly string[], home: string): boolean =>
-  specificPattern(operand) &&
-  !/^\d+$/u.test(operand) &&
-  !users.includes(operand) &&
-  !namesTheUser(operand, home);
+  specificPattern(operand, home) && !users.includes(operand);
 
 const patternDecision = (seg: ShellInvocation): Decision | null => {
   const scan = scanPattern(seg);
-
-  if (scan === null) {
-    return null;
-  }
 
   if (scan.optionAfterOperand) {
     return deny('kill-options-after-pattern', OPTION_AFTER_PATTERN_MESSAGE);
@@ -504,7 +576,8 @@ const patternDecision = (seg: ShellInvocation): Decision | null => {
   const home = seg.home ?? homedir();
   const named = scan.operands.length > 0;
 
-  return (!named && !scan.selected) ||
+  return scan.computed ||
+    (!named && !scan.selected) ||
     scan.operands.some((operand) => !specificOperand(operand, scan.users, home))
     ? deny('kill-broad-pattern', BROAD_MESSAGE)
     : null;

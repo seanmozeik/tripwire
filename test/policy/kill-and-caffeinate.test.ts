@@ -285,6 +285,87 @@ bunTest.describe('pkill and killall patterns that name the home directory', () =
   });
 });
 
+bunTest.describe(
+  'pattern judgement: computed words, regex branches, short and system paths',
+  () => {
+    const mayaHome = '/srv/example-home/maya';
+    const decideHome = (command: string) => decideBash(command, {}, { cwd: repo, home: mayaHome });
+
+    bunTest.test('denies a pattern that Tripwire cannot read', () => {
+      for (const command of [
+        'pkill -f $USER',
+        'pkill -f "$(whoami)"',
+        'pkill -f $HOME',
+        'pkill -f ~',
+        'P=maya; pkill -f $P',
+        'P="sleep 600"; pkill -f $P',
+        'killall $NAME',
+      ]) {
+        bunTest.expect([command, decideHome(command).kind]).toEqual([command, 'deny']);
+      }
+    });
+
+    bunTest.test('judges every branch of a regex pattern', () => {
+      for (const command of [
+        "pkill -f 'maya|vite'",
+        "pkill -f 'vite|1'",
+        "pkill -f '(maya|1)'",
+        String.raw`pkill -f 'vite\|maya'`,
+        "pkill -f 'sl*p'",
+        "pkill -f '[a-z]'",
+        "pkill -f '.+'",
+      ]) {
+        bunTest.expect([command, decideHome(command).kind]).toEqual([command, 'deny']);
+      }
+    });
+
+    bunTest.test('denies a short pattern and a part of a system or home path', () => {
+      for (const command of [
+        'pkill -f se',
+        'pkill -f ee',
+        'pkill -f maya',
+        'pkill -f may',
+        'pkill -f srv',
+        'pkill -f Users',
+        'pkill -f Library',
+        'pkill -f System',
+        'pkill -f usr',
+        'pkill -f /private',
+      ]) {
+        bunTest.expect([command, decideHome(command).kind]).toEqual([command, 'deny']);
+      }
+    });
+
+    bunTest.test('applies the same judgement where pgrep feeds a kill', () => {
+      for (const command of [
+        'kill -9 $(pgrep -f maya)',
+        'pgrep -f maya | xargs kill -9',
+        'kill $(pgrep -f "vite|1")',
+        "bash -c 'pkill -f maya'",
+        "sh -c 'pkill -f maya'",
+      ]) {
+        bunTest.expect([command, decideHome(command).kind]).toEqual([command, 'deny']);
+      }
+    });
+
+    bunTest.test('allows a specific pattern in any of these forms', () => {
+      for (const command of [
+        "pkill -KILL -f '[s]leep 600'",
+        "pkill -f'sleep 600'",
+        'pkill -P 1 -f vite',
+        'pkill -U maya node',
+        'pkill -f "vite|webpack"',
+        'kill -9 $(pgrep -f vite)',
+        'pgrep -f vite | xargs kill -9',
+        "bash -c 'pkill -f vite'",
+        'pkill -fl node',
+      ]) {
+        bunTest.expect([command, decideHome(command).kind]).toEqual([command, 'allow']);
+      }
+    });
+  },
+);
+
 bunTest.describe('the same trap through kill, xargs and pgrep', () => {
   bunTest.test('denies negative PIDs and a pgrep with options after the pattern', () => {
     denied([
