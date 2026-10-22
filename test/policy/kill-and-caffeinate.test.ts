@@ -255,6 +255,36 @@ bunTest.describe('pkill and killall', () => {
   });
 });
 
+// A pattern that is part of the home directory path, or the user name, matches every process
+// that was started from the home directory. The home path comes from the hook environment.
+bunTest.describe('pkill and killall patterns that name the home directory', () => {
+  const mayaHome = '/srv/example-home/maya';
+  const decideHome = (command: string) => decideBash(command, {}, { cwd: repo, home: mayaHome });
+
+  bunTest.test('denies a pattern that is the user name or part of the home path', () => {
+    for (const command of [
+      'pkill -f maya',
+      'pkill -f MAYA',
+      'pkill -f /srv/example-home/maya',
+      'pkill -f example-home',
+      'pkill -f /srv/',
+      'killall maya',
+    ]) {
+      bunTest.expect([command, decideHome(command).kind]).toEqual([command, 'deny']);
+    }
+  });
+
+  bunTest.test('allows a specific pattern', () => {
+    for (const command of [
+      "pkill -f 'sleep 600'",
+      'pkill -f vite',
+      'pkill -f /srv/example-home/maya/dev/app',
+    ]) {
+      bunTest.expect([command, decideHome(command).kind]).toEqual([command, 'allow']);
+    }
+  });
+});
+
 bunTest.describe('the same trap through kill, xargs and pgrep', () => {
   bunTest.test('denies negative PIDs and a pgrep with options after the pattern', () => {
     denied([

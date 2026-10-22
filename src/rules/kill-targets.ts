@@ -1,3 +1,4 @@
+import { homedir, userInfo } from 'node:os';
 import path from 'node:path';
 
 import type { ShellInvocation, ShellProgram, ShellWord } from '../lib/bash';
@@ -472,10 +473,22 @@ const scanPattern = (seg: ShellInvocation): PatternScan | null => {
   return scan;
 };
 
+// The home directory and user name come from the hook environment. A pattern that is part of the
+// home path, or a user name, matches every process that was started from the home directory.
+const namesTheUser = (pattern: string, home: string): boolean => {
+  const text = pattern.toLowerCase();
+  const names = [userInfo().username, path.basename(home)].map((name) => name.toLowerCase());
+
+  return home.toLowerCase().includes(text) || names.includes(text);
+};
+
 // A pattern of only digits matches any command line that holds that number, and a pattern that
 // repeats a `-u` or `-U` user name matches every process that shows the name.
-const specificOperand = (operand: string, users: readonly string[]): boolean =>
-  specificPattern(operand) && !/^\d+$/u.test(operand) && !users.includes(operand);
+const specificOperand = (operand: string, users: readonly string[], home: string): boolean =>
+  specificPattern(operand) &&
+  !/^\d+$/u.test(operand) &&
+  !users.includes(operand) &&
+  !namesTheUser(operand, home);
 
 const patternDecision = (seg: ShellInvocation): Decision | null => {
   const scan = scanPattern(seg);
@@ -488,10 +501,11 @@ const patternDecision = (seg: ShellInvocation): Decision | null => {
     return deny('kill-options-after-pattern', OPTION_AFTER_PATTERN_MESSAGE);
   }
 
+  const home = seg.home ?? homedir();
   const named = scan.operands.length > 0;
 
   return (!named && !scan.selected) ||
-    scan.operands.some((operand) => !specificOperand(operand, scan.users))
+    scan.operands.some((operand) => !specificOperand(operand, scan.users, home))
     ? deny('kill-broad-pattern', BROAD_MESSAGE)
     : null;
 };

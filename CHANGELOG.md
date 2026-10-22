@@ -6,6 +6,7 @@ This file records notable project changes. The format follows [Keep a Changelog]
 
 ### Fixed
 
+- Deny a `pkill` or `killall` pattern that is the user name or part of the home directory path (`-f maya`, `-f /Users/maya`, `-f Users`). Such a pattern matches every process that was started from the home directory. Tripwire reads the home path and user name when it runs.
 - Deny `pkill` and `killall` when an option follows the first pattern. macOS reads every word after the first pattern as another pattern, so `pkill -f 'sleep 600' -U maya -P 1` signalled every process whose command line held `maya` or `1`. The deny message tells the agent to kill one known PID or to put every option before the pattern.
 - Stop counting user and group selectors (`-u`, `-U`, `-G`) as a specific target, and stop counting `-P 0`, `-P 1`, `-g 0`, `-g 1` and `-t -`. A specific `-P pid`, `-g pgrp`, `-s sid`, `-t tty` or `-F file` still counts. A pattern of only digits, or one that repeats a `-u` or `-U` user name, is not specific. `killall -c name` is read as a name pattern.
 
