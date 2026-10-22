@@ -170,10 +170,15 @@ bunTest.describe('pkill and killall', () => {
       'pkill -9 -g 4242',
       'pkill -s 4242',
       'pkill -t ttys004',
-      'pkill -u example-user',
-      'pkill -U 1001',
       'pkill -P22057',
-      'pkill -u example-user -f vite',
+      'pkill -u maya -f vite',
+      'pkill -P 1 -f vite',
+      'pkill -9 -f vite',
+      'pkill -KILL -U maya -f "example worker"',
+      'killall -u maya example-daemon',
+      'killall -s example-daemon',
+      'killall -9 -q example-daemon',
+      'killall -c example-daemon',
     ]);
   });
 
@@ -192,6 +197,79 @@ bunTest.describe('pkill and killall', () => {
       "pkill ''",
       'pkill -f ^',
     ]);
+  });
+
+  // A user, group, launchd or init selector names a whole population, so it is not a target.
+  bunTest.test('denies a selector that names many processes when no pattern follows', () => {
+    denied([
+      'pkill -u maya',
+      'pkill -U maya',
+      'pkill -U 1001',
+      'pkill -Umaya',
+      'pkill -G staff',
+      'pkill -P 1',
+      'pkill -P 0',
+      'pkill -P1',
+      'pkill -g 0',
+      'pkill -g 1',
+      'pkill -t -',
+      'pkill -u maya -P 1',
+      'killall -u maya',
+      'killall -c .',
+      'pkill 22057',
+      'pkill -f 1',
+      'pkill -u maya maya',
+      'pkill -f -U maya maya',
+    ]);
+  });
+
+  bunTest.test('allows a selector that names one parent, group, session or terminal', () => {
+    allowed(['pkill -P 4242', 'pkill -P 4242,4243', 'pkill -g 4242', 'pkill -t ttys004']);
+  });
+
+  // MacOS pkill, pgrep and killall stop reading options at the first operand. In
+  // `pkill -f vite -U maya -P 1` the words `-U`, `maya`, `-P` and `1` are four more patterns.
+  bunTest.test('denies an option after the first pattern', () => {
+    denied([
+      "pkill -KILL -f 'sleep 600' -U maya -P 1",
+      "pkill -f 'sleep 600' -U maya",
+      'pkill vite -9',
+      'pkill -f vite -P 4242',
+      'pkill -f vite -x',
+      'pkill vite -- -f',
+      'killall example-daemon -u maya',
+      'killall example-daemon -9',
+      'killall example-daemon -s',
+    ]);
+  });
+
+  bunTest.test('allows the same options before the pattern', () => {
+    allowed([
+      "pkill -KILL -f -U maya -P 4242 'sleep 600'",
+      "pkill -KILL -U maya -P 1 -f 'sleep 600'",
+      'pkill -f -- vite',
+      'pkill -- vite',
+      'pkill -f vite worker',
+      'killall -u maya example-daemon',
+    ]);
+  });
+});
+
+bunTest.describe('the same trap through kill, xargs and pgrep', () => {
+  bunTest.test('denies negative PIDs and a pgrep with options after the pattern', () => {
+    denied([
+      'kill -- -1',
+      'kill -9 -- -1',
+      'kill -- -4242',
+      'kill -9 -4242',
+      'kill $(pgrep -f vite -U maya)',
+      "pgrep -f 'sleep 600' -U maya -P 1 | xargs kill",
+      'pgrep -f vite -U maya | xargs kill',
+    ]);
+  });
+
+  bunTest.test('allows pgrep with options before the pattern', () => {
+    allowed(['pgrep -f vite | xargs kill', 'kill $(pgrep -f vite)']);
   });
 });
 

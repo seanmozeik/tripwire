@@ -18,6 +18,9 @@ const KILL_ALL_MESSAGE =
 const BROAD_MESSAGE =
   '`pkill` and `killall` need a specific process name or pattern. A bare call, `.`, or `.*` signals every process that the account can reach. Name the process, for example `pkill -f vite`.';
 
+const OPTION_AFTER_PATTERN_MESSAGE =
+  "macOS `pkill` and `killall` read every word after the first pattern as another pattern, so an option placed after it (such as `-U user` or `-P 1`) is not an option. It adds patterns that match other processes, such as every process whose command line contains the user name or the digit 1. Kill one known PID with `kill <pid>`, or put every option before the pattern, for example `pkill -KILL -f 'sleep 600'`.";
+
 // -------- command substitutions that print process IDs --------
 
 // `-tnP`, `-ti :3000`, `-ti:3000`, `-iTCP:3000`, `-c name`: output flags, then one selector option.
@@ -366,30 +369,81 @@ const killDecision = (seg: ShellInvocation, program: ShellProgram): Decision | n
     : deny('unsupported-shell-structure', KILL_MESSAGE);
 };
 
-const PATTERN_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  '-u',
+// Options that take a value, from `man pkill` and `man killall` on macOS. `-s` is a GNU procps
+// session selector that macOS rejects, so it is read as a selector and cannot do harm there.
+const PKILL_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  '-F',
+  '-G',
+  '-P',
   '-U',
   '-g',
-  '-G',
   '-t',
-  '-P',
+  '-u',
   '-s',
 ]);
 
-const ATTACHED_SELECTOR = /^-(?<flag>[uUgGtP])(?<value>.+)$/u;
+const KILLALL_VALUE_FLAGS: ReadonlySet<string> = new Set(['-u', '-t', '-c']);
+
+const ATTACHED_SELECTOR = /^-(?<flag>[uUgGtPFc])(?<value>.+)$/u;
+const SELECTOR_WITH_NUMBER = /^-[uUgGtPFc]\d+$/u;
 const WILDCARD = /[*?[\]]/u;
+const ID_LIST_ENTRY = /^\d+$/u;
 
-// A selector value names one parent, group, session, terminal or user. An empty value or a pattern
-// character would name many.
-const specificSelector = (value: string): boolean =>
-  value !== '' && !value.startsWith('-') && !WILDCARD.test(value) && /[A-Za-z0-9]/u.test(value);
+// A user (`-u`, `-U`) or group (`-G`) selector names every process of that user or group, so it
+// never makes a call specific. A parent (`-P`), process group (`-g`) or session (`-s`) selector
+// is specific for a list of numbers other than 0 and 1: 0 is the caller's own group or the
+// kernel, and 1 is launchd or init, whose children are every daemon. `-t` names a terminal, and
+// a single dash names every process without one. `-F` names the process in one PID file.
+const specificSelector = (flag: string, value: string): boolean => {
+  if (flag === 'P' || flag === 'g' || flag === 's') {
+    return value.split(',').every((entry) => ID_LIST_ENTRY.test(entry) && Number(entry) > 1);
+  }
 
-// `pkill` and `killall` match by name or by a selector (`-P ppid`, `-g pgrp`, `-s sid`, `-t tty`,
-// `-u user`). A call is broad when it has neither a specific selector nor a name, or when a name
-// matches everything.
-const patternDecision = (seg: ShellInvocation): Decision | null => {
-  const operands: string[] = [];
-  let selected = false;
+  return (
+    (flag === 't' || flag === 'F') &&
+    value !== '' &&
+    !value.startsWith('-') &&
+    !WILDCARD.test(value) &&
+    /[A-Za-z0-9]/u.test(value)
+  );
+};
+
+// MacOS `pkill`, `pgrep` and `killall` stop reading options at the first operand, so every word
+// after it is one more pattern. `-signal` is an option too, and `pkill` reads it only first.
+const isSignal = (word: string, seg: ShellInvocation, index: number): boolean =>
+  SIGNAL_FLAG.test(word) &&
+  !SELECTOR_WITH_NUMBER.test(word) &&
+  (seg.head === 'killall' || index === 1);
+
+interface PatternScan {
+  readonly operands: string[];
+  readonly users: string[];
+  selected: boolean;
+  optionAfterOperand: boolean;
+}
+
+// One selector option: `-c` adds a name pattern, a user selector adds a user name that a pattern
+// must not repeat, and the rest may name one specific target.
+const scanSelector = (scan: PatternScan, flag: string, value: string): void => {
+  if (flag === 'c') {
+    scan.operands.push(value);
+  } else if (flag === 'u' || flag === 'U') {
+    scan.users.push(value);
+  } else {
+    scan.selected ||= specificSelector(flag, value);
+  }
+};
+
+const literalValue = (word: ShellWord | undefined): string =>
+  word?.kind === 'literal' ? word.value : '';
+
+// `pkill` and `killall` match by name or by a selector (`-P ppid`, `-g pgrp`, `-t tty`, `-F file`).
+// A call is broad when it has neither a specific selector nor a name, or when a name matches
+// everything. Options must come before the first operand. Returns null for a computed word.
+const scanPattern = (seg: ShellInvocation): PatternScan | null => {
+  const valueFlags = seg.head === 'killall' ? KILLALL_VALUE_FLAGS : PKILL_VALUE_FLAGS;
+  const scan: PatternScan = { operands: [], users: [], selected: false, optionAfterOperand: false };
+  let endOfFlags = false;
 
   for (let index = 1; index < seg.words.length; index += 1) {
     const word = seg.words[index];
@@ -398,22 +452,46 @@ const patternDecision = (seg: ShellInvocation): Decision | null => {
       return null;
     }
 
-    const attached = ATTACHED_SELECTOR.exec(word.value)?.groups;
+    const text = word.value;
+    const attached = ATTACHED_SELECTOR.exec(text)?.groups;
 
-    if (PATTERN_VALUE_FLAGS.has(word.value)) {
+    if (endOfFlags || !text.startsWith('-')) {
+      scan.operands.push(text);
+    } else if (text === '--') {
+      endOfFlags = true;
+    } else if (scan.operands.length > 0) {
+      scan.optionAfterOperand = true;
+    } else if (valueFlags.has(text)) {
       index += 1;
-      selected ||=
-        seg.words[index]?.kind === 'literal' && specificSelector(seg.words[index]?.value ?? '');
-    } else if (attached !== undefined) {
-      selected ||= specificSelector(attached['value'] ?? '');
-    } else if (!word.value.startsWith('-')) {
-      operands.push(word.value);
+      scanSelector(scan, text.slice(1), literalValue(seg.words[index]));
+    } else if (attached !== undefined && !isSignal(text, seg, index)) {
+      scanSelector(scan, attached['flag'] ?? '', attached['value'] ?? '');
     }
   }
 
-  const named = operands.length > 0;
+  return scan;
+};
 
-  return (!named && !selected) || operands.some((operand) => !specificPattern(operand))
+// A pattern of only digits matches any command line that holds that number, and a pattern that
+// repeats a `-u` or `-U` user name matches every process that shows the name.
+const specificOperand = (operand: string, users: readonly string[]): boolean =>
+  specificPattern(operand) && !/^\d+$/u.test(operand) && !users.includes(operand);
+
+const patternDecision = (seg: ShellInvocation): Decision | null => {
+  const scan = scanPattern(seg);
+
+  if (scan === null) {
+    return null;
+  }
+
+  if (scan.optionAfterOperand) {
+    return deny('kill-options-after-pattern', OPTION_AFTER_PATTERN_MESSAGE);
+  }
+
+  const named = scan.operands.length > 0;
+
+  return (!named && !scan.selected) ||
+    scan.operands.some((operand) => !specificOperand(operand, scan.users))
     ? deny('kill-broad-pattern', BROAD_MESSAGE)
     : null;
 };

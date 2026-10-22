@@ -4,6 +4,11 @@ This file records notable project changes. The format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+### Fixed
+
+- Deny `pkill` and `killall` when an option follows the first pattern. macOS reads every word after the first pattern as another pattern, so `pkill -f 'sleep 600' -U maya -P 1` signalled every process whose command line held `maya` or `1`. The deny message tells the agent to kill one known PID or to put every option before the pattern.
+- Stop counting user and group selectors (`-u`, `-U`, `-G`) as a specific target, and stop counting `-P 0`, `-P 1`, `-g 0`, `-g 1` and `-t -`. A specific `-P pid`, `-g pgrp`, `-s sid`, `-t tty` or `-F file` still counts. A pattern of only digits, or one that repeats a `-u` or `-U` user name, is not specific. `killall -c name` is read as a name pattern.
+
 ## [0.13.0] - 2026-10-19
 
 This release follows the [19 October blocked-call review](docs/friction-2026-10-19.md). It removes false blocks that the review found in recorded agent sessions. Two rounds of adversarial testing then closed gaps in the loosened rules and in rules that already existed. Each loosened rule has paired tests for the unsafe variant.
