@@ -104,6 +104,10 @@ bunTest.describe('wrapper heads', () => {
       'coreutils --version',
       'coreutils ls',
       'dotenvx run -- ls',
+      'dotenvx set GREETING hello -f .env.staging',
+      'dotenvx encrypt -f .env.staging',
+      'dotenvx native up -f .env.staging',
+      'dotenvx --version',
       'ssh-agent -s',
       'ssh-agent -k',
       'ssh-agent ls',
@@ -124,6 +128,12 @@ bunTest.describe('wrapper heads', () => {
       'kubectl exec pod -- ls',
     ]) {
       bunTest.expect(kind(command), command).toBe('allow');
+    }
+  });
+
+  bunTest.test('keeps refusing the dotenvx commands that print a secret', () => {
+    for (const command of ['dotenvx get', 'dotenvx decrypt -f .env.staging', 'dotenvx keypair']) {
+      bunTest.expect(kind(command), command).toBe('deny');
     }
   });
 

@@ -42,6 +42,18 @@ const specs: Readonly<Record<string, WrapperSpec>> = {
   coreutils: { subcommands: [], ordinarySubcommands: ['--version', '--help', '--list', '-V'] },
   dotenvx: {
     subcommands: ['run'],
+    // These write or move encrypted values and keys. `get`, `decrypt` and `keypair` print secrets.
+    ordinarySubcommands: [
+      'set',
+      'encrypt',
+      'native',
+      'ls',
+      'help',
+      '--help',
+      '-h',
+      '--version',
+      '-V',
+    ],
     values: ['-f', '--env-file', '-fk', '--env-keys-file', '--env', '-e'],
     flags: ['--overload', '-o', '--strict', '--quiet', '-q', '--verbose', '--debug'],
     delimiter: true,
