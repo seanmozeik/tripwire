@@ -4,6 +4,7 @@ import type { SyntaxNode } from '@lezer/common';
 import { parser as javascript } from '@lezer/javascript';
 import { parser as python } from '@lezer/python';
 
+import { normalizePythonStrings } from './python/source';
 import type { CodeLanguage } from './types';
 
 const parsers = { python, javascript, typescript: javascript.configure({ dialect: 'ts' }) };
@@ -54,9 +55,7 @@ const parseCode = (language: CodeLanguage, source: string): SyntaxNode => {
     throw new CodeInspectionError('Code exceeds the source size limit.');
   }
 
-  const parser = parsers[language];
-  const pending = parser.startParse(source);
-  // Charge parser work, not time spent descheduled on a busy host.
+  // Charge normalization and parser work, not time spent descheduled on a busy host.
   const started = cpuUsage();
 
   const overBudget = (): boolean => {
@@ -64,6 +63,16 @@ const parseCode = (language: CodeLanguage, source: string): SyntaxNode => {
 
     return elapsed.user + elapsed.system > 40_000;
   };
+
+  const parser = parsers[language];
+
+  const pending = parser.startParse(
+    language === 'python' ? normalizePythonStrings(source, failInspection) : source,
+  );
+
+  if (overBudget()) {
+    throw new CodeInspectionError('Code exceeds the parsing time budget.');
+  }
 
   let tree = pending.advance();
 
@@ -174,4 +183,4 @@ const decodeEscapes = (body: string): string => {
   return result;
 };
 
-export { CodeInspectionError, children, failInspection, parseCode, stringLiteral };
+export { CodeInspectionError, children, failInspection, parseCode, stringLiteral, decodeEscapes };

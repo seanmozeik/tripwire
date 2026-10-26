@@ -29,6 +29,7 @@ const environmentsAgree = (environments: readonly Environment[]): Environment =>
   }
 
   return {
+    dialect: first.dialect,
     startup: joinStartup(...environments.map((environment) => environment.startup)),
     cwd: rest.every((environment) => environment.cwd === first.cwd) ? first.cwd : null,
     directoryStack: rest.every(
@@ -72,6 +73,7 @@ const replaceEnvironment = (target: Environment, source: Environment): void => {
   }
 
   target.startup = joinStartup(source.startup);
+  target.dialect = source.dialect;
   target.cwd = source.cwd;
   target.directoryStack = [...source.directoryStack];
   replaceSet(target.createdDirectories, source.createdDirectories);

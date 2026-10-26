@@ -12,6 +12,7 @@ const dynamicBinding = (word: ShellWord): ShellWord => {
     segmentTemplate: _template,
     candidates: _candidates,
     listSources: _listSources,
+    arrayElements: _arrayElements,
     ...rest
   } = word;
 
@@ -26,7 +27,8 @@ const assignedNameOf = (word: ShellWord): string | undefined =>
 const sameFacts = (left: ShellWord, right: ShellWord): boolean =>
   left.segmentTemplate === right.segmentTemplate &&
   JSON.stringify(left.candidates) === JSON.stringify(right.candidates) &&
-  JSON.stringify(left.listSources) === JSON.stringify(right.listSources);
+  JSON.stringify(left.listSources) === JSON.stringify(right.listSources) &&
+  JSON.stringify(left.arrayElements) === JSON.stringify(right.arrayElements);
 
 const sameBinding = (left: ShellWord | undefined, right: ShellWord): boolean =>
   left === right ||

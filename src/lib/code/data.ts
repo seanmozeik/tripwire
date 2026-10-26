@@ -1,4 +1,7 @@
 import { validateCodec, validateErrorHandler } from './codecs';
+import type { OperationContext } from './operations';
+import { dictionaryView, dictionaryItems } from './python/dictionary';
+import { checkStreamRead } from './resource-bounds';
 import { failInspection } from './syntax';
 import type { CodeLanguage, Value } from './types';
 
@@ -25,17 +28,21 @@ const isData = (value: Value): boolean => {
         pending.push(...current.items);
       } else if (current.kind === 'sequence') {
         pending.push(current.item);
+      } else if (current.kind === 'dictionary-view') {
+        pending.push(current.receiver);
       } else if (current.kind === 'object') {
         pending.push(...current.entries.values());
       } else if (
         !new Set([
           'string',
+          'bytes',
           'number',
           'text',
           'counter',
           'data',
           'builtin',
           'path',
+          'path-set',
           'opaque-path',
         ]).has(current.kind)
       ) {
@@ -94,15 +101,30 @@ const JS_PURE_ARRAY_METHODS = new Set([
   'localeCompare',
 ]);
 
+const replaceBytes = (args: readonly Value[]): Value => {
+  if (
+    args.length < 2 ||
+    args.length > 3 ||
+    args[0]?.kind !== 'bytes' ||
+    args[1]?.kind !== 'bytes'
+  ) {
+    return failInspection('Byte replacement needs byte pattern and replacement values.');
+  }
+
+  return { kind: 'bytes' };
+};
+
 const textMethod = (
   receiver: Value,
   name: string,
   args: readonly Value[],
   language: CodeLanguage,
 ): Value | null => {
-  if (receiver.kind === 'string' || receiver.kind === 'text' || receiver.kind === 'data') {
+  if (['string', 'text', 'data', 'bytes'].includes(receiver.kind)) {
+    const result: Value = receiver.kind === 'bytes' ? { kind: 'bytes' } : text;
+
     if (name === 'join' && args.length === 1) {
-      return text;
+      return result;
     }
 
     if (name === 'decode' || name === 'encode') {
@@ -120,10 +142,14 @@ const textMethod = (
         validateErrorHandler(args[1]);
       }
 
-      return text;
+      return name === 'encode' ? { kind: 'bytes' } : text;
     }
 
     if (name === 'replace' || name === 'replaceAll') {
+      if (receiver.kind === 'bytes') {
+        return replaceBytes(args);
+      }
+
       return replaceText(args, language);
     }
 
@@ -164,7 +190,7 @@ const textMethod = (
         'expandtabs',
       ].includes(name)
     ) {
-      return text;
+      return result;
     }
 
     if (
@@ -202,6 +228,7 @@ const textMethod = (
         'group',
         'groups',
         'groupdict',
+        'hex',
       ].includes(name)
     ) {
       return data;
@@ -321,6 +348,12 @@ const dataMethod = (
 ): Value => {
   requireData(args);
 
+  const view = language === 'python' ? dictionaryView(receiver, name, args) : null;
+
+  if (view !== null) {
+    return view;
+  }
+
   const javascript = language === 'python' ? null : javascriptDataMethod(receiver, name, args);
 
   if (javascript !== null) {
@@ -360,7 +393,7 @@ const dataMethod = (
   return failInspection(`Unsupported data method: ${name}.`);
 };
 
-const jsonLoad = (args: readonly Value[]): Value => {
+const jsonLoad = (args: readonly Value[], context?: OperationContext): Value => {
   const [input] = args;
 
   const knownInput =
@@ -368,6 +401,10 @@ const jsonLoad = (args: readonly Value[]): Value => {
 
   if (args.length !== 1 || !knownInput) {
     return failInspection('JSON load requires a known file or stdin without callbacks.');
+  }
+
+  if (input.kind === 'file') {
+    checkStreamRead(input.path, context?.cwd ?? null);
   }
 
   return data;
@@ -379,16 +416,18 @@ const regexSubstitution = (args: readonly Value[]): Value => {
   if (
     args.length < 3 ||
     args.length > 5 ||
-    pattern?.kind !== 'string' ||
-    replacement?.kind !== 'string' ||
+    pattern === undefined ||
+    replacement === undefined ||
+    !['string', 'text', 'data', 'bytes'].includes(pattern.kind) ||
+    !['string', 'text', 'data', 'bytes'].includes(replacement.kind) ||
     input === undefined
   ) {
-    return failInspection('Regex substitution needs literal pattern/replacement and one input.');
+    return failInspection('Regex substitution needs data-only pattern/replacement and one input.');
   }
 
   requireData([input, ...args.slice(3)]);
 
-  return text;
+  return pattern.kind === 'bytes' || input.kind === 'bytes' ? { kind: 'bytes' } : text;
 };
 
 const pureDataCalls: ReadonlySet<string> = new Set([
@@ -408,13 +447,38 @@ const pureDataCalls: ReadonlySet<string> = new Set([
   'str',
 ]);
 
-const dataCall = (name: string, args: readonly Value[]): Value | null => {
+const listConversion = (name: string, args: readonly Value[]): Value => {
+  const [first] = args;
+  const input = first?.kind === 'dictionary-view' ? dictionaryItems(first) : first;
+
+  if (
+    !['list', 'sorted'].includes(name) ||
+    args.length !== 1 ||
+    input?.kind !== 'list' ||
+    input.opaque === true
+  ) {
+    return data;
+  }
+
+  // Preserve every candidate rather than guessing a sorted enumeration order.
+  return {
+    kind: 'list',
+    items: [...input.items],
+    ...((name === 'sorted' || input.unordered === true) && { unordered: true }),
+  };
+};
+
+const dataCall = (
+  name: string,
+  args: readonly Value[],
+  context?: OperationContext,
+): Value | null => {
   if (name === 're.sub') {
     return regexSubstitution(args);
   }
 
   if (name === 'json.load' || name === 'tomllib.load') {
-    return jsonLoad(args);
+    return jsonLoad(args, context);
   }
 
   if (['json.loads', 'JSON.parse', 'json.dumps', 'JSON.stringify', 'str'].includes(name)) {
@@ -430,7 +494,7 @@ const dataCall = (name: string, args: readonly Value[]): Value | null => {
   if (pureDataCalls.has(name)) {
     requireData(args);
 
-    return data;
+    return listConversion(name, args);
   }
 
   if (['print', 'console.log', 'console.info', 'console.warn', 'console.error'].includes(name)) {

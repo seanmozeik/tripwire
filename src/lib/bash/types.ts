@@ -28,6 +28,8 @@ interface ShellWord {
   readonly variable?: string;
   /** The binding came from the hook process environment, not from submitted shell source. */
   readonly inherited?: boolean;
+  /** An exact zsh array binding. Never confuse its elements with scalar alternatives. */
+  readonly arrayElements?: readonly ShellWord[];
   /**
    * Path text for a word whose only unknown part is one or more single path segments.
    * Each unknown segment is a SEGMENT_PLACEHOLDER; it never contains a slash.
@@ -56,6 +58,10 @@ interface ShellWordOrigin {
 }
 
 interface ShellRedirect {
+  /** Invocation sequence at the point where this redirection is applied. */
+  readonly beforeInvocationId?: number;
+  readonly background?: boolean;
+  readonly pipeline?: PipelinePosition | undefined;
   readonly cwd: string | null;
   /** Source bytes for a heredoc; never execute these bytes during inspection. */
   readonly heredoc?: { readonly content: string; readonly quoted: boolean };
@@ -70,6 +76,8 @@ interface PipelinePosition {
 }
 
 interface ShellInvocation {
+  /** Its asynchronous shell statement can overlap later statements. */
+  readonly background?: boolean;
   /** Submitted shell bindings visible at this invocation; unresolved values stay dynamic. */
   readonly bindings: ReadonlyMap<string, ShellWord>;
   readonly home?: string;

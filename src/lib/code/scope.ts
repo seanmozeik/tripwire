@@ -96,6 +96,8 @@ class Scopes {
         }
       } else if (value.kind === 'sequence') {
         visitValue(value.item);
+      } else if (value.kind === 'dictionary-view') {
+        visitValue(value.receiver);
       } else if (value.kind === 'object') {
         for (const item of value.entries.values()) {
           visitValue(item);

@@ -203,6 +203,35 @@ bunTest.test('earlier commands cannot alter checked configuration', () => {
 });
 
 bunTest.test.each([
+  'cp fictional.toml /tmp/tripwire-later-report.txt',
+  'printf fictional > /tmp/tripwire-later-report.txt',
+  'export MISE_ENV=unknown',
+  'export PYTHONPATH=/untrusted',
+])('later sequential effects do not change earlier checked startup: %s', (later) => {
+  write('project/mise.toml', '[tools]\npython="3.13"');
+
+  const decision = decideBash(
+    `mise exec -- python3 -c 'print(1)'; ${later}`,
+    {},
+    { cwd: path.join(root, 'project/child') },
+  );
+
+  bunTest.expect(decision.kind, decision.message).toBe('allow');
+});
+
+bunTest.test.each([
+  "cp fictional.toml /tmp/tripwire-concurrent-report.txt & mise exec -- python3 -c 'print(1)'",
+  "mise exec -- python3 -c 'print(1)' & cp fictional.toml /tmp/tripwire-concurrent-report.txt",
+  "mise exec -- python3 -c 'print(1)' | cp fictional.toml /tmp/tripwire-concurrent-report.txt",
+  "mise exec -- python3 -c 'print(1)' | cat > /tmp/tripwire-concurrent-report.txt",
+])('concurrent effects keep checked startup unverified: %s', (command) => {
+  write('project/mise.toml', '[tools]\npython="3.13"');
+  const decision = decideBash(command, {}, { cwd: path.join(root, 'project/child') });
+  bunTest.expect(decision.kind).toBe('deny');
+  bunTest.expect(decision.message).toContain('startup blocked');
+});
+
+bunTest.test.each([
   'rg fictional . | head; mise exec --',
   'ls; mise exec --',
   'git status --short; mise exec --',

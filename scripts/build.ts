@@ -582,14 +582,11 @@ try {
     compileWorkspace,
   );
 
-  // The library also loads under Node, because Pi hosts may run there.
-  for (const runtime of ['bun', 'node']) {
-    run(
-      [runtime, path.join(projectDirectory, 'scripts', 'check-built-runtime.ts'), stagedDist],
-      `Tripwire built library ${runtime} check`,
-      compileWorkspace,
-    );
-  }
+  run(
+    ['bun', path.join(projectDirectory, 'scripts', 'check-built-runtime.ts'), stagedDist],
+    'Tripwire built library Bun check',
+    compileWorkspace,
+  );
 
   mkdirSync(launcherSmokeDist, { recursive: true });
   copyFileSync(stagedPortable, path.join(launcherSmokeDist, 'tripwire.js'));

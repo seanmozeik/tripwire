@@ -10,7 +10,7 @@ import type {
   WordPart,
 } from 'unbash';
 
-import { joinStartup, type StartupState } from './startup';
+import { joinStartup, UNKNOWN_STARTUP, type StartupState } from './startup';
 import {
   emptyTaint,
   isTempStillTrusted,
@@ -28,6 +28,7 @@ const TRUSTED_TEMP_ROOT = '/private/tmp/tripwire-provenance';
 const BACKGROUND_PID_VALUE = '__tripwire_background_pid__';
 
 interface Environment {
+  dialect: 'bash' | 'zsh';
   cwd: string | null;
   startup: StartupState;
   directoryStack: (string | null)[];
@@ -62,6 +63,7 @@ const basename = (value: string): string => {
 };
 
 const emptyEnvironment = (): Environment => ({
+  dialect: 'bash',
   cwd: null,
   startup: { kind: 'direct' },
   directoryStack: [],
@@ -76,6 +78,7 @@ const emptyEnvironment = (): Environment => ({
 });
 
 const cloneEnvironment = (environment: Environment): Environment => ({
+  dialect: environment.dialect,
   cwd: environment.cwd,
   startup: joinStartup(environment.startup),
   directoryStack: [...environment.directoryStack],
@@ -88,6 +91,25 @@ const cloneEnvironment = (environment: Environment): Environment => ({
   taint: environment.taint,
   positionalWords: environment.positionalWords,
 });
+
+const bindInheritedLiteral = (environment: Environment, name: string, value: string): void => {
+  environment.bindings.set(name, {
+    source: value,
+    value,
+    kind: 'literal',
+    range: { start: 0, end: 0 },
+    quoted: true,
+    variable: name,
+    inherited: true,
+  });
+};
+
+const unverifiedEnvironment = (environment: Environment): Environment => {
+  const child = cloneEnvironment(environment);
+  child.startup = { kind: 'unverified', reason: UNKNOWN_STARTUP };
+
+  return child;
+};
 
 const isQuotedPart = (part: WordPart): boolean =>
   part.type === 'SingleQuoted' ||
@@ -279,6 +301,23 @@ const resolvedLinkValue = (word: Word, environment: Environment): string | null 
   }
 };
 
+const generatedPrintfValue = (args: readonly string[]): string | null => {
+  const [format, value] = args;
+
+  if (args.length === 1 && format !== undefined && !/%|\\(?![nrt\\])/u.test(format)) {
+    return format
+      .replaceAll(
+        /\\(?<escape>[nrt\\])/gu,
+        (_match, escape: string) => ({ n: '\n', r: '\r', t: '\t', '\\': '\\' })[escape] ?? '',
+      )
+      .replace(/\n+$/u, '');
+  }
+
+  return args.length === 2 && (format === '%s' || format === String.raw`%s\n`)
+    ? (value?.replace(/\n+$/u, '') ?? '')
+    : null;
+};
+
 const staticGeneratedValue = (word: Word, environment: Environment): string | null => {
   const link = resolvedLinkValue(word, environment);
 
@@ -312,15 +351,7 @@ const staticGeneratedValue = (word: Word, environment: Environment): string | nu
     return null;
   }
 
-  if (parsed.head === 'printf' && parsed.args.length === 2) {
-    const [format, value] = parsed.args;
-
-    if (format === '%s' || format === String.raw`%s\n`) {
-      return value ?? '';
-    }
-  }
-
-  return null;
+  return parsed.head === 'printf' ? generatedPrintfValue(parsed.args) : null;
 };
 
 const mktempArguments = (
@@ -1121,6 +1152,8 @@ export {
   backgroundPidWord,
   boundWord,
   cloneEnvironment,
+  bindInheritedLiteral,
+  unverifiedEnvironment,
   computedWord,
   emptyEnvironment,
   isQuotedPart,

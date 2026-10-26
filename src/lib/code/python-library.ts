@@ -4,6 +4,7 @@ import type { CallSignature } from './arguments';
 import { hashConstructor } from './builtins';
 import { data, requireData } from './data';
 import { recordOperation, type OperationContext } from './operations';
+import { pythonDataCall, pythonDataSignatures } from './python/data-api';
 import { failInspection } from './syntax';
 import { tarCall, tarfileSignatures } from './tarfile';
 import { tempfileCall, tempfileSignatures } from './tempfile';
@@ -48,6 +49,7 @@ const csvSignature = (parameters: readonly string[]): CallSignature => ({
 });
 
 const pythonSignatures: Readonly<Record<string, CallSignature>> = {
+  ...pythonDataSignatures,
   'glob.glob': { parameters: ['pathname'], options: { recursive: inert } },
   'glob.iglob': { parameters: ['pathname'], options: { recursive: inert } },
   'difflib.unified_diff': diffSignature,
@@ -177,6 +179,7 @@ const pythonLibraryCall = (
   }
 
   const module =
+    pythonDataCall(name, args, context) ??
     collectionsCall(name, args) ??
     tarCall(name, args, context) ??
     tempfileCall(name, args, context) ??

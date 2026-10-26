@@ -4,8 +4,15 @@ This file records notable project changes. The format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-10-26
+
 ### Fixed
 
+- Scope inline-code startup checks to the affected invocation. Match complete execution-carrier aliases, so a configured multiword SSH carrier does not make every command with the same first word remote.
+- Inspect valid raw Python f-strings with escaped literal braces and expose executable interpolation that the parser previously treated as text. Support set literals, chained assignment, finite literal loop values, and normal JSON state after terminating exception handlers.
+- Retain bounded filesystem glob candidates with Bun.Glob and check every candidate operation. Keep directory symlinks, protected paths, and changes that invalidate the inspected listing behind the existing safety rules.
+- Add explicit contracts for metadata-only filesystem checks, subprocess stdin=DEVNULL, data-only string and byte regex substitutions, checked plist streams, plain-data pprint, bounded zlib operations, and Bun stdin reads.
+- Inspect explicit zsh parameter expansions as typed data. Accept a validated numeric merge.renameLimit without allowing executable Git configuration.
 - Judge every kill pattern as a regular expression. Each `|` branch must hold a literal run of three letters or digits, must not be only digits, and must not be the user name or a part of the home directory, `/Users`, `/Library`, `/System`, `/usr`, `/bin` or `/private`. `sean|node`, `node|1`, `sl*p`, `[a-z]`, `se` and `Users` are denied, and the `[s]leep` idiom still passes.
 - Deny a `pkill` or `killall` pattern that Tripwire cannot read, such as `$USER`, `$(whoami)`, `$HOME` or `~`.
 - Apply the same pattern judgement where `pgrep` feeds `kill` or `xargs kill`.

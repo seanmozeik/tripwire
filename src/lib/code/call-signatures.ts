@@ -20,12 +20,15 @@ const stream = (allowed: readonly string[]) => (value: Value) => {
 };
 
 const processStreams = {
+  stdin: stream(['subprocess.DEVNULL']),
   stdout: stream(['subprocess.PIPE', 'subprocess.DEVNULL']),
   stderr: stream(['subprocess.PIPE', 'subprocess.DEVNULL', 'subprocess.STDOUT']),
 };
 
 const signatures: Readonly<Record<string, CallSignature>> = {
   ...pythonSignatures,
+  'os.stat': { parameters: ['path'], options: { follow_symlinks: inert } },
+  'os.lstat': { parameters: ['path'] },
   'difflib.SequenceMatcher': { parameters: ['isjunk', 'a', 'b'], options: { autojunk: inert } },
   ...zipSignatures,
   // The csv module documents newline='' for every file it reads or writes.
@@ -79,6 +82,22 @@ const pathSignatures: Readonly<Record<string, CallSignature>> = {
   mkdir: { parameters: [], options: { parents: inert, exist_ok: inert } },
 };
 
+const specialBuiltinSignature = (receiver: Value, name: string): CallSignature | undefined => {
+  if (receiver.kind !== 'builtin') {
+    return undefined;
+  }
+
+  if (receiver.name === 'zlib-decompressor' && name === 'decompress') {
+    return { parameters: ['data', 'max_length'] };
+  }
+
+  if (receiver.name === 'datetime' && name === 'isoformat') {
+    return { parameters: [], options: { timespec: inert, sep: inert } };
+  }
+
+  return undefined;
+};
+
 const signatureFor = (fn: Value): CallSignature | undefined => {
   if (fn.kind === 'symbol') {
     if (Object.hasOwn(signatures, fn.name)) {
@@ -95,12 +114,10 @@ const signatureFor = (fn: Value): CallSignature | undefined => {
     return undefined;
   }
 
-  if (
-    fn.receiver.kind === 'builtin' &&
-    fn.receiver.name === 'datetime' &&
-    fn.name === 'isoformat'
-  ) {
-    return { parameters: [], options: { timespec: inert, sep: inert } };
+  const builtin = specialBuiltinSignature(fn.receiver, fn.name);
+
+  if (builtin !== undefined) {
+    return builtin;
   }
 
   if (fn.receiver.kind === 'archive' && fn.receiver.format === 'tar') {
@@ -111,7 +128,7 @@ const signatureFor = (fn: Value): CallSignature | undefined => {
     return Object.hasOwn(archiveSignatures, fn.name) ? archiveSignatures[fn.name] : undefined;
   }
 
-  if (fn.receiver.kind === 'path') {
+  if (fn.receiver.kind === 'path' || fn.receiver.kind === 'path-set') {
     return Object.hasOwn(pathSignatures, fn.name) ? pathSignatures[fn.name] : undefined;
   }
 
@@ -119,7 +136,10 @@ const signatureFor = (fn: Value): CallSignature | undefined => {
     return { parameters: ['keepends'] };
   }
 
-  if (['string', 'text'].includes(fn.receiver.kind) && ['decode', 'encode'].includes(fn.name)) {
+  if (
+    ['string', 'text', 'bytes'].includes(fn.receiver.kind) &&
+    ['decode', 'encode'].includes(fn.name)
+  ) {
     return { parameters: ['encoding'], options: { errors: validateErrorHandler } };
   }
 

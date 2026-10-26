@@ -1,6 +1,7 @@
 import { data, requireData, text } from './data';
 import { isBenignEnvironmentName } from './environment-names';
 import { infiniteCall } from './infinite';
+import { pythonDataMethod } from './python/data-api';
 import { failInspection } from './syntax';
 import { transpiler, transpile } from './transpiler';
 import type { Value } from './types';
@@ -651,7 +652,10 @@ const objectCall = (name: string, args: readonly Value[]): Value | null => {
   if (name === 're.compile') {
     requireData(args);
 
-    return { kind: 'builtin', name: 'python-regex' };
+    return {
+      kind: 'builtin',
+      name: args[0]?.kind === 'bytes' ? 'python-bytes-regex' : 'python-regex',
+    };
   }
 
   if (name === 'random.Random' || name === 'random.SystemRandom') {
@@ -684,6 +688,53 @@ const objectCall = (name: string, args: readonly Value[]): Value | null => {
   return null;
 };
 
+const sequenceConversion = (name: string, args: readonly Value[]): Value | null => {
+  const [input] = args;
+
+  if (
+    !['tuple', 'iter', 'reversed', 'next'].includes(name) ||
+    args.length !== 1 ||
+    input?.kind !== 'list' ||
+    input.opaque === true
+  ) {
+    return null;
+  }
+
+  requireData(args);
+
+  if (name === 'next') {
+    if (input.unordered === true) {
+      return input.items.every((item) => item.kind === 'path')
+        ? {
+            kind: 'path-set',
+            paths: input.items.flatMap((item) => (item.kind === 'path' ? [item.path] : [])),
+          }
+        : data;
+    }
+
+    return input.items[0] ?? data;
+  }
+
+  return {
+    kind: 'list',
+    items: name === 'reversed' ? input.items.toReversed() : [...input.items],
+    ...(input.unordered === true && { unordered: true }),
+  };
+};
+
+const byteConversion = (name: string, args: readonly Value[]): Value | null => {
+  if (
+    ['bytes', 'bytearray'].includes(name) ||
+    (name === 're.escape' && args[0]?.kind === 'bytes')
+  ) {
+    requireData(args);
+
+    return { kind: 'bytes' };
+  }
+
+  return null;
+};
+
 const builtinCall = (name: string, args: readonly Value[]): Value | null => {
   if (name === 'Bun.Transpiler') {
     return transpiler(args);
@@ -699,6 +750,12 @@ const builtinCall = (name: string, args: readonly Value[]): Value | null => {
 
   if (object !== null) {
     return object;
+  }
+
+  const converted = sequenceConversion(name, args) ?? byteConversion(name, args);
+
+  if (converted !== null) {
+    return converted;
   }
 
   const inspected = introspectionCall(name, args);
@@ -748,6 +805,24 @@ const builtinCall = (name: string, args: readonly Value[]): Value | null => {
 };
 
 const builtinMethods: Readonly<Record<string, Readonly<Record<string, Value>>>> = {
+  'python-match': {
+    group: text,
+    groups: data,
+    groupdict: data,
+    expand: text,
+    start: data,
+    end: data,
+    span: data,
+  },
+  'python-bytes-match': {
+    group: { kind: 'bytes' },
+    groups: data,
+    groupdict: data,
+    expand: { kind: 'bytes' },
+    start: data,
+    end: data,
+    span: data,
+  },
   'python-regex': {
     finditer: { kind: 'data' as const },
     findall: { kind: 'data' as const },
@@ -879,6 +954,22 @@ const builtinMethods: Readonly<Record<string, Readonly<Record<string, Value>>>> 
 };
 
 const builtinMethod = (receiver: string, name: string, args: readonly Value[]): Value | null => {
+  const python = pythonDataMethod(receiver, name, args);
+
+  if (python !== null) {
+    return python;
+  }
+
+  if (receiver === 'python-bytes-regex') {
+    const result = builtinMethods['python-regex']?.[name];
+
+    if (result !== undefined) {
+      requireData(args);
+
+      return name === 'sub' ? { kind: 'bytes' } : data;
+    }
+  }
+
   if (receiver === 'zip-info' && name === 'is_dir' && args.length === 0) {
     return data;
   }

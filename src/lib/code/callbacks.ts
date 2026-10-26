@@ -66,9 +66,19 @@ const replacementCallback = (
       return failInspection('Unresolved replacement callback.');
     }
 
-    requireData([invoke(callback, [data])]);
+    const bytes = fn.receiver.kind === 'builtin' && fn.receiver.name === 'python-bytes-regex';
 
-    return fn.name === 'subn' ? data : text;
+    const argument: Value = ['sub', 'subn'].includes(fn.name)
+      ? { kind: 'builtin', name: bytes ? 'python-bytes-match' : 'python-match' }
+      : data;
+
+    requireData([invoke(callback, [argument])]);
+
+    if (fn.name === 'subn') {
+      return data;
+    }
+
+    return bytes ? { kind: 'bytes' } : text;
   }
 
   return null;
@@ -220,6 +230,28 @@ const pythonLiteralCallback = (
   return null;
 };
 
+const serializationCallback = (
+  name: string,
+  input: CallArguments,
+  invoke: Invoke,
+): Value | null => {
+  const args = input.positional;
+  const [, callback] = args;
+
+  if (callback?.kind !== 'closure' || !['JSON.stringify', 're.sub'].includes(name)) {
+    return null;
+  }
+
+  requireData([args[0] ?? data, ...args.slice(2), ...input.keywords.values()]);
+
+  const bytes = args[0]?.kind === 'bytes' || args[2]?.kind === 'bytes';
+  const match: Value = { kind: 'builtin', name: bytes ? 'python-bytes-match' : 'python-match' };
+
+  requireData([invoke(callback, name === 'JSON.stringify' ? [text, data] : [match])]);
+
+  return name === 're.sub' && bytes ? { kind: 'bytes' } : text;
+};
+
 const namedCallback = (name: string, input: CallArguments, invoke: Invoke): Value | null => {
   const args = input.positional;
   const scheduled = scheduledCallback(name, input, invoke);
@@ -257,16 +289,7 @@ const namedCallback = (name: string, input: CallArguments, invoke: Invoke): Valu
     return data;
   }
 
-  const [, callback] = args;
-
-  if (callback?.kind === 'closure' && ['JSON.stringify', 're.sub'].includes(name)) {
-    requireData([args[0] ?? data, ...args.slice(2), ...input.keywords.values()]);
-    requireData([invoke(callback, name === 'JSON.stringify' ? [text, data] : [data])]);
-
-    return text;
-  }
-
-  return null;
+  return serializationCallback(name, input, invoke);
 };
 
 const groupBy = (input: CallArguments, invoke: Invoke): Value => {

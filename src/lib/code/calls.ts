@@ -7,6 +7,8 @@ import { normalizeCallArguments } from './call-signatures';
 import { callbackCall } from './callbacks';
 import { data, dataCall, dataMethod, isData, requireData, text } from './data';
 import { validateReadOptions, validateWriteOptions } from './file-options';
+import { listedPaths } from './filesystem/path-listing';
+import { filesystemValueCall } from './filesystem/path-values';
 import { recordOperation, recordProcess, type OperationContext } from './operations';
 import { isPackageJsonSpecifier } from './package-json-module';
 import { pythonLibraryCall } from './python-library';
@@ -136,12 +138,36 @@ const pathEffect = (
     };
   }
 
+  if (receiver.kind === 'path' && member === 'relative_to') {
+    if (args.length !== 1) {
+      return failInspection('Relative paths need one literal ancestor.');
+    }
+
+    const ancestor = valueString(args[0]);
+    const relative = path.posix.relative(ancestor, receiver.path);
+
+    if (
+      path.posix.isAbsolute(ancestor) !== path.posix.isAbsolute(receiver.path) ||
+      relative === '..' ||
+      relative.startsWith('../')
+    ) {
+      return failInspection('The path is not below its literal ancestor.');
+    }
+
+    return { kind: 'path', path: relative.length === 0 ? '.' : relative };
+  }
+
   if (
     receiver.kind === 'path' &&
     ['stat', 'is_symlink', 'exists', 'is_file', 'is_dir'].includes(member)
   ) {
     requireData(args);
-    recordOperation(context, { kind: 'read', path: receiver.path, range: context.range });
+    recordOperation(context, {
+      kind: 'read',
+      metadata: true,
+      path: receiver.path,
+      range: context.range,
+    });
 
     return data;
   }
@@ -161,6 +187,7 @@ const listPath = (
 
   const [first] = args;
   const pattern = first === undefined ? undefined : valueString(first);
+  const paths = listedPaths(directory, pattern, member === 'rglob', context);
 
   recordOperation(context, {
     kind: 'read',
@@ -169,10 +196,11 @@ const listPath = (
     listing: {
       recursive: member === 'rglob' || pattern?.includes('**') === true,
       pattern: pattern === undefined ? undefined : path.posix.join(directory, pattern),
+      ...(paths.kind === 'list' && { snapshot: true }),
     },
   });
 
-  return data;
+  return paths;
 };
 
 const pathCall = (
@@ -228,7 +256,11 @@ const pathCall = (
 
   recordOperation(context, { kind, path: receiver.path, range: context.range });
 
-  return kind === 'read' && member !== 'readlines' ? text : data;
+  if (kind === 'read' && member !== 'readlines') {
+    return member === 'read_bytes' || receiver.binary === true ? { kind: 'bytes' } : text;
+  }
+
+  return data;
 };
 
 const openFile = (args: readonly Value[], context: CallContext): Value => {
@@ -262,7 +294,7 @@ const openFile = (args: readonly Value[], context: CallContext): Value => {
   const target = valueString(args[0]);
   recordOperation(context, { kind, path: target, range: context.range });
 
-  return { kind: 'file', path: target };
+  return { kind: 'file', path: target, ...(mode.includes('b') && { binary: true }) };
 };
 
 const collectionMethod = (
@@ -355,7 +387,12 @@ const bunMethod = (
       return failInspection('Unsupported Bun file read.');
     }
 
-    recordOperation(context, { kind: 'read', path: fn.receiver.path, range: context.range });
+    recordOperation(context, {
+      kind: 'read',
+      ...((fn.name === 'exists' || fn.name === 'stat') && { metadata: true }),
+      path: fn.receiver.path,
+      range: context.range,
+    });
 
     return fn.name === 'text' ? text : data;
   }
@@ -363,11 +400,41 @@ const bunMethod = (
   return null;
 };
 
+const pathSetMethod = (
+  receiver: Extract<Value, { kind: 'path-set' }>,
+  member: string,
+  args: readonly Value[],
+  context: CallContext,
+): Value => {
+  const results = receiver.paths.map((target) =>
+    pathCall({ kind: 'path', path: target }, member, args, context),
+  );
+
+  if (results.length > 0 && results.every((result) => result.kind === 'path')) {
+    return {
+      kind: 'path-set',
+      paths: results.map((result) => (result.kind === 'path' ? result.path : '')),
+    };
+  }
+
+  requireData(results);
+
+  if (member === 'read_text') {
+    return text;
+  }
+
+  return member === 'read_bytes' ? { kind: 'bytes' } : data;
+};
+
 const methodCall = (
   fn: Extract<Value, { kind: 'method' }>,
   args: readonly Value[],
   context: CallContext,
 ): Value => {
+  if (fn.receiver.kind === 'path-set') {
+    return pathSetMethod(fn.receiver, fn.name, args, context);
+  }
+
   if (fn.receiver.kind === 'opaque-path') {
     requireData(args);
 
@@ -540,7 +607,7 @@ const resolveCall = (fn: Value, input: CallArguments, context: CallContext): Val
     return unknown;
   }
 
-  const pure = dataCall(name, args);
+  const pure = dataCall(name, args, context);
 
   if (pure !== null) {
     return pure;
@@ -583,6 +650,12 @@ const effectCall = (name: string, args: readonly Value[], context: CallContext):
 
   if (name === 'os.path.join') {
     return textValue(pythonJoin(args.map((value) => valueString(value))));
+  }
+
+  const filesystem = filesystemValueCall(name, args);
+
+  if (filesystem !== null) {
+    return filesystem;
   }
 
   if (name === 'path.join') {
@@ -705,6 +778,13 @@ const transferCall = (name: string, args: readonly Value[], context: CallContext
       'fs.statSync',
       'fs.lstatSync',
       'fs.existsSync',
+      'fs.access',
+      'fs.accessSync',
+      'fs.stat',
+      'fs.lstat',
+      'os.stat',
+      'os.lstat',
+      'os.path.lexists',
       'os.path.exists',
       'os.path.isfile',
       'os.path.isdir',
@@ -713,8 +793,24 @@ const transferCall = (name: string, args: readonly Value[], context: CallContext
       'os.path.getmtime',
     ].includes(name)
   ) {
-    requireData(args.slice(1));
-    recordOperation(context, { kind: 'read', path: valueString(args[0]), range: context.range });
+    if (args.length < 1 || args.length > (name.startsWith('fs.') ? 3 : 1)) {
+      return failInspection('Metadata checks need a literal path and checked options.');
+    }
+
+    for (const option of args.slice(1)) {
+      if (option.kind === 'closure' && name.startsWith('fs.') && !name.endsWith('Sync')) {
+        requireData([context.callback(option, [data, data])]);
+      } else {
+        requireData([option]);
+      }
+    }
+
+    recordOperation(context, {
+      kind: 'read',
+      metadata: true,
+      path: valueString(args[0]),
+      range: context.range,
+    });
 
     return data;
   }

@@ -27,6 +27,8 @@ const valueString = (value: Value | undefined): string => {
 };
 
 const PYTHON_MODULES = new Set([
+  'pprint',
+  'zlib',
   'plistlib',
   'asyncio',
   'inspect',

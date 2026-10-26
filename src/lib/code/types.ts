@@ -15,8 +15,14 @@ type CodeEffect =
       readonly kind: 'read' | 'write' | 'delete' | 'truncate' | 'json-module' | 'local-module';
       readonly path: string;
       readonly range: CodeRange;
+      /** Existence and stat checks inspect no content or directory names. */
+      readonly metadata?: true;
       /** A directory listing or glob: the names it returns can reveal credential files. */
-      readonly listing?: { readonly recursive: boolean; readonly pattern?: string | undefined };
+      readonly listing?: {
+        readonly recursive: boolean;
+        readonly pattern?: string | undefined;
+        readonly snapshot?: true;
+      };
     }
   | {
       /** A bare `require` specifier for package JSON, resolved from the interpreter cwd. */
@@ -92,14 +98,26 @@ type Value =
   | { readonly kind: 'bun-file'; readonly path: string }
   | { readonly kind: 'data' }
   | { readonly kind: 'text' }
+  | { readonly kind: 'bytes'; readonly value?: string }
   | { readonly kind: 'string'; readonly value: string }
   | { readonly kind: 'number'; readonly value: number }
   | { readonly kind: 'symbol'; readonly name: string }
-  | { readonly kind: 'path' | 'file'; readonly path: string }
+  | { readonly kind: 'path' | 'file'; readonly path: string; readonly binary?: true }
+  | { readonly kind: 'path-set'; readonly paths: readonly string[] }
   | { readonly kind: 'archive'; readonly path: string; readonly format?: 'tar' }
   | { readonly kind: 'method'; readonly receiver: Value; readonly name: string }
-  | { readonly kind: 'list'; opaque?: boolean; readonly items: readonly Value[] }
+  | {
+      readonly kind: 'list';
+      opaque?: boolean;
+      readonly unordered?: true;
+      readonly items: readonly Value[];
+    }
   | { readonly kind: 'sequence'; readonly item: Value }
+  | {
+      readonly kind: 'dictionary-view';
+      readonly receiver: Extract<Value, { kind: 'object' }>;
+      readonly mode: 'keys' | 'values' | 'items';
+    }
   | { readonly kind: 'object'; opaque?: boolean; readonly entries: ReadonlyMap<string, Value> }
   | { readonly kind: 'unknown' };
 

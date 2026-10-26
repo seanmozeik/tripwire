@@ -296,6 +296,12 @@ Script files, Python modules, package scripts, test runners, formatters, and com
 
 Inline JSON reads and standard Python hashing are supported. Decoded data and hash output cannot become an unverified file path or callable. Read-only GitHub GraphQL queries pass; mutations, subscriptions, malformed documents, and outbound file arguments remain blocked.
 
+Python inspection supports raw f-strings with literal braces, set literals, chained assignments, bounded literal loops, and JSON values after terminating exception handlers. Subprocesses may use `stdin=subprocess.DEVNULL`; the child command still goes through the normal rules. Metadata APIs, checked plist streams, plain-data `pprint`, byte regex substitutions, bounded zlib operations, and `Bun.stdin.text()` have explicit contracts.
+
+Filesystem glob inspection uses `Bun.Glob` with bounded directory traversal. It retains every possible matching path and checks each file operation. Directory symlink traversal, protected reads, unknown matches, and effects that invalidate the inspected directory state remain blocked.
+
+Shell startup and working-directory changes apply to their invocation. A configured carrier alias must match its complete command prefix. An unrelated command that starts with the same word does not become remote. Explicit zsh expansions are inspected as zsh syntax, and Git's numeric `merge.renameLimit` setting passes without allowing settings that name executable programs.
+
 An agent can write a script file and run it. Tripwire accepts this limit. It does not prove the safety of every executable, dependency, or script. Direct destructive commands, protected-path checks, Git rules, and secret scanning still apply.
 
 For an optional check of a longer shell workflow, inspect one file snapshot and execute the same bytes:

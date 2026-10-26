@@ -11,6 +11,14 @@ const indexedValue = (value: Value, key: Value): Value => {
     environmentName(key);
   }
 
+  if (value.kind === 'builtin' && ['python-match', 'python-bytes-match'].includes(value.name)) {
+    if (!isData(key)) {
+      return failInspection('Index has uninspected effects.');
+    }
+
+    return value.name === 'python-bytes-match' ? { kind: 'bytes' } : text;
+  }
+
   return value.kind === 'symbol' && value.name === 'os.environ'
     ? environmentValue(key)
     : indexedData(value, key);
@@ -21,6 +29,25 @@ const environmentValue = (key: Value): Value => {
   environmentName(key);
 
   return text;
+};
+
+const unorderedItem = (items: readonly Value[]): Value =>
+  items.every((item) => item.kind === 'path')
+    ? { kind: 'path-set', paths: items.map((item) => (item.kind === 'path' ? item.path : '')) }
+    : data;
+
+const listItem = (value: Extract<Value, { kind: 'list' }>, index: number): Value => {
+  if (value.opaque === true) {
+    return data;
+  }
+
+  if (value.unordered === true) {
+    return unorderedItem(value.items);
+  }
+
+  const result = value.items[index] ?? data;
+
+  return isData(result) ? result : failInspection('Computed access cannot select a callable.');
 };
 
 const indexedData = (value: Value, key: Value): Value => {
@@ -50,9 +77,7 @@ const indexedData = (value: Value, key: Value): Value => {
   }
 
   if (value.kind === 'list' && key.kind === 'number') {
-    const result = value.items[key.value] ?? data;
-
-    return isData(result) ? result : failInspection('Computed access cannot select a callable.');
+    return listItem(value, key.value);
   }
 
   if (value.kind === 'object' && key.kind === 'string') {
@@ -65,6 +90,16 @@ const indexedData = (value: Value, key: Value): Value => {
 };
 
 const instanceMember = (value: Value, member: string): Value | null => {
+  if (value.kind === 'path-set') {
+    if (member === 'parent') {
+      return { kind: 'path-set', paths: value.paths.map((target) => path.posix.dirname(target)) };
+    }
+
+    return ['name', 'stem', 'suffix'].includes(member)
+      ? text
+      : { kind: 'method', receiver: value, name: member };
+  }
+
   if (value.kind === 'opaque-path') {
     return { kind: 'method', receiver: value, name: member };
   }
@@ -146,6 +181,8 @@ const PYTHON_DATA_PROPERTIES: ReadonlySet<string> = new Set([
   'st_size',
   'st_mtime',
   'st_mode',
+  'st_ino',
+  'st_dev',
   'year',
   'month',
   'day',

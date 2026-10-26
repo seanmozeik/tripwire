@@ -20,11 +20,16 @@ type ConfigValueCheck = (value: string) => boolean;
 
 const anyValue: ConfigValueCheck = () => true;
 
+// Git reads renameLimit as a non-negative signed int. It never names a program or a file.
+const renameLimitValue: ConfigValueCheck = (value) =>
+  /^(?:0|[1-9]\d*)$/u.test(value) && Number(value) <= 2_147_483_647;
+
 // `-c` keys that cannot name a program or a path.
 const HARMLESS_CONFIG: ReadonlyMap<string, ConfigValueCheck> = new Map([
   ['user.name', anyValue],
   ['user.email', anyValue],
   ['init.defaultbranch', anyValue],
+  ['merge.renamelimit', renameLimitValue],
   ['commit.gpgsign', (value) => value === 'false'],
   ['core.editor', (value) => NEUTRAL_EDITOR_VALUES.has(value)],
   ['sequence.editor', (value) => NEUTRAL_EDITOR_VALUES.has(value)],

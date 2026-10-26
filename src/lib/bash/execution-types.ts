@@ -2,6 +2,7 @@ import type { ShellDiagnosticKind, ShellInvocation, ShellWord, SourceRange } fro
 import type { Environment } from './values';
 
 interface ExecutionContext {
+  readonly background?: boolean;
   readonly inspectedPipelineInput: boolean;
   readonly source: string;
   readonly pipeline: ShellInvocation['pipeline'];

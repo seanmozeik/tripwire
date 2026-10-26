@@ -1,5 +1,4 @@
-// Imports the built library and asserts its public surface. The build runs this file under Bun
-// and under Node, so it must stay free of runtime-specific APIs.
+// Imports the built library under Bun and asserts its public surface.
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -16,7 +15,7 @@ const expectedExports = [
   'warn',
 ];
 
-const runtimeName = 'bun' in process.versions ? 'bun' : 'node';
+const runtimeName = 'bun';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null;

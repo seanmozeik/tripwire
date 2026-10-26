@@ -17,7 +17,7 @@ import {
 import { rangeOf } from './static-command';
 import { inspectToolWrapper } from './tool-wrappers';
 import type { ExecutionCarrierAlias, ShellInvocation, ShellWord } from './types';
-import { cloneEnvironment, DYNAMIC_VALUE, type Environment } from './values';
+import { cloneEnvironment, unverifiedEnvironment, DYNAMIC_VALUE, type Environment } from './values';
 import {
   FD_EXEC_FLAGS,
   FD_PLACEHOLDERS,
@@ -35,6 +35,7 @@ import {
   skipOptions,
   type PrefixWrapper,
 } from './wrappers';
+import { zshLauncherOptionsSupported } from './zsh';
 
 const applyEnvEffects = (command: EnvCommand, environment: Environment): void => {
   for (const effect of command.effects) {
@@ -65,6 +66,16 @@ const wrapperEnvironment = (invocation: ShellInvocation, environment: Environmen
 
   if (['sudo', 'su', 'doas'].includes(invocation.head)) {
     child.bindings.delete('HOME');
+  }
+
+  if (
+    invocation.head === 'chroot' ||
+    (invocation.head === 'sudo' &&
+      invocation.tokens
+        .slice(1, skipHeadRenamingPrefix(invocation))
+        .some((token) => /^(?:-[DR]|--chdir(?:=|$)|--chroot(?:=|$))/u.test(token)))
+  ) {
+    return unverifiedEnvironment(child);
   }
 
   return child;
@@ -139,6 +150,22 @@ class ExecutionInspector {
       return true;
     }
 
+    if (invocation.head === 'zsh' && !zshLauncherOptionsSupported(invocation)) {
+      this.#host.addDiagnostic(
+        'parse-error',
+        'These zsh launcher options can change expansion semantics and are not modeled.',
+        invocation.range,
+      );
+
+      return true;
+    }
+
+    const child = cloneEnvironment(environment);
+
+    if (!sourceBuiltin) {
+      child.dialect = invocation.head === 'zsh' ? 'zsh' : 'bash';
+    }
+
     let inspected = context.inspectedPipelineInput;
 
     for (const [index, redirect] of redirects.entries()) {
@@ -151,10 +178,10 @@ class ExecutionInspector {
           quoted: redirect.delimiter?.quoted === true,
         };
 
-        this.#host.inspectShellSource(word, environment, context);
+        this.#host.inspectShellSource(word, child, context);
         inspected = true;
       } else if (redirect.operator === '<<<') {
-        this.#host.inspectShellSource(invocation.redirects[index]?.target, environment, context);
+        this.#host.inspectShellSource(invocation.redirects[index]?.target, child, context);
         inspected = true;
       } else if (redirect.operator === '<') {
         inspected ||= invocation.redirects[index]?.target.kind === 'literal';
@@ -208,7 +235,19 @@ class ExecutionInspector {
     }
 
     if (parsed.kind === 'command') {
-      this.#host.inspectShellSource(parsed.source, environment, context);
+      if (invocation.head === 'zsh' && !zshLauncherOptionsSupported(invocation, parsed.source)) {
+        this.#host.addDiagnostic(
+          'parse-error',
+          'These zsh launcher options can change expansion semantics and are not modeled.',
+          invocation.range,
+        );
+
+        return true;
+      }
+
+      const child = cloneEnvironment(environment);
+      child.dialect = invocation.head === 'zsh' ? 'zsh' : 'bash';
+      this.#host.inspectShellSource(parsed.source, child, context);
 
       return true;
     }
@@ -347,7 +386,12 @@ class ExecutionInspector {
         : undefined;
 
       if (prefix !== undefined) {
-        this.#inspectPrefixWrapper(invocation, prefix, environment, context);
+        this.#inspectPrefixWrapper(
+          invocation,
+          prefix,
+          wrapperEnvironment(invocation, environment),
+          context,
+        );
       }
     }
   }
@@ -369,7 +413,10 @@ class ExecutionInspector {
       return;
     }
 
-    const child = wrapperEnvironment(invocation, environment);
+    const child = parsed.effects.some((effect) => effect.kind === 'chdir')
+      ? unverifiedEnvironment(environment)
+      : wrapperEnvironment(invocation, environment);
+
     applyEnvEffects(parsed, child);
     this.#host.emitSynthetic(parsed.words.slice(parsed.start), invocation, child, context);
   }

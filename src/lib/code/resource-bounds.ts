@@ -1,5 +1,8 @@
+import path from 'node:path';
+
 import type { SyntaxNode } from '@lezer/common';
 
+import { resolveWritePath } from '../path-resolution';
 import { children, failInspection } from './syntax';
 
 // Inline source runs in the user's own session, so a loop that never ends or an allocation that
@@ -50,6 +53,22 @@ const SIZE_CALLS = new Set([
 // the input does, and a script piped through them has no input left to read.
 const DEVICES = /\/dev\/(?:zero|urandom|random|full)\b/u;
 
+// Stream values preserve their source path even when a loader and open() are
+// separate statements. Resolve links so an alias cannot hide an endless device.
+const checkStreamRead = (submitted: string, cwd: string | null): void => {
+  if (cwd === null && !path.isAbsolute(submitted)) {
+    return failInspection('Stream reads need a known working directory.');
+  }
+
+  const target = cwd === null ? path.resolve(submitted) : path.resolve(cwd, submitted);
+
+  if (DEVICES.test(resolveWritePath(target))) {
+    failInspection(
+      'A structured-data loader cannot read an endless device stream. Use a finite file or standard input.',
+    );
+  }
+};
+
 // File readers that take the whole file, however large.
 const WHOLE_READS = new Set([
   'readFileSync',
@@ -62,6 +81,8 @@ const WHOLE_READS = new Set([
   'readline',
   'readall',
   'copyfileobj',
+  // The supported structured-data loaders consume their checked stream to EOF.
+  'load',
 ]);
 
 const FUNCTIONS = new Set([
@@ -414,4 +435,4 @@ const checkResourceBounds = (root: SyntaxNode, source: string): void => {
   }
 };
 
-export { checkResourceBounds };
+export { checkResourceBounds, checkStreamRead };

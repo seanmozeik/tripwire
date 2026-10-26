@@ -4,7 +4,7 @@ import type { ExecutionCarriers } from './carriers';
 import type { ExecutionContext, ExecutionHost } from './execution-types';
 import { parseShellArguments } from './shell-options';
 import { basename, rangeOf, staticCommandWords } from './static-command';
-import type { Environment } from './values';
+import { cloneEnvironment, unverifiedEnvironment, type Environment } from './values';
 import { SHELL_WRAPPER_HEADS } from './wrappers';
 
 const literalBase64Input = (producer: Command, decoder: Command): string | null => {
@@ -100,6 +100,8 @@ class PipelineInputInspector {
       ) {
         for (const redirect of left.redirects) {
           if (redirect.type === 'HereDoc') {
+            const child = cloneEnvironment(environment);
+            child.dialect = basename(right.name.value) === 'zsh' ? 'zsh' : 'bash';
             this.#host.inspectShellSource(
               {
                 source: redirect.body.text,
@@ -108,7 +110,7 @@ class PipelineInputInspector {
                 range: rangeOf(redirect),
                 quoted: redirect.delimiter?.quoted === true,
               },
-              environment,
+              child,
               context,
             );
             inspected.add(index + 1);
@@ -139,6 +141,11 @@ class PipelineInputInspector {
         const decoded = encoded === null ? null : decodeBase64(encoded);
 
         if (decoded !== null) {
+          const child = this.#carriers.isCarrierCommand(sink)
+            ? unverifiedEnvironment(environment)
+            : cloneEnvironment(environment);
+
+          child.dialect = basename(sink.name?.value ?? '') === 'zsh' ? 'zsh' : 'bash';
           this.#host.inspectShellSource(
             {
               source: decoded,
@@ -147,7 +154,7 @@ class PipelineInputInspector {
               range: rangeOf(producer),
               quoted: true,
             },
-            environment,
+            child,
             context,
           );
           inspected.add(index + 2);

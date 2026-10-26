@@ -9,8 +9,11 @@ import { builtinExceptions, environmentName, isBuiltinException, TEMP_DIRECTORY 
 import { resolveCall } from './calls';
 import { defineClass, invokeContract } from './class-contracts';
 import { inspectComprehension } from './comprehensions';
-import { objectValue, dictionaryValue, formatValue } from './containers';
+import { objectValue, dictionaryValue } from './containers';
 import {
+  Flow,
+  STATEMENT_FLOW,
+  joinEvaluationStates,
   forgetLoopWrites,
   inspectBranches,
   inspectLoop,
@@ -23,7 +26,12 @@ import { deleteTargets } from './deletion';
 import { javascriptImport, pythonImport } from './imports';
 import { indexedValue, namedMember } from './members';
 import { recordOperation } from './operations';
+import { inspectPythonAssignment } from './python/assignment';
+import { inspectPythonTry } from './python/control';
+import { formattedString } from './python/format';
+import { literalValue, continuedString } from './python/literals';
 import { recursionKey } from './recursion';
+import { validateListingSnapshots } from './resolved-paths';
 import { checkResourceBounds } from './resource-bounds';
 import { Scopes, Scope } from './scope';
 import { CodeInspectionError, children, failInspection, parseCode, stringLiteral } from './syntax';
@@ -55,13 +63,6 @@ const TRY_PARTS = new Set([
   'FinallyClause',
 ]);
 
-const literalValue = (source: string, language: CodeLanguage): Value => {
-  // Bytes remain inert, unknown contents. Do not reinterpret them as paths.
-  return language === 'python' && /^(?:b|br|rb)["']/iu.test(source)
-    ? unknownText
-    : textValue(stringLiteral(source, language));
-};
-
 const isEnvironmentMembership = (container: Value, operator: string): boolean =>
   container.kind === 'symbol' &&
   container.name === 'os.environ' &&
@@ -91,6 +92,7 @@ class CodeAnalyzer {
   readonly #scopes = new Scopes();
   #depth = 0;
   #iterations = 0;
+  #flow: number = Flow.normal;
   #returns: Value[] = [];
   #returnStates: EvaluationSnapshot[] = [];
   readonly #source: string;
@@ -175,10 +177,20 @@ class CodeAnalyzer {
       return failInspection(`Unsupported executable syntax: ${node.name}.`);
     }
 
+    const incoming = this.#flow;
+    const unreachable = (incoming & Flow.normal) === 0 ? this.#snapshot() : null;
+    this.#flow = Flow.normal;
     handler(
       node,
       children(node).filter((part) => !IGNORE.has(part.name)),
     );
+
+    if (unreachable === null) {
+      this.#flow |= incoming & ~Flow.normal;
+    } else {
+      // Inspect unreachable source as well, but it cannot change reachable bindings.
+      this.#restore(unreachable);
+    }
   }
 
   readonly #statementHandlers = syntaxHandlers<undefined>([
@@ -277,6 +289,7 @@ class CodeAnalyzer {
       (_node, parts) => {
         const value = parts.find((part) => part.name !== 'return');
         this.#returns.push(value === undefined ? data : this.#eval(value));
+        this.#flow = Flow.return;
         this.#returnStates.push(this.#snapshot());
       },
     ],
@@ -289,6 +302,8 @@ class CodeAnalyzer {
     [
       ['ThrowStatement', 'RaiseStatement'],
       (_node, parts) => {
+        this.#flow = Flow.raise;
+
         for (const part of parts.filter(
           (candidate) => !['raise', 'throw'].includes(candidate.name),
         )) {
@@ -324,8 +339,8 @@ class CodeAnalyzer {
     ],
     [
       ['PassStatement', 'BreakStatement', 'ContinueStatement'],
-      () => {
-        /* No expression or binding effects. */
+      (node) => {
+        this.#flow = STATEMENT_FLOW[node.name] ?? Flow.normal;
       },
     ],
     [
@@ -590,39 +605,19 @@ class CodeAnalyzer {
       return this.#multipleDeclaration(parts);
     }
 
-    if (parts.some((part) => part.name === ',')) {
-      const at = parts.findIndex((part) => part.name === 'AssignOp');
-      const targets = parts.slice(0, at).filter((part) => part.name !== ',');
-      const expressions = parts.slice(at + 1).filter((part) => part.name !== ',');
-
-      if (at === -1 || targets.some((part) => part.name !== 'VariableName')) {
-        return failInspection('Unsupported tuple assignment.');
-      }
-
-      const values = expressions.map((part) => this.#eval(part));
-      const [first] = values;
-      let items: readonly Value[] = values;
-
-      if (values.length === 1) {
-        if (first?.kind === 'list' && first.opaque !== true) {
-          ({ items } = first);
-        } else {
-          requireData(values);
-          items = targets.map(() => data);
-        }
-      }
-
-      for (const [index, target] of targets.entries()) {
-        this.#bindName(this.#text(target), items[index] ?? data);
-      }
-
-      return true;
-    }
-
-    return false;
+    return inspectPythonAssignment(parts, {
+      text: (node) => this.#text(node),
+      evaluate: (node) => this.#eval(node),
+      bind: (name, value) => {
+        this.#bindName(name, value);
+      },
+      mutate: (target, value) => {
+        this.#mutate(target, value);
+      },
+    });
   }
 
-  #mutate(target: SyntaxNode, expression: SyntaxNode): void {
+  #mutate(target: SyntaxNode, expression: SyntaxNode | Value): void {
     const [receiver, separator, key] = children(target);
 
     if (receiver === undefined || key === undefined) {
@@ -642,7 +637,7 @@ class CodeAnalyzer {
       requireData([this.#eval(key)]);
     }
 
-    const value = this.#eval(expression);
+    const value = 'kind' in expression ? expression : this.#eval(expression);
 
     if (container.kind === 'instance' && separator?.name === '.') {
       if (this.#text(key).startsWith('_')) {
@@ -820,19 +815,19 @@ class CodeAnalyzer {
   }
 
   #snapshot(): EvaluationSnapshot {
-    return { scopes: this.#scopes.snapshot(), cwd: this.#cwd };
+    return { scopes: this.#scopes.snapshot(), cwd: this.#cwd, flow: this.#flow };
   }
 
   #restore(snapshot: EvaluationSnapshot): void {
     Scopes.restore(snapshot.scopes);
     this.#cwd = snapshot.cwd;
+    this.#flow = snapshot.flow;
   }
 
-  #join(states: readonly EvaluationSnapshot[]): void {
-    this.#scopes.join(states.map((state) => state.scopes));
-    this.#cwd = states.every((state) => state.cwd === states[0]?.cwd)
-      ? (states[0]?.cwd ?? null)
-      : null;
+  #join(states: readonly EvaluationSnapshot[], accepted: number = Flow.normal): void {
+    const joined = joinEvaluationStates(states, this.#scopes, accepted);
+    this.#cwd = joined.cwd;
+    this.#flow = joined.flow;
   }
 
   #repeat<Result>(body: SyntaxNode, visit: () => Result): Result {
@@ -870,7 +865,10 @@ class CodeAnalyzer {
   }
 
   #array(node: SyntaxNode): Value {
-    const parts = children(node).filter((part) => !['[', ']', '(', ')', ','].includes(part.name));
+    const parts = children(node).filter(
+      (part) => !['[', ']', '(', ')', '{', '}', ','].includes(part.name),
+    );
+
     const items: Value[] = [];
     let opaque = false;
 
@@ -909,7 +907,9 @@ class CodeAnalyzer {
       return data;
     }
 
-    return { kind: 'list', items };
+    return node.name === 'SetExpression'
+      ? { kind: 'list', items, unordered: true }
+      : { kind: 'list', items };
   }
 
   #expression(node: SyntaxNode): Value {
@@ -953,7 +953,7 @@ class CodeAnalyzer {
       },
     ],
     [
-      ['ArrayExpression', 'Array', 'TupleExpression'],
+      ['ArrayExpression', 'Array', 'TupleExpression', 'SetExpression'],
       (node) => {
         return this.#array(node);
       },
@@ -1005,7 +1005,11 @@ class CodeAnalyzer {
     [
       ['ContinuedString'],
       (node) => {
-        return this.#continuedString(node);
+        return continuedString(
+          children(node)
+            .filter((part) => !IGNORE.has(part.name))
+            .map((part) => this.#eval(part)),
+        );
       },
     ],
     [
@@ -1132,7 +1136,7 @@ class CodeAnalyzer {
     [
       ['FormatString'],
       (node) => {
-        return formatValue(node, (part) => this.#eval(part));
+        return formattedString(node, this.#source, (part) => this.#eval(part));
       },
     ],
   ]);
@@ -1148,22 +1152,6 @@ class CodeAnalyzer {
         );
       }
     }
-  }
-
-  // Adjacent literals concatenate at compile time. Resolved literals stay resolved;
-  // any f-string or unknown piece makes the whole value unknown text.
-  #continuedString(node: SyntaxNode): Value {
-    const pieces = children(node)
-      .filter((part) => !IGNORE.has(part.name))
-      .map((part) => this.#eval(part));
-
-    if (pieces.every((piece) => piece.kind === 'string')) {
-      return textValue(pieces.map((piece) => valueString(piece)).join(''));
-    }
-
-    requireData(pieces);
-
-    return unknownText;
   }
 
   #wrappedExpression(node: SyntaxNode): Value {
@@ -1244,16 +1232,8 @@ class CodeAnalyzer {
       return { kind: 'path', path: pythonJoin([a.path, valueString(b)]) };
     }
 
-    if (
-      a.kind === 'number' &&
-      b.kind === 'number' &&
-      ['+', '-', '*', '/', '%', '**', '==', '===', '<', '>'].includes(operator)
-    ) {
-      return data;
-    }
-
     if (isData(a) && isData(b)) {
-      return data;
+      return a.kind === 'bytes' && b.kind === 'bytes' ? { kind: 'bytes' } : data;
     }
 
     return failInspection('Dynamic operators are not inspected.');
@@ -1472,6 +1452,8 @@ class CodeAnalyzer {
 
     const outer = this.#bindings;
     const returns = this.#returns;
+    const outerFlow = this.#flow;
+    this.#flow = Flow.normal;
     const nonlocals = this.#nonlocals;
     this.#nonlocals = new Set();
     const globals = this.#globals;
@@ -1513,7 +1495,7 @@ class CodeAnalyzer {
         this.#join([entry, this.#snapshot()]);
       }
 
-      this.#join([...this.#returnStates, this.#snapshot()]);
+      this.#join([...this.#returnStates, this.#snapshot()], Flow.normal | Flow.return);
       const [first] = this.#returns;
 
       if (first !== undefined && this.#returns.every((value) => value === first)) {
@@ -1528,6 +1510,7 @@ class CodeAnalyzer {
 
       this.#bindings = outer;
       this.#returns = returns;
+      this.#flow = outerFlow;
       this.#nonlocals = nonlocals;
       this.#globals = globals;
       this.#active.delete(key);
@@ -1550,6 +1533,14 @@ class CodeAnalyzer {
   }
 
   #tryStatement(node: SyntaxNode): void {
+    if (this.#language === 'python') {
+      inspectPythonTry(node, this.#control(), (name, value) => {
+        this.#bindName(name, value);
+      });
+
+      return;
+    }
+
     const before = this.#snapshot();
     const states = [before];
     // Exceptions can occur after any side effect; forget writes before handlers.
@@ -1681,6 +1672,7 @@ const analyzeCode = (
     const root = parseCode(language, source);
     checkResourceBounds(root, source);
     analyzer.inspect(root);
+    validateListingSnapshots(analyzer.operations);
 
     return { operations: analyzer.operations, gap: null };
   } catch (cause) {

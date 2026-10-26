@@ -63,6 +63,7 @@ import type {
 import {
   DYNAMIC_VALUE,
   backgroundPidWord,
+  bindInheritedLiteral,
   boundWord,
   computedWord,
   cloneEnvironment,
@@ -79,8 +80,16 @@ import {
   wordIsStatic,
 } from './values';
 import { applyVariableBuiltin, type VariableBuiltinSink } from './variable-builtins';
+import {
+  MAX_ZSH_WORDS,
+  normalizeZshWords,
+  requiresZsh,
+  scalarZshWord,
+  zshArrayBinding,
+} from './zsh';
 
 interface VisitContext {
+  readonly background?: boolean;
   readonly inspectedPipelineInput: boolean;
   readonly source: string;
   readonly pipeline: PipelinePosition | undefined;
@@ -144,21 +153,10 @@ class BashAnalyzer {
     const environment = emptyEnvironment();
     environment.cwd = this.#options.cwd;
 
-    const bindLiteral = (name: string, value: string): void => {
-      environment.bindings.set(name, {
-        source: value,
-        value,
-        kind: 'literal',
-        range: { start: 0, end: 0 },
-        quoted: true,
-        variable: name,
-      });
-    };
-
-    bindLiteral('HOME', this.#options.home ?? homedir());
+    bindInheritedLiteral(environment, 'HOME', this.#options.home ?? homedir());
 
     if (environment.cwd !== null) {
-      bindLiteral('PWD', environment.cwd);
+      bindInheritedLiteral(environment, 'PWD', environment.cwd);
     }
 
     const tmpdir = inheritedTemporaryDirectory(this.#options.tmpdir ?? hookTemporaryDirectory());
@@ -168,7 +166,7 @@ class BashAnalyzer {
     }
 
     for (const [index, value] of (this.#options.positionalArguments ?? []).entries()) {
-      bindLiteral((index + 1).toString(), value);
+      bindInheritedLiteral(environment, (index + 1).toString(), value);
     }
 
     this.#visitScript(script, environment, {
@@ -225,7 +223,10 @@ class BashAnalyzer {
     // Bash runs a background statement in a subshell, so its directory and
     // variable changes never reach the commands after it.
     const scope = statement.background === true ? cloneEnvironment(environment) : environment;
-    this.#visitNode(statement.command, scope, context);
+    this.#visitNode(statement.command, scope, {
+      ...context,
+      background: context.background === true || statement.background === true,
+    });
 
     if (statement.background === true) {
       environment.backgroundPidAvailable = true;
@@ -755,6 +756,16 @@ class BashAnalyzer {
     environment: Environment,
     context: VisitContext,
   ): { readonly name: ShellWord; readonly rest: readonly ShellWord[] } {
+    const zsh = this.#zshWords(word, environment, context);
+
+    if (zsh !== null) {
+      const [name, ...rest] = zsh;
+
+      if (name !== undefined) {
+        return { name, rest };
+      }
+    }
+
     const normalized = this.#normalizeWord(word, environment, context);
 
     if (normalized.kind === 'literal') {
@@ -777,13 +788,36 @@ class BashAnalyzer {
     environment: Environment,
     context: VisitContext,
   ): AssignmentEffect {
+    if (environment.dialect === 'zsh' && assignment.name === 'options') {
+      this.#addDiagnostic(
+        'parse-error',
+        'Changing zsh expansion options is not modeled.',
+        rangeOf(assignment),
+      );
+    }
+
     if (assignment.index !== undefined) {
       this.#normalizeWord(assignment.index, environment, context);
     }
 
     if (assignment.value.type === 'ArrayValue') {
-      for (const word of assignment.value.elements) {
-        this.#normalizeWord(word, environment, context);
+      const elements = assignment.value.elements.flatMap((word) =>
+        this.#normalizeWordMany(word, environment, context),
+      );
+
+      if (
+        environment.dialect === 'zsh' &&
+        assignment.index === undefined &&
+        assignment.append !== true &&
+        elements.length <= MAX_ZSH_WORDS
+      ) {
+        this.#environmentAssignments.add(assignment.name);
+
+        return {
+          name: assignment.name,
+          trustedTemp: null,
+          binding: zshArrayBinding(assignment, elements),
+        };
       }
     }
 
@@ -850,11 +884,19 @@ class BashAnalyzer {
   }
 
   #normalizeWordMany(word: Word, environment: Environment, context: VisitContext): ShellWord[] {
+    const zsh = this.#zshWords(word, environment, context);
+
+    if (zsh !== null) {
+      return zsh;
+    }
+
     const normalized = this.#normalizeWord(word, environment, context);
 
     if (normalized.kind === 'dynamic') {
       // An unquoted variable bound to several plain words becomes several arguments.
-      return splitBoundCommandString(word, environment, SPLITTABLE_ARGUMENT_STRING) ?? [normalized];
+      return environment.dialect === 'zsh'
+        ? [normalized]
+        : (splitBoundCommandString(word, environment, SPLITTABLE_ARGUMENT_STRING) ?? [normalized]);
     }
 
     if (normalized.kind !== 'literal' || normalized.quoted || !/[*?[]/u.test(normalized.value)) {
@@ -915,6 +957,12 @@ class BashAnalyzer {
   }
 
   #normalizeWord(word: Word, environment: Environment, context: VisitContext): ShellWord {
+    const zsh = this.#zshWords(word, environment, context);
+
+    if (zsh !== null) {
+      return scalarZshWord(word, zsh);
+    }
+
     for (const part of word.parts ?? []) {
       this.#visitWordPart(part, environment, context);
     }
@@ -989,6 +1037,15 @@ class BashAnalyzer {
     };
   }
 
+  #zshWords(word: Word, environment: Environment, context: VisitContext): ShellWord[] | null {
+    return normalizeZshWords(word, environment, {
+      normalizeWord: (operand) => this.#normalizeWord(operand, environment, context),
+      gap: (message, range) => {
+        this.#addDiagnostic('parse-error', message, range);
+      },
+    });
+  }
+
   #visitWordPart(part: WordPart, environment: Environment, context: VisitContext): void {
     switch (part.type) {
       case 'Literal':
@@ -1057,6 +1114,16 @@ class BashAnalyzer {
     context: VisitContext,
   ): void {
     const { operation } = part;
+
+    if (requiresZsh(part)) {
+      this.#addDiagnostic(
+        'parse-error',
+        'zsh parameter splitting requires an explicit zsh shell.',
+        rangeOf(part),
+      );
+
+      return;
+    }
 
     if (
       operation?.type === 'Default' &&
@@ -1308,6 +1375,9 @@ class BashAnalyzer {
       }
 
       const shellRedirect: ShellRedirect = {
+        beforeInvocationId: this.#nextInvocationId,
+        background: context.background === true,
+        pipeline: context.pipeline,
         op,
         target,
         cwd: environment.cwd,
@@ -1356,6 +1426,7 @@ class BashAnalyzer {
     const home = environment.bindings.get('HOME');
 
     const invocation: ShellInvocation = {
+      background: context.background === true,
       bindings: new Map(environment.bindings),
       ...(home?.kind === 'literal' && { home: home.value }),
       cwd: environment.cwd,
@@ -1377,6 +1448,18 @@ class BashAnalyzer {
 
     this.#nextInvocationId += 1;
     this.#invocations.push(invocation);
+
+    if (
+      environment.dialect === 'zsh' &&
+      (['setopt', 'unsetopt', 'emulate'].includes(invocation.head) ||
+        (invocation.head === 'set' && invocation.tokens[1] !== '--'))
+    ) {
+      this.#addDiagnostic(
+        'parse-error',
+        'Changing zsh expansion options is not modeled.',
+        invocation.range,
+      );
+    }
 
     if (invocation.head === 'eval') {
       this.#addDiagnostic('eval', '`eval` can turn computed data into shell syntax.', range);

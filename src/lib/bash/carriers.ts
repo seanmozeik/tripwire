@@ -4,7 +4,7 @@ import type { ExecutionContext, ExecutionHost } from './execution-types';
 import { parseShellArguments } from './shell-options';
 import { basename, staticCommandWords } from './static-command';
 import type { ExecutionCarrierAlias, ShellInvocation, ShellWord } from './types';
-import type { Environment } from './values';
+import { unverifiedEnvironment, type Environment } from './values';
 import { SHELL_WRAPPER_HEADS } from './wrappers';
 
 interface CarrierMatch {
@@ -166,6 +166,9 @@ class ExecutionCarriers {
     }
 
     const remoteWords = carrier.words.slice(commandStart);
+    const remoteEnvironment = unverifiedEnvironment(environment);
+    remoteEnvironment.cwd = null;
+    remoteEnvironment.bindings.delete('HOME');
 
     if (remoteWords.length === 0) {
       const noRemoteCommand = carrier.words.some(
@@ -206,7 +209,7 @@ class ExecutionCarriers {
       SHELL_WRAPPER_HEADS.has(basename(remoteWords[0]?.value ?? '')) &&
       parseShellArguments(remoteWords).kind !== 'command'
     ) {
-      this.#host.emitSynthetic(remoteWords, invocation, environment, {
+      this.#host.emitSynthetic(remoteWords, invocation, remoteEnvironment, {
         ...context,
         inspectedPipelineInput: true,
       });
@@ -227,7 +230,7 @@ class ExecutionCarriers {
           range: { start: first.range.start, end: last.range.end },
           quoted: true,
         },
-        environment,
+        remoteEnvironment,
         { ...context, inspectedPipelineInput: false },
       );
     }

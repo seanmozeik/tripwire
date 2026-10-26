@@ -81,13 +81,17 @@ const fingerprint = (value: Value, budget: Budget): string => {
   }
 
   if (value.kind === 'list') {
-    return `l${value.opaque === true ? '!' : ''}[${value.items
+    return `l${value.opaque === true ? '!' : ''}${value.unordered === true ? '?' : ''}[${value.items
       .map((item) => fingerprint(item, budget))
       .join(',')}]`;
   }
 
   if (value.kind === 'sequence') {
     return `q(${fingerprint(value.item, budget)})`;
+  }
+
+  if (value.kind === 'dictionary-view') {
+    return `v${value.mode}#${identity(value.receiver)}(${fingerprint(value.receiver, budget)})`;
   }
 
   if (value.kind === 'object') {

@@ -3,11 +3,10 @@ import path from 'node:path';
 
 import { isSafePathTarget, type ShellProgram } from '../lib/bash';
 import { UNKNOWN_STARTUP } from '../lib/bash/startup';
-import { skipHeadRenamingPrefix } from '../lib/bash/wrappers';
 import { analyzeCode } from '../lib/code/analyze';
 import { interpreterInput } from '../lib/code/carriers';
 import type { FlagPaths } from '../lib/code/interpreter/flags';
-import { capitalizedLauncher, commandName, runtimeFamily } from '../lib/code/interpreter/names';
+import { capitalizedLauncher, runtimeFamily } from '../lib/code/interpreter/names';
 import { resolvePackageJsonModule } from '../lib/code/package-json-module';
 import { processEnvironmentReason } from '../lib/code/process-environment';
 import type { CodeLanguage, CodeOperation } from '../lib/code/types';
@@ -39,70 +38,62 @@ interface CodePolicy {
   readonly concurrentWriter?: string | null;
   readonly cwd: string | null;
   readonly inspectCommand: (command: string, cwd: string | null) => Decision;
-  readonly remoteHeads: ReadonlySet<string>;
 }
 
 const startupHarmlessCommand = (command: ShellProgram['invocations'][number]): boolean =>
   miseBenign(command) || HARMLESS_COMMANDS.has(command.head) || readOnlyCommand(command);
 
-const checkedStartupContextChanged = (program: ShellProgram): boolean => {
-  if (program.redirects.some((redirect) => WRITE_REDIRECTS.has(redirect.op))) {
-    return true;
-  }
-
+const checkedStartupContextChanged = (
+  program: ShellProgram,
+  invocation: ShellProgram['invocations'][number],
+): boolean => {
   if (
-    program.environmentAssignments?.some(
-      (name) =>
-        name.startsWith('MISE_') ||
-        name.startsWith('__MISE') ||
-        name.startsWith('XDG_') ||
-        name === 'HOME',
-    ) === true
+    program.redirects.some(
+      (redirect) =>
+        WRITE_REDIRECTS.has(redirect.op) &&
+        (redirect.beforeInvocationId === undefined ||
+          redirect.beforeInvocationId <= invocation.id ||
+          invocation.background === true ||
+          (invocation.pipeline !== undefined && redirect.pipeline?.id === invocation.pipeline.id)),
+    )
   ) {
     return true;
   }
 
-  let sources = 0;
+  if (
+    [...invocation.bindings].some(
+      ([name, binding]) =>
+        binding.inherited !== true &&
+        (name.startsWith('MISE_') ||
+          name.startsWith('__MISE') ||
+          name.startsWith('XDG_') ||
+          name === 'HOME'),
+    )
+  ) {
+    return true;
+  }
 
   for (const command of program.invocations) {
-    if (interpreterInput(command).kind === 'source') {
-      sources += 1;
-    } else if (!startupHarmlessCommand(command)) {
+    const mayPrecede =
+      command.id < invocation.id ||
+      invocation.background === true ||
+      (invocation.pipeline !== undefined && command.pipeline?.id === invocation.pipeline.id);
+
+    if (command.id !== invocation.id && mayPrecede && !startupHarmlessCommand(command)) {
       // Another executable can change configuration before mise reads it.
       return true;
     }
   }
 
-  return sources > 1;
+  return false;
 };
 
-const uncertainContext = (program: ShellProgram, policy: CodePolicy): boolean => {
-  if (program.environmentAssignments?.some((name) => STARTUP_VARIABLES.has(name)) === true) {
-    return true;
-  }
-
-  return program.invocations.some((command) => {
-    const name = commandName(command.head);
-
-    if (name === 'chroot' || policy.remoteHeads.has(command.head)) {
-      return true;
-    }
-
-    if (
-      ['env', 'sudo'].includes(name) &&
-      command.tokens
-        .slice(1, skipHeadRenamingPrefix(command))
-        .some((token) => /^(?:-C|-D|-R|--chdir(?:=|$)|--chroot(?:=|$))/u.test(token))
-    ) {
-      return true;
-    }
-
-    return (
-      name === 'env' &&
-      command.tokens.some((word) => STARTUP_VARIABLES.has(word.split('=')[0] ?? ''))
-    );
-  });
-};
+const uncertainContext = (invocation: ShellProgram['invocations'][number]): boolean =>
+  invocation.startup.kind === 'unverified' ||
+  [...invocation.bindings].some(
+    ([name, binding]) =>
+      STARTUP_VARIABLES.has(name) || (name === 'HOME' && binding.range.end !== 0),
+  );
 
 const codeDeny = (message: string): Decision =>
   deny(
@@ -231,6 +222,12 @@ const pathDecision = (
     return pathProtect({ file_path: target, content: '' });
   }
 
+  // Existence and inode metadata reveal no file contents or directory entries.
+  // A later content read is a separate operation and still uses readProtect.
+  if (operation.metadata === true) {
+    return allow('embedded-code');
+  }
+
   const read = readProtect({ file_path: target });
 
   return operation.listing === undefined
@@ -336,6 +333,17 @@ const inspectCode = (
     return codeDeny(report.gap);
   }
 
+  if (
+    (typeof policy.priorWriter === 'string' || typeof policy.concurrentWriter === 'string') &&
+    report.operations.some(
+      (operation) => operation.kind === 'read' && operation.listing?.snapshot === true,
+    )
+  ) {
+    return codeDeny(
+      'Other shell filesystem effects can change the inspected directory matches. Run the inline source as its own command.',
+    );
+  }
+
   const decisions = report.operations.map((operation) => operationDecision(operation, policy));
 
   // The same source could replace the module before it loads, so no write may accompany an import.
@@ -417,7 +425,7 @@ const embeddedCode = (program: ShellProgram, policy: CodePolicy): Decision => {
     }
 
     if (input.kind === 'command') {
-      if (uncertainContext(program, policy) && input.requiresContext) {
+      if (uncertainContext(invocation) && input.requiresContext) {
         return codeDeny('The forwarded command has an unverified execution context.');
       }
 
@@ -429,13 +437,16 @@ const embeddedCode = (program: ShellProgram, policy: CodePolicy): Decision => {
         return codeDeny(invocation.startup.reason);
       }
 
-      if (invocation.startup.kind === 'checked' && checkedStartupContextChanged(program)) {
+      if (
+        invocation.startup.kind === 'checked' &&
+        checkedStartupContextChanged(program, invocation)
+      ) {
         return codeDeny(
           'mise exec startup blocked: earlier commands, redirects, or environment assignments can change the inspected configuration.',
         );
       }
 
-      if (uncertainContext(program, policy)) {
+      if (uncertainContext(invocation)) {
         return codeDeny(UNKNOWN_STARTUP);
       }
 
