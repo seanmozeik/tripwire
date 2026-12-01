@@ -71,7 +71,7 @@ bunTest.describe('atomic settings replacement', () => {
       bunTest.expect(failure).toBeInstanceOf(Error);
 
       if (!(failure instanceof Error)) {
-        throw new Error('Expected replaceTextAtomically to throw an Error');
+        throw new TypeError('Expected replaceTextAtomically to throw an Error');
       }
 
       bunTest.expect(failure.message).toBe('forced pre-rename failure');

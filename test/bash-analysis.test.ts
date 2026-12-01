@@ -56,8 +56,7 @@ const SAFE_ROLLOUT_CASES: readonly { readonly family: string; readonly command: 
   },
   {
     family: 'conditional inventory',
-    command:
-      'if test -f logs/optional.log; then sed -n "1,80p" logs/optional.log; else printf "%s\\n" "not found"; fi',
+    command: String.raw`if test -f logs/optional.log; then sed -n "1,80p" logs/optional.log; else printf "%s\n" "not found"; fi`,
   },
   {
     family: 'file inventory with brace group',

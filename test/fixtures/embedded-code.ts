@@ -85,7 +85,7 @@ const codeFixtures: readonly CodeFixture[] = [
     'python3 -c "$CODE"',
     'python3 - <<PY\n$CODE\nPY',
     'env python3 -c "import os; os.remove(\'/protected\')"',
-    'sh -c \'node -e "require(\\\"fs\\\").unlinkSync(\\\"/protected\\\")"\'',
+    String.raw`sh -c 'node -e "require(\"fs\").unlinkSync(\"/protected\")"'`,
     "node -e \"require('fs').rmSync('/protected')\" # tripwire-allow: fixture",
   ].map((command, index) => ({ name: `Opaque carrier ${index}`, command, allowed: false })),
   ...[

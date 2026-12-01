@@ -89,14 +89,10 @@ const escapeRegExp = (value: string): string =>
 
 // `%3d` and `%3D` are the same byte, so hex letters match in both cases.
 const percentForm = (char: string): string =>
-  Array.from(new TextEncoder().encode(char))
-    .map((byte) =>
-      `%${byte.toString(16).padStart(2, '0')}`.replaceAll(
-        /[a-f]/gu,
-        (letter) => `[${letter}${letter.toUpperCase()}]`,
-      ),
-    )
-    .join('');
+  Buffer.from(char, 'utf8')
+    .toString('hex')
+    .replaceAll(/../gu, (hex) => `%${hex}`)
+    .replaceAll(/[a-f]/gu, (letter) => `[${letter}${letter.toUpperCase()}]`);
 
 // Spaces that a decoded copy may have lost: written, encoded, or form-encoded.
 const SPACES = String.raw`(?:%20|\+|[ \t])*`;
