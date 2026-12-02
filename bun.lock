@@ -15,7 +15,7 @@
         "@arethetypeswrong/cli": "0.18.5",
         "@effect/platform-bun": "4.0.5",
         "@effect/tsgo": "0.53.4",
-        "@seanmozeik/de-clank": "0.2.1",
+        "@seanmozeik/de-clank": "0.2.2",
         "bun-types": "1.4.3",
         "effect": "4.0.5",
         "oxfmt": "0.81.0",
@@ -235,7 +235,7 @@
 
     "@rolldown/pluginutils": ["@rolldown/pluginutils@1.0.1", "", {}, "sha512-2j9bGt5Jh8hj+vPtgzPtl72j0yRxHAyumoo6TNfAjsLB04UtpSvPbPcDcBMxz7n+9CYB0c1GxQFxYRg2jimqGw=="],
 
-    "@seanmozeik/de-clank": ["@seanmozeik/de-clank@0.2.1", "", { "dependencies": { "@oxlint/plugins": "1.96.0", "@shaderfrog/glsl-parser": "7.0.1", "lightningcss": "1.33.0", "oxc-parser": "0.161.0" }, "peerDependencies": { "oxfmt": ">=0.81.0", "oxlint": ">=1.96.0", "tsrs": ">=7.1.0-beta.tsrs7" }, "optionalPeers": ["oxfmt"] }, "sha512-v2AFYcXmY/4LBJG3tz4T7aFhZtEX3020GIgq4VzVERyaWGTCet/usI+8YfKeH+OxI2aJ2/OKfN4enr93ng2DUw=="],
+    "@seanmozeik/de-clank": ["@seanmozeik/de-clank@0.2.2", "", { "dependencies": { "@oxlint/plugins": "1.96.0", "@shaderfrog/glsl-parser": "7.0.1", "lightningcss": "1.33.0", "oxc-parser": "0.161.0" }, "peerDependencies": { "oxfmt": ">=0.81.0", "oxlint": ">=1.96.0", "tsrs": ">=7.1.0-beta.tsrs7" }, "optionalPeers": ["oxfmt"] }, "sha512-dK+fuqcuxJUJigsnwALEH5nicH0AJBb6OQabWVRaPC7/kL161CxUpoq2RM3zbqDausebe+M7sPRVyl3oZuEy2A=="],
 
     "@seanmozeik/tripwire-darwin-arm64": ["@seanmozeik/tripwire-darwin-arm64@workspace:packages/darwin-arm64"],
 
