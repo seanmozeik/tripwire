@@ -299,8 +299,82 @@ const iterate = (
   context.join(states);
 };
 
+const splitForClauses = (parts: readonly SyntaxNode[]): SyntaxNode[][] => {
+  const clauses: SyntaxNode[][] = [[]];
+
+  for (const part of parts) {
+    if (part.name === ';') {
+      clauses.push([]);
+    } else {
+      clauses.at(-1)?.push(part);
+    }
+  }
+
+  return clauses;
+};
+
+const evaluateDataNodes = (nodes: readonly SyntaxNode[], context: ControlContext): void => {
+  for (const part of nodes) {
+    requireData([context.evaluate(part)]);
+  }
+};
+
+const inspectForSpec = (
+  node: SyntaxNode,
+  forSpec: SyntaxNode,
+  block: SyntaxNode | undefined,
+  context: ControlContext,
+): void => {
+  if (block === undefined) {
+    return failInspection('Unsupported JavaScript loop form.');
+  }
+
+  const inner = children(forSpec).filter((part) => part.name !== '(' && part.name !== ')');
+  const [first, ...rest] = inner;
+
+  const initStatement =
+    first !== undefined &&
+    (first.name === 'VariableDeclaration' || first.name === 'ExpressionStatement')
+      ? first
+      : undefined;
+
+  const clauses = splitForClauses(initStatement === undefined ? inner : rest);
+  const expectedClauses = initStatement === undefined ? 3 : 2;
+
+  if (clauses.length !== expectedClauses) {
+    return failInspection('Unsupported JavaScript loop form.');
+  }
+
+  if (initStatement === undefined) {
+    evaluateDataNodes(clauses[0] ?? [], context);
+  } else {
+    context.statement(initStatement);
+  }
+
+  const testClause = initStatement === undefined ? (clauses[1] ?? []) : (clauses[0] ?? []);
+  const updateClause = initStatement === undefined ? (clauses[2] ?? []) : (clauses[1] ?? []);
+
+  if (testClause.length === 0) {
+    return failInspection('Unbounded JavaScript loop.');
+  }
+
+  context.repeat(node, () => {
+    evaluateDataNodes(testClause, context);
+    context.statement(block);
+    evaluateDataNodes(updateClause, context);
+  });
+};
+
 const inspectLoop = (node: SyntaxNode, context: ControlContext): void => {
   const parts = children(node);
+  const forSpec = parts.find((part) => part.name === 'ForSpec');
+
+  if (forSpec !== undefined) {
+    inspectForSpec(node, forSpec, parts.at(2), context);
+
+    return;
+  }
+
   const spec = parts.find((part) => part.name === 'ForOfSpec');
 
   if (spec !== undefined) {

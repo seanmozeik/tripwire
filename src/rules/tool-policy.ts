@@ -10,6 +10,15 @@ const hasShortFlag = (flags: readonly string[], expected: string): boolean =>
     (flag) => flag.startsWith('-') && !flag.startsWith('--') && flag.slice(1).includes(expected),
   );
 
+const hasCombinedShortFlag = (flags: readonly string[], expected: string): boolean =>
+  flags.some(
+    (flag) =>
+      flag.startsWith('-') &&
+      !flag.startsWith('--') &&
+      flag.length > 2 &&
+      flag.slice(1).includes(expected),
+  );
+
 const matches = (segment: ShellInvocation, policy: ToolPolicy): boolean => {
   if (!policy.executables.includes(segment.head)) {
     return false;
@@ -32,8 +41,14 @@ const matches = (segment: ShellInvocation, policy: ToolPolicy): boolean => {
     return false;
   }
 
-  return (policy.match?.shortFlagsIncludeAll ?? []).every((flag) =>
-    hasShortFlag(segment.flags, flag),
+  if (
+    !(policy.match?.shortFlagsIncludeAll ?? []).every((flag) => hasShortFlag(segment.flags, flag))
+  ) {
+    return false;
+  }
+
+  return (policy.match?.combinedShortFlagsIncludeAll ?? []).every((flag) =>
+    hasCombinedShortFlag(segment.flags, flag),
   );
 };
 

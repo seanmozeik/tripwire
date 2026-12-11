@@ -1,5 +1,6 @@
 import { Result, Schema } from 'effect';
 
+import { isAntigravityPayload, normalizeAntigravityEvent } from './antigravity';
 import type { HookEvent } from './event';
 
 const JsonRecordSchema = Schema.Record(Schema.String, Schema.Unknown);
@@ -8,7 +9,8 @@ type JsonRecord = typeof JsonRecordSchema.Type;
 
 type HookHost =
   | { readonly kind: 'native' }
-  | { readonly kind: 'cursor'; readonly eventName: string; readonly post: boolean };
+  | { readonly kind: 'cursor'; readonly eventName: string; readonly post: boolean }
+  | { readonly kind: 'antigravity'; readonly post: boolean };
 
 interface NormalizedHookInput {
   readonly event: unknown;
@@ -374,7 +376,11 @@ const normalizeCursorEvent = (
   return { event, host: cursorHost(eventName) };
 };
 
-const normalizeHookInput = (raw: unknown, hintedEventName?: string): NormalizedHookInput => {
+const normalizeHookInput = (
+  raw: unknown,
+  hintedEventName?: string,
+  antigravity = false,
+): NormalizedHookInput => {
   if (hintedEventName !== undefined && !isCursorEventName(hintedEventName)) {
     throw new Error(`Unknown Cursor hook event "${hintedEventName}"`);
   }
@@ -384,7 +390,17 @@ const normalizeHookInput = (raw: unknown, hintedEventName?: string): NormalizedH
       throw new Error(`Cursor ${hintedEventName} hook payload must be a JSON object`);
     }
 
+    if (antigravity) {
+      throw new Error('Antigravity hook payload must be a JSON object');
+    }
+
     return { event: raw, host: { kind: 'native' } };
+  }
+
+  if (antigravity || isAntigravityPayload(raw)) {
+    const normalized = normalizeAntigravityEvent(raw);
+
+    return { event: normalized.event, host: { kind: 'antigravity', post: normalized.post } };
   }
 
   const eventName = hintedEventName ?? stringField(raw, 'hook_event_name');

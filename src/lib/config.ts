@@ -36,6 +36,7 @@ const ToolPolicyMatchSchema = Schema.Struct({
   argumentsIncludeAll: Schema.optional(Schema.Array(Schema.String)),
   argumentsStartWith: Schema.optional(Schema.Array(Schema.String)),
   shortFlagsIncludeAll: Schema.optional(Schema.Array(Schema.String)),
+  combinedShortFlagsIncludeAll: Schema.optional(Schema.Array(Schema.String)),
 });
 
 const PackageManagerSchema = Schema.Union([
@@ -54,34 +55,6 @@ const ToolPolicySchema = Schema.Struct({
   unlessProject: Schema.optional(Schema.Array(PackageManagerSchema)),
   exemptSubcommands: Schema.optional(Schema.Array(Schema.String)),
 });
-
-const SecretAllowlistEntrySchema = Schema.Struct({
-  description: Schema.String,
-  rules: Schema.NonEmptyArray(Schema.String),
-  target: Schema.optional(Schema.Literals(['secret', 'match', 'line'])),
-  regexes: Schema.NonEmptyArray(Schema.String),
-});
-
-// `configPath` replaces the built-in Betterleaks config, so it cannot combine
-// with inline allowlists that extend that config.
-const SecretScannerConfigSchema = Schema.Struct({
-  executable: Schema.String,
-  timeoutMs: Schema.Finite.check(Schema.isGreaterThan(0)),
-  configPath: Schema.optional(
-    Schema.String.check(
-      Schema.makeFilter((value: string) =>
-        nodePath.isAbsolute(value) ? true : 'secretScanner.configPath must be an absolute path',
-      ),
-    ),
-  ),
-  allowlists: Schema.optional(Schema.Array(SecretAllowlistEntrySchema)),
-}).check(
-  Schema.makeFilter((value) =>
-    value.configPath !== undefined && value.allowlists !== undefined
-      ? 'secretScanner.configPath and secretScanner.allowlists cannot be combined'
-      : true,
-  ),
-);
 
 const AbsolutePathSchema = Schema.String.check(
   Schema.isPattern(/^\/[^\0]+$/u),
@@ -131,7 +104,6 @@ const ConfigSchema = Schema.Struct({
   blockedCommands: Schema.optional(Schema.Array(BlockRuleSchema)),
   allowedCommands: Schema.optional(Schema.Array(BlockRuleSchema)),
   ruleActions: Schema.optional(RuleActionsSchema),
-  secretScanner: Schema.optional(SecretScannerConfigSchema),
   shell: Schema.optional(ShellConfigSchema),
   inlineImports: Schema.optional(InlineImportsConfigSchema),
   readProtect: Schema.optional(ReadProtectConfigSchema),
@@ -174,7 +146,6 @@ const getDefaultConfig = (): ResolvedConfig => ({
   blockedCommands: [],
   allowedCommands: [],
   ruleActions: {},
-  secretScanner: { executable: 'betterleaks', timeoutMs: 5000 },
   shell: { executionCarrierAliases: [] },
   inlineImports: { reviewedModules: [] },
   readProtect: { allowPaths: [] },
@@ -195,7 +166,6 @@ const mergeWithDefaults = (partial: Config): ResolvedConfig => {
     blockedCommands: partial.blockedCommands ?? defaults.blockedCommands,
     allowedCommands: partial.allowedCommands ?? defaults.allowedCommands,
     ruleActions: { ...defaults.ruleActions, ...partial.ruleActions },
-    secretScanner: partial.secretScanner ?? defaults.secretScanner,
     shell: {
       executionCarrierAliases:
         partial.shell?.executionCarrierAliases ?? defaults.shell.executionCarrierAliases,
@@ -259,8 +229,6 @@ export type ToolPolicy = typeof ToolPolicySchema.Type;
 
 export type LogConfig = typeof LogConfigSchema.Type;
 
-export type SecretScannerConfig = typeof SecretScannerConfigSchema.Type;
-
 export type InlineImportsConfig = typeof InlineImportsConfigSchema.Type;
 
 export type ReviewedModule = typeof ReviewedModuleSchema.Type;
@@ -279,7 +247,6 @@ export interface ResolvedConfig {
   readonly blockedCommands: readonly BlockRule[];
   readonly allowedCommands: readonly BlockRule[];
   readonly ruleActions: RuleActions;
-  readonly secretScanner: SecretScannerConfig;
   readonly shell: { readonly executionCarrierAliases: readonly ExecutionCarrierAlias[] };
   readonly inlineImports: { readonly reviewedModules: readonly ReviewedModule[] };
   readonly readProtect: { readonly allowPaths: readonly string[] };
@@ -288,10 +255,4 @@ export interface ResolvedConfig {
 
 export type { ConfigLoad };
 
-export {
-  CONFIG_PATH,
-  ConfigSchema,
-  SecretScannerConfigSchema,
-  getDefaultConfig,
-  mergeWithDefaults,
-};
+export { CONFIG_PATH, ConfigSchema, getDefaultConfig, mergeWithDefaults };

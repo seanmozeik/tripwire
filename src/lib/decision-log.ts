@@ -2,7 +2,7 @@
 // Best effort: one bounded synchronous append, every error swallowed. Only the
 // hook path writes it; `tripwire test` and the library `decide` never do.
 
-import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs';
+import { appendFileSync, mkdirSync, renameSync, rmdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
@@ -141,13 +141,56 @@ const defaultLogPath = (): string => {
 
 const resolveLogPath = (config: LogConfig | undefined): string => config?.path ?? defaultLogPath();
 
+const ROTATE_LOCK_STALE_MS = 10_000;
+
+const tryAcquireRotateLock = (lockDir: string): boolean => {
+  try {
+    mkdirSync(lockDir, { mode: 0o700 });
+
+    return true;
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) {
+      return false;
+    }
+  }
+
+  try {
+    if (Date.now() - statSync(lockDir).mtimeMs > ROTATE_LOCK_STALE_MS) {
+      rmdirSync(lockDir);
+      mkdirSync(lockDir, { mode: 0o700 });
+
+      return true;
+    }
+  } catch {
+    // Another process reclaimed or still owns the lock.
+  }
+
+  return false;
+};
+
+const releaseRotateLock = (lockDir: string): void => {
+  try {
+    rmdirSync(lockDir);
+  } catch {
+    // Best-effort cleanup.
+  }
+};
+
 const rotateIfLarge = (file: string): void => {
+  const lockDir = `${file}.rotate.lock`;
+
+  if (!tryAcquireRotateLock(lockDir)) {
+    return;
+  }
+
   try {
     if (statSync(file).size >= MAX_LOG_BYTES) {
       renameSync(file, `${file}.1`);
     }
   } catch {
     // Missing file or a rotation race: the append below still works.
+  } finally {
+    releaseRotateLock(lockDir);
   }
 };
 

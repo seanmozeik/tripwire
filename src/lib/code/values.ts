@@ -171,7 +171,7 @@ const initialBindings = (language: CodeLanguage): Map<string, Value> =>
       symbol(name),
     ]),
     ...(language === 'python'
-      ? []
+      ? ['Ellipsis', 'NotImplemented'].map((name): [string, Value] => [name, { kind: 'data' }])
       : ['undefined', 'NaN', 'Infinity'].map((name): [string, Value] => [name, { kind: 'data' }])),
   ]);
 

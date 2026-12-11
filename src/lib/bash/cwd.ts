@@ -2,7 +2,7 @@ import { lstatSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 import type { ShellInvocation, ShellWord } from './types';
-import type { Environment } from './values';
+import { bindInheritedLiteral, type Environment } from './values';
 import { skipHeadRenamingPrefix } from './wrappers';
 
 const resolveShellPath = (target: string, cwd: string | null): string | null => {
@@ -184,9 +184,10 @@ const changeDirectory = (invocation: ShellInvocation, environment: Environment):
 
   if (environment.cwd === null) {
     environment.directoryStack = [];
+    environment.bindings.delete('PWD');
+  } else {
+    bindInheritedLiteral(environment, 'PWD', environment.cwd);
   }
-
-  environment.bindings.delete('PWD');
 };
 
 export { changeDirectory, recordCreatedDirectories, resolveDirectory, resolveShellPath };

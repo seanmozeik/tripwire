@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -86,6 +86,41 @@ const hintKey = (rule: string, scope: HintScope): string => {
   return createHash('sha256').update(`${session}\u0000${rule}`).digest('hex').slice(0, 24);
 };
 
+const LOCK_STALE_MS = 5000;
+const LOCK_RETRY_ATTEMPTS = 20;
+
+const tryAcquireHintLock = (lockDir: string, now: number): boolean => {
+  for (let attempt = 0; attempt < LOCK_RETRY_ATTEMPTS; attempt += 1) {
+    try {
+      mkdirSync(lockDir, { mode: 0o700 });
+
+      return true;
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) {
+        return false;
+      }
+    }
+
+    try {
+      if (now - statSync(lockDir).mtimeMs > LOCK_STALE_MS) {
+        rmdirSync(lockDir);
+      }
+    } catch {
+      // Another process released or replaced the lock.
+    }
+  }
+
+  return false;
+};
+
+const releaseHintLock = (lockDir: string): void => {
+  try {
+    rmdirSync(lockDir);
+  } catch {
+    // Best-effort cleanup.
+  }
+};
+
 // True when the hint should be shown now. Records the emission. Fails open:
 // any read or write problem lets the hint through.
 const shouldEmitHint = (
@@ -93,6 +128,8 @@ const shouldEmitHint = (
   scope: HintScope,
   options: HintThrottleOptions = {},
 ): boolean => {
+  let lockDir: string | undefined;
+
   try {
     const now = (options.now ?? Date.now)();
     const ttlMs = options.ttlMs ?? HINT_TTL_MS;
@@ -100,6 +137,16 @@ const shouldEmitHint = (
     const dir = options.dir ?? tmpdir();
     const file = path.join(dir, stateFileName());
     const key = hintKey(rule, scope);
+
+    mkdirSync(dir, { recursive: true });
+
+    const candidateLock = `${file}.lock`;
+
+    if (!tryAcquireHintLock(candidateLock, now)) {
+      return true;
+    }
+
+    lockDir = candidateLock;
 
     const live = Object.entries(readState(file)).filter(([, at]) => now - at < ttlMs && at <= now);
 
@@ -111,10 +158,8 @@ const shouldEmitHint = (
     live.sort((a, b) => a[1] - b[1]);
 
     const kept = Object.fromEntries(live.slice(-maxEntries));
-
-    mkdirSync(dir, { recursive: true });
-
-    const temporary = `${file}.${process.pid}.tmp`;
+    const nonce = randomBytes(6).toString('hex');
+    const temporary = `${file}.${process.pid}.${nonce}.tmp`;
 
     writeFileSync(temporary, JSON.stringify(kept), { mode: 0o600 });
     renameSync(temporary, file);
@@ -127,6 +172,10 @@ const shouldEmitHint = (
     }
 
     throw cause;
+  } finally {
+    if (lockDir !== undefined) {
+      releaseHintLock(lockDir);
+    }
   }
 };
 

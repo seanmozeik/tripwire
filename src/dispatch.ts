@@ -9,13 +9,11 @@ import { Cause, Data, Effect, Exit, Option, Schema } from 'effect';
 import { analyzeBash, type BashAnalysisOptions } from './lib/bash';
 import {
   CONFIG_PATH,
-  getDefaultConfig,
   loadConfigResult,
   mergeWithDefaults,
   type Config,
   type LogConfig,
   type ResolvedConfig,
-  type SecretScannerConfig,
 } from './lib/config';
 import { cursorHost, normalizeHookInput, type HookHost } from './lib/cursor';
 import { type Decision, allow, deny, merge } from './lib/decision';
@@ -47,7 +45,6 @@ import { configCustom } from './rules/config-custom';
 import { codeDeny, embeddedCode, inspectCode, type CodePolicy } from './rules/embedded-code';
 import { lazyCode } from './rules/lazy-code';
 import { pathProtect } from './rules/path-protect';
-import { postSecretScrub } from './rules/post-secret-scrub';
 import { readProtect } from './rules/read-protect';
 import { bashReadProtect } from './rules/shell-read';
 import { toolPolicy } from './rules/tool-policy';
@@ -71,9 +68,16 @@ const readStdin = async (): Promise<string> => {
 const NATIVE_HOST: HookHost = { kind: 'native' };
 const RULE_TIMEOUT_MS = 250;
 const PRIVATE_HOOK_FLAG = '--tripwire-hook';
+const ANTIGRAVITY_HOOK_FLAG = '--antigravity';
 const HookEventBatchSchema = Schema.Array(HookEventSchema).check(Schema.isMinLength(1));
 
 const writeAllow = (host: HookHost = NATIVE_HOST): void => {
+  if (host.kind === 'antigravity') {
+    process.stdout.write(host.post ? '{}\n' : '{"decision":"allow"}\n');
+
+    return;
+  }
+
   if (host.kind === 'cursor' && !host.post) {
     process.stdout.write('{"continue":true,"permission":"allow"}\n');
 
@@ -112,6 +116,14 @@ interface WarnOutput {
 }
 
 const writeWarn = (event: ResolvedHookEvent, decision: Decision, host: HookHost): void => {
+  if (host.kind === 'antigravity') {
+    process.stdout.write(
+      `${JSON.stringify({ decision: 'allow', reason: cursorReason(decision) })}\n`,
+    );
+
+    return;
+  }
+
   if (host.kind === 'cursor') {
     process.stdout.write(
       `${JSON.stringify({
@@ -144,6 +156,17 @@ const writePreToolGate = (
   decision: Decision,
   host: HookHost = NATIVE_HOST,
 ): void => {
+  if (host.kind === 'antigravity') {
+    process.stdout.write(
+      `${JSON.stringify({
+        decision: decision.kind === 'deny' ? 'deny' : 'ask',
+        reason: cursorReason(decision),
+      })}\n`,
+    );
+
+    return;
+  }
+
   if (host.kind === 'cursor') {
     writeCursorPreGate(decision);
 
@@ -156,23 +179,6 @@ const writePreToolGate = (
       permissionDecision: decision.kind === 'deny' ? 'deny' : 'ask',
       permissionDecisionReason: `[tripwire:${decision.rule}] ${decision.message}`,
     },
-  };
-
-  process.stdout.write(`${JSON.stringify(out)}\n`);
-};
-
-const writePostToolBlock = (decision: Decision, host: HookHost): void => {
-  if (host.kind === 'cursor') {
-    // The tool already ran. Cursor has no post-event rollback channel.
-    writeAllow(host);
-
-    return;
-  }
-
-  const out = {
-    continue: true,
-    decision: 'block',
-    reason: `[tripwire:${decision.rule}] ${decision.message}`,
   };
 
   process.stdout.write(`${JSON.stringify(out)}\n`);
@@ -416,22 +422,7 @@ const collectPreToolUseRules = (
   return rules;
 };
 
-// Every tool result is scanned. The rule walks the response for string leaves,
-// so a tool with an unknown response shape cannot return a secret unseen.
-const collectPostToolUseRules = (
-  tool: string,
-  response: unknown,
-  secretScanner: SecretScannerConfig,
-): Rule[] => {
-  const scanTool = tool === 'PowerShell' ? 'Bash' : tool;
-
-  return [
-    {
-      name: 'post-secret-scrub',
-      fn: () => postSecretScrub({ toolName: scanTool, response, secretScanner }),
-    },
-  ];
-};
+const collectPostToolUseRules = (): Rule[] => [];
 
 // Repeating advisory hints show once per session. A deny or ask is never
 // throttled, and a state-file problem lets the hint through.
@@ -494,9 +485,7 @@ const decide = (input: HookEvent, config: Config = {}): Decision => {
   }
 
   if (event.hook_event_name === 'PostToolUse') {
-    return runRulesSync(
-      collectPostToolUseRules(tool, event.tool_response, mergedConfig.secretScanner),
-    );
+    return runRulesSync(collectPostToolUseRules());
   }
 
   return allow('no-rules');
@@ -553,7 +542,13 @@ const cursorEventNameFromArgs = (): string | undefined => {
 
 const isPrivateHookInvocation = (): boolean => process.argv.includes(PRIVATE_HOOK_FLAG);
 
+const isAntigravityInvocation = (): boolean => process.argv.includes(ANTIGRAVITY_HOOK_FLAG);
+
 const cursorHostFromArgs = (): HookHost => {
+  if (isAntigravityInvocation()) {
+    return { kind: 'antigravity', post: false };
+  }
+
   const eventName = cursorEventNameFromArgs();
 
   return eventName === undefined ? NATIVE_HOST : cursorHost(eventName);
@@ -568,6 +563,19 @@ const writeHookFailure = (stage: string, batch = false): void => {
       deny(
         'tripwire-batch-error',
         `Tripwire batch input could not be processed (${stage}). Failing closed.`,
+      ),
+      host,
+    );
+
+    return;
+  }
+
+  if (host.kind === 'antigravity') {
+    writePreToolGate(
+      'PreToolUse',
+      deny(
+        'antigravity-hook-error',
+        `Antigravity hook input could not be processed (${stage}). Failing closed.`,
       ),
       host,
     );
@@ -590,6 +598,10 @@ const writeHookFailure = (stage: string, batch = false): void => {
 };
 
 const hookHostKey = (event: ResolvedHookEvent, host: HookHost): string => {
+  if (host.kind === 'antigravity') {
+    return 'antigravity';
+  }
+
   if (host.kind === 'cursor') {
     return `cursor:${host.eventName}`;
   }
@@ -637,7 +649,11 @@ const prepareHookInput = (input: unknown): Effect.Effect<PreparedHookInput> =>
       events = decodeExit.value.map(resolveHookEvent);
       host = cursorHostFromArgs();
     } else {
-      const normalized = normalizeHookInput(input, cursorEventNameFromArgs());
+      const normalized = normalizeHookInput(
+        input,
+        cursorEventNameFromArgs(),
+        isAntigravityInvocation(),
+      );
 
       const decodeExit = yield* Effect.exit(
         Schema.decodeUnknownEffect(HookEventSchema)(normalized.event),
@@ -683,6 +699,10 @@ const prepareHookInput = (input: unknown): Effect.Effect<PreparedHookInput> =>
   });
 
 const hostLabel = (event: ResolvedHookEvent, host: HookHost): string => {
+  if (host.kind === 'antigravity') {
+    return 'antigravity';
+  }
+
   if (host.kind === 'cursor') {
     return 'cursor';
   }
@@ -770,38 +790,6 @@ const program = Effect.gen(function* tripwireProgram() {
   }
 
   if (phase === 'PostToolUse') {
-    const secretScanner = configLoad.ok
-      ? configLoad.config.secretScanner
-      : getDefaultConfig().secretScanner;
-
-    const decisions: Decision[] = [];
-
-    for (const event of events) {
-      const tool = normalizeToolName(event.tool_name ?? '');
-      decisions.push(
-        yield* runRules(
-          collectPostToolUseRules(tool, event.tool_response, secretScanner),
-          RULE_TIMEOUT_MS,
-        ),
-      );
-    }
-
-    const decision = mergedDecisions(decisions);
-
-    logDecision(configLoad.ok ? configLoad.config.log : undefined, decision, firstEvent, host);
-
-    if (decision.kind === 'deny') {
-      writePostToolBlock(decision, host);
-
-      return;
-    }
-
-    if (decision.kind === 'warn') {
-      writeWarn(firstEvent, decision, host);
-
-      return;
-    }
-
     writeAllow(host);
 
     return;

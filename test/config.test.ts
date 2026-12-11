@@ -40,9 +40,6 @@ bunTest.describe('loadConfigResult', () => {
       bunTest.expect(result.config.blockedCommands).toEqual([]);
       bunTest.expect(result.config.ruleActions).toEqual({});
       bunTest.expect(result.config.shell.executionCarrierAliases).toEqual([]);
-      bunTest
-        .expect(result.config.secretScanner)
-        .toEqual({ executable: 'betterleaks', timeoutMs: 5000 });
     }
   });
 
@@ -89,22 +86,6 @@ bunTest.describe('loadConfigResult', () => {
         .expect(result.config.git)
         .toEqual({ protectedBranches: [], enforceConventionalCommits: true });
       bunTest.expect(result.config.toolPolicies[0]?.rule).toBe('prefer-example');
-    }
-  });
-
-  bunTest.test('loads typed secret scanner configuration', async () => {
-    await writeFile(
-      configPath,
-      JSON.stringify({ secretScanner: { executable: '/custom/bin/betterleaks', timeoutMs: 1250 } }),
-    );
-
-    const result = await Effect.runPromise(loadConfigResult(configPath));
-    bunTest.expect(result.ok).toBe(true);
-
-    if (result.ok) {
-      bunTest
-        .expect(result.config.secretScanner)
-        .toEqual({ executable: '/custom/bin/betterleaks', timeoutMs: 1250 });
     }
   });
 
@@ -191,36 +172,6 @@ bunTest.describe('loadConfigResult', () => {
 
     const result = await Effect.runPromise(loadConfigResult(configPath));
     bunTest.expect(result.ok).toBe(false);
-  });
-
-  bunTest.test('rejects non-positive scanner timeout', async () => {
-    await writeFile(
-      configPath,
-      JSON.stringify({ secretScanner: { executable: 'betterleaks', timeoutMs: 0 } }),
-    );
-
-    const result = await Effect.runPromise(loadConfigResult(configPath));
-    bunTest.expect(result.ok).toBe(false);
-
-    if (!result.ok) {
-      bunTest.expect(result.error).toContain('timeoutMs');
-    }
-  });
-
-  bunTest.test('rejects unknown scanner fields', async () => {
-    await writeFile(
-      configPath,
-      JSON.stringify({
-        secretScanner: { executable: 'betterleaks', timeoutMs: 5000, extra: true },
-      }),
-    );
-
-    const result = await Effect.runPromise(loadConfigResult(configPath));
-    bunTest.expect(result.ok).toBe(false);
-
-    if (!result.ok) {
-      bunTest.expect(result.error).toContain('extra');
-    }
   });
 
   bunTest.test('applies a tool policy through the file loader and dispatcher', async () => {
@@ -373,9 +324,7 @@ bunTest.describe('dispatcher on broken config', () => {
         tool_response: { stdout: fixture },
       });
 
-      bunTest.expect(post['decision']).toBe('block');
-      bunTest.expect(post['reason']).toContain('secret-scanner-failed');
-      bunTest.expect(post['reason']).not.toContain(fixture);
+      bunTest.expect(post['continue']).toBe(true);
 
       const nextPre = run({
         hook_event_name: 'PreToolUse',

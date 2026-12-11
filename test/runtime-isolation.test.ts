@@ -87,32 +87,14 @@ bunTest.describe('PowerShell handling', () => {
     bunTest.expect(decision.message).toContain('Use the Bash tool');
   });
 
-  bunTest.test('post-tool calls fail closed when the scanner is missing', async () => {
-    const dir = await mkdtemp(path.join(tmpdir(), 'tripwire-missing-scanner-'));
-    const fixture = 'SYNTHETIC_POWERSHELL_OUTPUT';
+  bunTest.test('post-tool calls allow without secret scanning', () => {
+    const decision = decide({
+      cwd: '/tripwire-policy-fixture',
+      hook_event_name: 'PostToolUse',
+      tool_name: 'powershell',
+      tool_response: { stdout: 'SYNTHETIC_POWERSHELL_OUTPUT' },
+    });
 
-    try {
-      const decision = decide(
-        {
-          cwd: '/tripwire-policy-fixture',
-          hook_event_name: 'PostToolUse',
-          tool_name: 'powershell',
-          tool_response: { stdout: fixture },
-        },
-        {
-          secretScanner: {
-            executable: path.join(dir, 'betterleaks-not-installed'),
-            timeoutMs: 250,
-          },
-        },
-      );
-
-      bunTest.expect(decision.kind).toBe('deny');
-      bunTest.expect(decision.rule).toBe('secret-scanner-failed');
-      bunTest.expect(decision.message).toContain('missing-executable');
-      bunTest.expect(decision.message).not.toContain(fixture);
-    } finally {
-      await rm(dir, { force: true, recursive: true });
-    }
+    bunTest.expect(decision.kind).toBe('allow');
   });
 });

@@ -4,6 +4,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   readlink,
   rm,
@@ -14,7 +15,12 @@ import {
 import { tmpdir } from 'node:os';
 import pathModule from 'node:path';
 
-import { installClaude, installCodex, replaceTextAtomically } from '../src/lib/install';
+import {
+  installAntigravity,
+  installClaude,
+  installCodex,
+  replaceTextAtomically,
+} from '../src/lib/install';
 import { parseJsonRecord, recordArrayField, recordField } from './support/json';
 
 let homeDirectory = '';
@@ -53,7 +59,6 @@ bunTest.describe('atomic settings replacement', () => {
     'keeps the live target and cleans the pending file when publication fails',
     async () => {
       const targetPath = pathModule.join(homeDirectory, 'settings.json');
-      const pendingPath = `${targetPath}.${process.pid}.next`;
       await writeFile(targetPath, 'original\n');
 
       let failure: unknown;
@@ -76,7 +81,8 @@ bunTest.describe('atomic settings replacement', () => {
 
       bunTest.expect(failure.message).toBe('forced pre-rename failure');
       bunTest.expect(await readFile(targetPath, 'utf8')).toBe('original\n');
-      bunTest.expect(await Bun.file(pendingPath).exists()).toBe(false);
+      const remaining = await readdir(homeDirectory);
+      bunTest.expect(remaining.some((name) => name.endsWith('.next'))).toBe(false);
     },
   );
 
@@ -116,6 +122,22 @@ bunTest.describe('atomic settings replacement', () => {
     bunTest.expect(managedStatus.mode & 0o7777).toBe(0o640);
     bunTest.expect(await Bun.file(`${managedPath}.${process.pid}.next`).exists()).toBe(false);
   });
+
+  bunTest.test('handles concurrent same-process calls without temp-file collision', async () => {
+    const targetPath = pathModule.join(homeDirectory, 'settings.json');
+    await writeFile(targetPath, 'original\n');
+
+    await Promise.all([
+      replaceTextAtomically(targetPath, 'version-a\n'),
+      replaceTextAtomically(targetPath, 'version-b\n'),
+      replaceTextAtomically(targetPath, 'version-c\n'),
+    ]);
+
+    const finalText = await readFile(targetPath, 'utf8');
+    bunTest.expect(['version-a\n', 'version-b\n', 'version-c\n']).toContain(finalText);
+    const remaining = await readdir(homeDirectory);
+    bunTest.expect(remaining.some((name) => name.endsWith('.next'))).toBe(false);
+  });
 });
 
 bunTest.describe('Claude installation', () => {
@@ -151,7 +173,7 @@ bunTest.describe('Claude installation', () => {
       bunTest.expect(preGroups[0]?.['label']).toBe('keep-group');
       bunTest.expect(hooksIn(preGroups[0] ?? {})[0]?.['label']).toBe('keep-hook');
       bunTest.expect(hookCommands(preGroups)).toContain(nativeCommand);
-      bunTest.expect(hookCommands(postGroups)).toContain(nativeCommand);
+      bunTest.expect(hookCommands(postGroups)).not.toContain(nativeCommand);
 
       const second = await installClaude({ homeDirectory, hookCommand: nativeCommand });
       bunTest.expect(second.message).toStartWith('Already configured:');
@@ -210,7 +232,7 @@ bunTest.describe('Codex installation', () => {
     bunTest.expect(preGroups[0]?.['sentinel']).toBe('keep-group');
     bunTest.expect(hooksIn(preGroups[0] ?? {})[0]?.['sentinel']).toBe('keep-hook');
     bunTest.expect(hookCommands(preGroups)).toContain(nativeCommand);
-    bunTest.expect(hookCommands(postGroups)).toContain(nativeCommand);
+    bunTest.expect(hookCommands(postGroups)).not.toContain(nativeCommand);
     bunTest
       .expect(await readFile(tomlPath, 'utf8'))
       .toBe(originalToml.replace('false #', 'true #'));
@@ -237,5 +259,35 @@ bunTest.describe('Codex installation', () => {
     bunTest.expect(third.message).toStartWith('Already configured:');
     bunTest.expect(await readFile(hooksPath, 'utf8')).toBe(publishedHooks);
     bunTest.expect(await readFile(tomlPath, 'utf8')).toBe(repairedToml);
+  });
+});
+
+bunTest.describe('Antigravity installation', () => {
+  bunTest.test('creates hooks.json, preserves sibling hooks, and is byte-idempotent', async () => {
+    const nativeCommand = '/opt/tripwire/bin/tripwire --tripwire-hook';
+    const configPath = pathModule.join(homeDirectory, '.gemini', 'config', 'hooks.json');
+
+    const first = await installAntigravity({ homeDirectory, hookCommand: nativeCommand });
+    bunTest.expect(first.success).toBe(true);
+    bunTest.expect(first.message).toStartWith('Created ');
+    const firstRaw = await readFile(configPath, 'utf8');
+    const firstParsed = parseJsonRecord(firstRaw);
+    const tripwireEntry = recordField(firstParsed, 'tripwire');
+    const preGroups = recordArrayField(tripwireEntry ?? {}, 'PreToolUse');
+    bunTest.expect(preGroups[0]?.['matcher']).toBe('*');
+    bunTest.expect(hookCommands(preGroups)).toEqual([`${nativeCommand} --antigravity`]);
+
+    const second = await installAntigravity({ homeDirectory, hookCommand: nativeCommand });
+    bunTest.expect(second.success).toBe(true);
+    bunTest.expect(second.message).toStartWith('Already configured:');
+    bunTest.expect(await readFile(configPath, 'utf8')).toBe(firstRaw);
+
+    await writeFile(configPath, `${JSON.stringify({ otherHook: { PreToolUse: [] } }, null, 2)}\n`);
+    const third = await installAntigravity({ homeDirectory, hookCommand: nativeCommand });
+    bunTest.expect(third.success).toBe(true);
+    bunTest.expect(third.message).toStartWith('Updated ');
+    const merged = parseJsonRecord(await readFile(configPath, 'utf8'));
+    bunTest.expect(merged['otherHook']).toEqual({ PreToolUse: [] });
+    bunTest.expect(recordField(merged, 'tripwire')).toBeDefined();
   });
 });

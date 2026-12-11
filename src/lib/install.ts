@@ -1,5 +1,6 @@
 // Agent installation module for Tripwire hooks and the native Pi extension.
 
+import { randomBytes } from 'node:crypto';
 import {
   lstat,
   mkdir,
@@ -102,7 +103,8 @@ export const replaceTextAtomically = async (
     publicationPath = await realpath(targetPath);
   }
 
-  const pendingPath = `${publicationPath}.${process.pid}.next`;
+  const nonce = randomBytes(6).toString('hex');
+  const pendingPath = `${publicationPath}.${process.pid}.${nonce}.next`;
   let handle: FileHandle | undefined;
   let mode = 0o600;
 
@@ -257,14 +259,9 @@ const installExtensionLink = async (
   }
 };
 
-const CURSOR_HOOK_EVENTS = [
-  'preToolUse',
-  'postToolUse',
-  'beforeShellExecution',
-  'afterShellExecution',
-  'beforeReadFile',
-  'afterFileEdit',
-] as const;
+const CURSOR_HOOK_EVENTS = ['preToolUse', 'beforeShellExecution', 'beforeReadFile'] as const;
+
+const CURSOR_LEGACY_POST_EVENTS = ['postToolUse', 'afterShellExecution', 'afterFileEdit'] as const;
 
 const CURSOR_FAIL_CLOSED_EVENTS = new Set(['preToolUse', 'beforeShellExecution', 'beforeReadFile']);
 
@@ -274,7 +271,36 @@ const isTripwireCommand = (command: string): boolean =>
   command.includes('/tripwire-darwin-arm64/') ||
   command.includes('/tripwire-hook') ||
   command.includes('/tripwire.js') ||
-  command.includes('/dist/tripwire');
+  command.includes('/dist/tripwire') ||
+  command.includes('/bin/tripwire --tripwire-hook');
+
+const removeTripwireGroups = (
+  groups: HookGroup[] | undefined,
+): [HookGroup[] | undefined, boolean] => {
+  if (groups === undefined) {
+    return [undefined, false];
+  }
+
+  let removed = false;
+
+  const cleaned = groups
+    .map((group) => {
+      const filtered = group.hooks.filter((hook) => {
+        const drop = isTripwireCommand(hook.command);
+
+        if (drop) {
+          removed = true;
+        }
+
+        return !drop;
+      });
+
+      return { ...group, hooks: filtered };
+    })
+    .filter((group) => group.hooks.length > 0);
+
+  return [cleaned.length > 0 ? cleaned : undefined, removed];
+};
 
 const addCursorHook = (
   hooks: CursorHook[] | undefined,
@@ -375,12 +401,17 @@ export const installClaude = async (
 
     config.hooks ??= {};
     const [preToolUse, preSkipped] = addHookIfMissing(config.hooks.PreToolUse, hookCommand);
-    const [postToolUse, postSkipped] = addHookIfMissing(config.hooks.PostToolUse, hookCommand);
+    const [postToolUse, postRemoved] = removeTripwireGroups(config.hooks.PostToolUse);
 
     config.hooks.PreToolUse = preToolUse;
-    config.hooks.PostToolUse = postToolUse;
 
-    if (preSkipped && postSkipped) {
+    if (postToolUse === undefined) {
+      delete config.hooks.PostToolUse;
+    } else {
+      config.hooks.PostToolUse = postToolUse;
+    }
+
+    if (preSkipped && !postRemoved) {
       return { success: true, message: `Already configured: ${configPath}` };
     }
 
@@ -598,7 +629,7 @@ export const installCodex = async (
     const config = parseAgentHooksConfig(hooksRaw, 'Codex');
     config.hooks ??= {};
     const [preToolUse] = addHookIfMissing(config.hooks.PreToolUse, hookCommand);
-    const [postToolUse] = addHookIfMissing(config.hooks.PostToolUse, hookCommand);
+    const [postToolUse] = removeTripwireGroups(config.hooks.PostToolUse);
 
     const addTimeout = (hooks: HookGroup[]): HookGroup[] =>
       hooks.map((group) => ({
@@ -611,7 +642,13 @@ export const installCodex = async (
       }));
 
     config.hooks.PreToolUse = addTimeout(preToolUse);
-    config.hooks.PostToolUse = addTimeout(postToolUse);
+
+    if (postToolUse === undefined) {
+      delete config.hooks.PostToolUse;
+    } else {
+      config.hooks.PostToolUse = postToolUse;
+    }
+
     const nextHooksRaw = `${JSON.stringify(config, null, 2)}\n`;
     const nextTomlRaw = enableCodexHooks(tomlRaw);
     const hooksUpdated = nextHooksRaw !== hooksRaw;
@@ -651,6 +688,32 @@ export const installCodex = async (
   }
 };
 
+const stripLegacyCursorPostHooks = (
+  hooks: Record<string, CursorHook[]>,
+): [Record<string, CursorHook[]>, boolean] => {
+  const legacyEvents = new Set<string>(CURSOR_LEGACY_POST_EVENTS);
+  let changed = false;
+  const entries: [string, CursorHook[]][] = [];
+
+  for (const [eventName, eventHooks] of Object.entries(hooks)) {
+    if (legacyEvents.has(eventName)) {
+      const cleaned = eventHooks.filter((hook) => !isTripwireCommand(hook.command));
+
+      if (cleaned.length !== eventHooks.length) {
+        changed = true;
+      }
+
+      if (cleaned.length > 0) {
+        entries.push([eventName, cleaned]);
+      }
+    } else {
+      entries.push([eventName, eventHooks]);
+    }
+  }
+
+  return [Object.fromEntries(entries), changed];
+};
+
 export const installCursor = async (
   options: InstallOptions = {},
 ): Promise<{ success: boolean; message: string }> => {
@@ -672,6 +735,10 @@ export const installCursor = async (
       updated ||= changed;
     }
 
+    const [cleanedHooks, postRemoved] = stripLegacyCursorPostHooks(config.hooks);
+    config.hooks = cleanedHooks;
+    updated ||= postRemoved;
+
     if (!updated) {
       return { success: true, message: `Already configured: ${configPath}` };
     }
@@ -690,6 +757,61 @@ export const installCursor = async (
   }
 };
 
+export const installAntigravity = async (
+  options: InstallOptions = {},
+): Promise<{ success: boolean; message: string }> => {
+  const homeDirectory = options.homeDirectory ?? homedir();
+  const hookCommand = options.hookCommand ?? TRIPWIRE_HOOK;
+  const configDirectory = `${homeDirectory}/.gemini/config`;
+  const configPath = `${configDirectory}/hooks.json`;
+  const desiredCommand = `${hookCommand} --antigravity`;
+
+  try {
+    let raw: string | undefined;
+
+    try {
+      raw = await readFile(configPath, 'utf8');
+    } catch (error) {
+      if (!isErrno(error, 'ENOENT')) {
+        throw error;
+      }
+    }
+
+    let config: Record<string, unknown> = {};
+
+    if (raw !== undefined) {
+      const parsed: unknown = JSON.parse(raw);
+
+      if (!isJsonRecord(parsed)) {
+        throw new Error('Antigravity hooks.json must contain a JSON object');
+      }
+
+      config = { ...parsed };
+    }
+
+    config['tripwire'] = {
+      PreToolUse: [
+        { matcher: '*', hooks: [{ type: 'command', command: desiredCommand, timeout: 10 }] },
+      ],
+    };
+
+    const nextRaw = `${JSON.stringify(config, null, 2)}\n`;
+
+    if (raw === nextRaw) {
+      return { success: true, message: `Already configured: ${configPath}` };
+    }
+
+    await mkdir(configDirectory, { recursive: true });
+    await replaceTextAtomically(configPath, nextRaw);
+
+    return { success: true, message: `${raw === undefined ? 'Created' : 'Updated'} ${configPath}` };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+
+    return { success: false, message: `Failed to update Antigravity hooks.json: ${message}` };
+  }
+};
+
 export const installAll = async (
   options: InstallOptions = {},
 ): Promise<{ target: string; success: boolean; message: string }[]> => {
@@ -697,6 +819,7 @@ export const installAll = async (
     { target: 'claude', ...(await installClaude(options)) },
     { target: 'codex', ...(await installCodex(options)) },
     { target: 'cursor', ...(await installCursor(options)) },
+    { target: 'antigravity', ...(await installAntigravity(options)) },
     { target: 'pi', ...(await installPi(options)) },
     { target: 'oh-my-pi', ...(await installOhMyPi(options)) },
   ];

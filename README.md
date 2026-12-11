@@ -2,7 +2,7 @@
 
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![runtime: Bun 1.4](https://img.shields.io/badge/runtime-Bun%201.4-f9f1e1.svg)](https://bun.sh)
 
-Tripwire is a configurable hook dispatcher for coding agents. It checks shell and file tool calls before execution. It also scans selected tool output for secrets after execution.
+Tripwire is a configurable hook dispatcher for coding agents. It checks shell and file tool calls before execution.
 
 ```text
 $ tripwire test 'git status'
@@ -30,62 +30,15 @@ Run `tripwire install <host>` after installation. On Apple Silicon, the installe
 
 Library imports always use `dist/index.js` and `dist/index.d.ts`. They do not load or execute the platform binary.
 
-## Secret scanner requirement
-
-Post-tool scanning requires Betterleaks 1.5.0 or later. Install `betterleaks` on `PATH` before you enable a post-tool hook. The default command is `betterleaks`. You can set another executable path in personal config.
-
-Tripwire runs this command without a shell. Tool output goes on stdin:
-
-```text
-betterleaks stdin --report-format json --report-path - --config <generated config>
-```
-
-Scanner failures are closed failures. If the executable is missing, times out, exits with an error, or returns malformed JSON, Tripwire sends a post-tool denial to hosts that support one. The error does not include scanned text, secret values, or raw scanner stderr. A timeout message names `secretScanner.timeoutMs`; raise it in personal config (the default is 5000).
-
-Tripwire scans the string content of every tool result: Bash and PowerShell output, Read content, and every other string field of a result (Grep, Glob, Task, MCP text blocks, WebSearch, WebFetch, notebook cells). A string of 16 characters or fewer is skipped. It also scans extra copies of the text when they differ: one with each `Authorization` header after the first on its own line (Betterleaks reports only the first header per curl command), and one with percent-encoding undone. Output larger than 4 MiB is scanned in part: the first 3 MiB and the last 1 MiB. A secret found there is redacted everywhere in the output. The middle is not scanned, and a clean result carries a `secret-scanner-skipped` warning that names the gap. Output larger than 32 MiB is not scanned and gives the same warning. Narrow the output when it may hold credentials.
-
-### Built-in allowlist
-
-Tripwire writes a Betterleaks config once per process into a private temporary directory (mode 0600, atomic rename) and passes it with `--config`. It keeps the full default Betterleaks rule set (`[extend] useDefault = true`) and adds allowlists for shapes that cannot hold a usable credential:
-
-- `generic-password`: a type name after the label (`password: String?`), a password identifier passed as a call argument, and the placeholders `local`, `password`, `changeme`, `pass`, `example`, `test`, and `postgres`. An identifier is `password` itself, or a known prefix plus a password word (`user`, `db`, `new`, `old`, `confirm`, `current`, and a few more) in camelCase or snake_case, with an optional known suffix such as `Confirm` or `_hash`. It holds letters and underscores only. A digit, an unknown prefix, or any other word after the password word is reported.
-- `generic-api-key`: Figma file keys in `figma.com` URLs, and in `fileKey`, `file_key`, or `FILE_KEY` fields on a line that also names `figma`; 24, 32, 40, and 64 character hex hashes under the keys `sha1`, `sha256`, `sha512`, `hash`, `digest`, `etag`, `checksum`, or `<content|file|blob|...>Hash`, and under `cacheKey`, `cache_key`, `CACHE_KEY`, `slotKey`, `slot_key`, or `SLOT_KEY` (hex only; `CacheKey` is not one of them); hash values keyed by a 12 to 14 digit `.sql` migration file name whose slug has no `key`, `secret`, `token`, `password`, or `credential`; `prompt_cache_key` values that are hex, a UUID, or a lower-case id that does not start like a credential (`sk-`, `ghp_`, `xox`, and so on); and UUIDs under `appAccountToken` or an owner-scoped id field such as `user_id`. The key must be the first thing in its segment. A bare word before it (`SECRET hash:`, `api cacheKey:`) cancels the allowance, as does any extra word in the key, such as `HASH_SECRET` or `api_cache_key`.
-- `generic-credential-uri`: the passwords `pass`, `password`, `user`, `localpw`, `changeme`, `example`, `test`, `postgres`, and `local`, on any host. A real password is reported on every host, including `localhost` (an SSH tunnel can reach production).
-- `jwt`: the two published Supabase local-demo keys, matched in full (header, payload, and signature). A token that keeps the issuer `supabase-demo` but has another signature or claim is reported.
-- `curl-auth-header`: the exact placeholders `YOUR_TOKEN_HERE`, `YOUR_API_KEY_HERE`, `<token>`, `${TOKEN}`, and `$TOKEN`.
-
-A hash or key entry applies only when the whole line holds that one pair and no other token of ten characters or more. A real secret on the same line, as in minified JSON, is still reported. The allowed hash on that line is reported with it, because Betterleaks cannot allow one finding and keep another on the same line. Provider keys, AWS key pairs, npm `_authToken` values, GitHub tokens, private keys, and connection URIs with a real password are not allowlisted.
-
-Two optional keys in `secretScanner` change this config:
-
-- `allowlists`: extra entries added after the built-in ones. Each entry has `description`, `rules` (Betterleaks rule IDs), `regexes` (RE2 patterns), and an optional `target` of `secret` (default), `match`, or `line`.
-- `configPath`: an absolute path to your own Betterleaks config. It replaces the generated config, so the built-in allowlist does not apply. It cannot combine with `allowlists`. Run `betterleaks config check -c <path>` first.
-
-```json
-{
-  "secretScanner": {
-    "executable": "betterleaks",
-    "timeoutMs": 8000,
-    "allowlists": [
-      {
-        "description": "Build ids in release logs",
-        "rules": ["generic-api-key"],
-        "target": "line",
-        "regexes": ["^build_id=[0-9a-f]{32}$"]
-      }
-    ]
-  }
-}
-```
-
 ## Install agent hooks
 
-Run one installer after the package and Betterleaks are available:
+Run one installer after the package is available:
 
 ```bash
 tripwire install claude
 tripwire install codex
 tripwire install cursor
+tripwire install antigravity
 tripwire install pi
 tripwire install oh-my-pi
 tripwire install all
@@ -98,6 +51,7 @@ The installers update these paths:
 | Claude Code  | `~/.claude/settings.json`                                         |
 | Codex        | `~/.codex/hooks.json`, `~/.codex/config.toml`                     |
 | Cursor Agent | `~/.cursor/hooks.json`                                            |
+| Antigravity  | `~/.gemini/config/hooks.json`                                     |
 | Pi           | `~/.pi/agent/settings.json`, `~/.pi/agent/extensions/tripwire.js` |
 | Oh My Pi     | `~/.omp/agent/extensions/tripwire.js`                             |
 

@@ -1019,7 +1019,7 @@ class CodeAnalyzer {
       },
     ],
     [
-      ['Boolean', 'BooleanLiteral', 'None', 'null', 'Null'],
+      ['Boolean', 'BooleanLiteral', 'None', 'null', 'Null', 'Ellipsis'],
       () => {
         return data;
       },
@@ -1040,7 +1040,7 @@ class CodeAnalyzer {
       },
     ],
     [
-      ['UnaryExpression'],
+      ['UnaryExpression', 'PostfixExpression'],
       (node) => {
         const parts = children(node).filter((part) => !IGNORE.has(part.name));
 

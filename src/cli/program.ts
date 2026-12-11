@@ -20,6 +20,7 @@ import pkg from '../../package.json' with { type: 'json' };
 import { currentEnvironment } from '../lib/environment';
 import {
   installAll,
+  installAntigravity,
   installClaude,
   installCodex,
   installCursor,
@@ -209,9 +210,15 @@ const testCommand = Command.make(
 
 const runInstall = (target: string): Effect.Effect<void> =>
   Effect.gen(function* runInstallEffect() {
-    if (!['claude', 'codex', 'cursor', 'pi', 'oh-my-pi', 'omp', 'all'].includes(target)) {
+    if (
+      !['claude', 'codex', 'cursor', 'antigravity', 'agy', 'pi', 'oh-my-pi', 'omp', 'all'].includes(
+        target,
+      )
+    ) {
       process.stderr.write(`error: unknown target "${target}"\n`);
-      process.stderr.write('Valid targets: claude, codex, cursor, pi, oh-my-pi, all\n');
+      process.stderr.write(
+        'Valid targets: claude, codex, cursor, antigravity, pi, oh-my-pi, all\n',
+      );
       process.exit(1);
     }
 
@@ -254,6 +261,13 @@ const runInstall = (target: string): Effect.Effect<void> =>
         break;
       }
 
+      case 'antigravity':
+      case 'agy': {
+        const result = yield* Effect.promise(() => installAntigravity(installOptions));
+        results = [{ target: 'antigravity', result }];
+        break;
+      }
+
       case 'all': {
         const installResults = yield* Effect.promise(() => installAll(installOptions));
         results = installResults.map((r) => ({ target: r.target, result: r }));
@@ -287,7 +301,9 @@ const installCommand = Command.make(
   'install',
   {
     target: Argument.String('target').pipe(
-      Argument.withDescription('Target agent (claude, codex, cursor, pi, oh-my-pi, or all)'),
+      Argument.withDescription(
+        'Target agent (claude, codex, cursor, antigravity, pi, oh-my-pi, or all)',
+      ),
     ),
   },
   ({ target }) => runInstall(target),
