@@ -191,8 +191,116 @@ const gitReadOnly = (options: readonly string[]): boolean =>
     return !abbreviatesDangerous(token.split('=')[0] ?? '');
   });
 
+// A positive grammar for line selection. Do not infer that every sed
+// invocation which passed the independent shell policy is side-effect free.
+const printRanges = (script: string): boolean =>
+  script
+    .split(/[;\n]/u)
+    .every((part) => /^(?:(?:\d+|\$)(?:,(?:\d+|\$))?)?[pPq=]$/u.test(part.trim()));
+
+const sedReads = (args: readonly string[]): boolean => {
+  let index = 0;
+
+  while (/^(?:-[nEr]+|--quiet|--silent)$/u.test(args[index] ?? '')) {
+    index += 1;
+  }
+
+  if (args[index] === '-e') {
+    while (args[index] === '-e') {
+      if (!printRanges(args[index + 1] ?? '')) {
+        return false;
+      }
+
+      index += 2;
+    }
+  } else {
+    if (!printRanges(args[index] ?? '')) {
+      return false;
+    }
+
+    index += 1;
+  }
+
+  // GNU option permutation can move a script or an in-place flag past a file.
+  return args.slice(index).every((arg) => !arg.startsWith('-') || arg === '-');
+};
+
+const METADATA = new Set([
+  'stat',
+  'realpath',
+  'readlink',
+  'dirname',
+  'basename',
+  'uname',
+  'id',
+  'whoami',
+]);
+
+const CHECKED_OPTIONS = new Set(['rg', 'fd', 'git', 'sed', 'command', 'sort', 'df', 'du', 'date']);
+
+const printOptions = (options: readonly string[], flags: RegExp): boolean =>
+  options.every(
+    (word) => !word.startsWith('-') || word === '-' || word === '--' || flags.test(word),
+  );
+
+const summaryRead = (name: string, args: readonly string[]): boolean => {
+  switch (name) {
+    case 'sed': {
+      return sedReads(args);
+    }
+
+    case 'command': {
+      return (
+        (args[0] === '-v' || args[0] === '-V') &&
+        args.length > 1 &&
+        args.slice(1).every((word) => !word.startsWith('-'))
+      );
+    }
+
+    case 'sort': {
+      return printOptions(args, /^-[bcdfghimMnrsuV]+$/u);
+    }
+
+    case 'df':
+    case 'du': {
+      return printOptions(args, /^-[ahklsmPTHx]+$/u);
+    }
+
+    case 'date': {
+      const offset = args[0] === '-u' ? 1 : 0;
+
+      return (
+        args.length === offset ||
+        (args.length === offset + 1 && args[offset]?.startsWith('+') === true)
+      );
+    }
+
+    default: {
+      return METADATA.has(name);
+    }
+  }
+};
+
+// A glob or brace expansion under a fixed directory cannot produce an
+// option, even when a matching entry starts with a dash. Exclude shell
+// substitutions, whitespace, escaping and zsh glob qualifiers.
+const directoryPattern =
+  /^(?:\/|(?:\.{1,2}|[\w][\w.-]*)\/)(?:[\w.@/*?+-]|\{[\w./-]+(?:,[\w./-]+)+\})+$/u;
+
 const strictReadOnly = (command: ShellInvocation, name: string): boolean => {
-  if (command.words.some((word) => word.kind !== 'literal')) {
+  if (!CHECKED_OPTIONS.has(name) && !METADATA.has(name)) {
+    return false;
+  }
+
+  const search = name === 'rg' || name === 'fd';
+
+  if (
+    command.words.some(
+      (word, index) =>
+        word.kind !== 'literal' &&
+        !(index > 0 && search && word.kind === 'dynamic' && directoryPattern.test(word.source)),
+    )
+  ) {
     return false;
   }
 
@@ -207,8 +315,12 @@ const strictReadOnly = (command: ShellInvocation, name: string): boolean => {
       return flagsAreSafe(options, FD_LONG, FD_UNSAFE_SHORT);
     }
 
-    default: {
+    case 'git': {
       return gitReadOnly(options);
+    }
+
+    default: {
+      return summaryRead(name, options);
     }
   }
 };

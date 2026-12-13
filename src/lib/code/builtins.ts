@@ -1,20 +1,18 @@
 import { data, requireData, text } from './data';
 import { isBenignEnvironmentName } from './environment-names';
+import { opaqueView, containersOf } from './evaluation/references';
 import { infiniteCall } from './infinite';
+import { moduleBuiltin } from './interpreter/modules';
+import { indexedSequence, zippedSequence } from './literal-data';
 import { pythonDataMethod } from './python/data-api';
+import { setCandidates } from './python/sets';
 import { failInspection } from './syntax';
 import { transpiler, transpile } from './transpiler';
 import type { Value } from './types';
+import { invalidateContainer, guardIteration } from './values';
 
 const hashConstructor =
   /^hashlib\.(?:md5|sha1|sha224|sha256|sha384|sha512|sha3_224|sha3_256|sha3_384|sha3_512|shake_128|shake_256|blake2b|blake2s|new)$/u;
-
-const PURE_FACTORIES: ReadonlySet<string> = new Set([
-  'operator.itemgetter',
-  'operator.attrgetter',
-  'operator.methodcaller',
-  'functools.cmp_to_key',
-]);
 
 const builtinExceptions: ReadonlySet<string> = new Set([
   'BaseException',
@@ -202,6 +200,18 @@ const pureMembers = {
     'fspath',
     'fsencode',
     'fsdecode',
+  ],
+  stat: [
+    'filemode',
+    'S_ISDIR',
+    'S_ISREG',
+    'S_ISLNK',
+    'S_ISCHR',
+    'S_ISBLK',
+    'S_ISFIFO',
+    'S_ISSOCK',
+    'S_IMODE',
+    'S_IFMT',
   ],
   tomllib: ['loads'],
   'os.path': [
@@ -461,6 +471,37 @@ const pureMembers = {
   Array: ['isArray', 'of'],
   Date: ['now', 'parse', 'UTC'],
   Buffer: ['from', 'alloc', 'byteLength', 'concat', 'isBuffer'],
+  assert: [
+    'ok',
+    'equal',
+    'notEqual',
+    'deepEqual',
+    'notDeepEqual',
+    'strictEqual',
+    'notStrictEqual',
+    'deepStrictEqual',
+    'notDeepStrictEqual',
+    'match',
+    'doesNotMatch',
+    'fail',
+    'ifError',
+  ],
+  buffer: ['atob', 'btoa', 'isUtf8', 'isAscii'],
+  module: ['isBuiltin', 'stripTypeScriptTypes'],
+  process: [
+    'memoryUsage',
+    'memoryUsage.rss',
+    'cpuUsage',
+    'threadCpuUsage',
+    'resourceUsage',
+    'uptime',
+    'hrtime',
+    'hrtime.bigint',
+    'constrainedMemory',
+    'availableMemory',
+  ],
+  querystring: ['escape', 'unescape', 'parse', 'stringify', 'encode', 'decode'],
+  url: ['domainToASCII', 'domainToUnicode', 'format', 'parse', 'resolve', 'urlToHttpOptions'],
 };
 
 const pureCalls = new Set(
@@ -469,9 +510,25 @@ const pureCalls = new Set(
   ),
 );
 
-const constructors = new Set(['Date', 'Set', 'Map', 'RegExp', 'URL', 'URLSearchParams', 'Array']);
+const constructors = new Set([
+  'Headers',
+  'TextDecoder',
+  'TextEncoder',
+  'Date',
+  'Set',
+  'Map',
+  'RegExp',
+  'URL',
+  'URLSearchParams',
+  'Array',
+]);
 
 const conversions = new Set([
+  'assert',
+  'dict.fromkeys',
+  'BigInt',
+  'BigInt.asIntN',
+  'BigInt.asUintN',
   'String',
   'Number',
   'Boolean',
@@ -506,6 +563,25 @@ const conversions = new Set([
 ]);
 
 const INSTANCE_CHECK_TYPES = new Set([
+  'ast.AST',
+  'ast.FunctionDef',
+  'ast.AsyncFunctionDef',
+  'ast.ClassDef',
+  'ast.Module',
+  'ast.Import',
+  'ast.ImportFrom',
+  'ast.Name',
+  'ast.Attribute',
+  'ast.Call',
+  'ast.Str',
+  'ast.Constant',
+  'ast.Assign',
+  'ast.AnnAssign',
+  'ast.Lambda',
+  'ast.Return',
+  'ast.Dict',
+  'ast.List',
+  'ast.Tuple',
   'dict',
   'list',
   'str',
@@ -518,7 +594,7 @@ const INSTANCE_CHECK_TYPES = new Set([
 ]);
 
 const introspectionCall = (name: string, args: readonly Value[]): Value | null => {
-  if (name === 'pathlib.Path.home' || name === 'pathlib.Path.cwd') {
+  if (name === 'pathlib.Path.cwd') {
     if (args.length !== 0) {
       return failInspection('Unexpected path constructor arguments.');
     }
@@ -569,6 +645,14 @@ const isPureCall = (name: string): boolean =>
 // Only names on the shared allowlist are read. A computed name or any other name could print
 // a secret, so neither is inspected.
 const environmentName = (name: Value | undefined): void => {
+  if (name?.kind === 'string-set') {
+    for (const value of name.values) {
+      environmentName({ kind: 'string', value });
+    }
+
+    return;
+  }
+
   if (name?.kind !== 'string') {
     return failInspection('Environment reads need a literal variable name.');
   }
@@ -604,7 +688,7 @@ const moduleObjectCall = (name: string, args: readonly Value[]): Value | null =>
   }
 
   // These build a function over inert data. Calling it can only pass inert data and return it.
-  if (PURE_FACTORIES.has(name)) {
+  if (name === 'functools.cmp_to_key') {
     requireData(args);
 
     return { kind: 'builtin', name: 'pure-callable' };
@@ -668,8 +752,8 @@ const objectCall = (name: string, args: readonly Value[]): Value | null => {
     const [target] = args;
     requireData(args);
 
-    if (target?.kind === 'list' || target?.kind === 'object') {
-      target.opaque = true;
+    if (target !== undefined) {
+      invalidateContainer(target);
     }
 
     return data;
@@ -691,34 +775,35 @@ const objectCall = (name: string, args: readonly Value[]): Value | null => {
 const sequenceConversion = (name: string, args: readonly Value[]): Value | null => {
   const [input] = args;
 
-  if (
-    !['tuple', 'iter', 'reversed', 'next'].includes(name) ||
-    args.length !== 1 ||
-    input?.kind !== 'list' ||
-    input.opaque === true
-  ) {
+  if ((name === 'set' || name === 'frozenset') && args.length <= 1) {
+    requireData(args);
+
+    return setCandidates(name, args) ?? data;
+  }
+
+  if (!['tuple', 'iter', 'reversed'].includes(name) || args.length !== 1 || input === undefined) {
     return null;
   }
 
   requireData(args);
+  const lazy = name !== 'tuple';
 
-  if (name === 'next') {
-    if (input.unordered === true) {
-      return input.items.every((item) => item.kind === 'path')
-        ? {
-            kind: 'path-set',
-            paths: input.items.flatMap((item) => (item.kind === 'path' ? [item.path] : [])),
-          }
-        : data;
+  if (lazy) {
+    for (const container of containersOf(input)) {
+      guardIteration(container);
     }
-
-    return input.items[0] ?? data;
   }
 
+  if (input.kind !== 'list' || input.opaque === true) {
+    return opaqueView(input);
+  }
+
+  // Iterators share a cursor. A later conversion may see only a suffix,
+  // so no position or length of a lazy sequence can establish a target.
   return {
     kind: 'list',
-    items: name === 'reversed' ? input.items.toReversed() : [...input.items],
-    ...(input.unordered === true && { unordered: true }),
+    items: [...input.items],
+    ...((lazy || input.unordered === true) && { unordered: true }),
   };
 };
 
@@ -733,6 +818,18 @@ const byteConversion = (name: string, args: readonly Value[]): Value | null => {
   }
 
   return null;
+};
+
+const pairedSequence = (name: string, args: readonly Value[]): Value => {
+  // Pairing lines of an already inspected open() reads nothing beyond that open().
+  requireData(args.map((arg) => (arg.kind === 'file' ? data : arg)));
+  const [first] = args;
+
+  if (name === 'zip') {
+    return zippedSequence(args);
+  }
+
+  return first === undefined || first.kind === 'file' ? data : indexedSequence(first);
 };
 
 const builtinCall = (name: string, args: readonly Value[]): Value | null => {
@@ -758,7 +855,7 @@ const builtinCall = (name: string, args: readonly Value[]): Value | null => {
     return converted;
   }
 
-  const inspected = introspectionCall(name, args);
+  const inspected = introspectionCall(name, args) ?? moduleBuiltin(name, args);
 
   if (inspected !== null) {
     return inspected;
@@ -770,12 +867,6 @@ const builtinCall = (name: string, args: readonly Value[]): Value | null => {
     return { kind: 'builtin', name: 'intl-format' };
   }
 
-  if (name === 'require.resolve') {
-    requireData(args);
-
-    return text;
-  }
-
   if (constructors.has(name) || (name.startsWith('datetime.') && pureCalls.has(name))) {
     requireData(args);
 
@@ -783,10 +874,7 @@ const builtinCall = (name: string, args: readonly Value[]): Value | null => {
   }
 
   if (name === 'enumerate' || name === 'zip') {
-    // Pairing lines of an already inspected open() reads nothing beyond that open().
-    requireData(args.map((arg) => (arg.kind === 'file' ? data : arg)));
-
-    return data;
+    return pairedSequence(name, args);
   }
 
   if (pureCalls.has(name) || conversions.has(name) || builtinExceptions.has(name)) {
@@ -932,6 +1020,28 @@ const builtinMethods: Readonly<Record<string, Readonly<Record<string, Value>>>> 
     set: { kind: 'builtin', name: 'Map' },
   },
   'intl-format': { resolvedOptions: { kind: 'data' as const }, format: { kind: 'text' as const } },
+  'fs-stat': {
+    isFile: data,
+    isDirectory: data,
+    isSymbolicLink: data,
+    isBlockDevice: data,
+    isCharacterDevice: data,
+    isFIFO: data,
+    isSocket: data,
+  },
+  Headers: {
+    get: text,
+    has: data,
+    getSetCookie: data,
+    entries: data,
+    values: data,
+    keys: data,
+    append: data,
+    set: data,
+    delete: data,
+  },
+  TextDecoder: { decode: text },
+  TextEncoder: { encode: data },
   RegExp: { test: { kind: 'data' as const }, exec: { kind: 'data' as const } },
   URL: { toString: { kind: 'text' as const }, toJSON: { kind: 'text' as const } },
   URLSearchParams: {
@@ -993,6 +1103,24 @@ const builtinMethod = (receiver: string, name: string, args: readonly Value[]): 
 };
 
 const builtinProperties: Readonly<Record<string, Readonly<Record<string, Value>>>> = {
+  'fs-stat': {
+    size: data,
+    mtime: data,
+    ctime: data,
+    atime: data,
+    birthtime: data,
+    mtimeMs: data,
+    ctimeMs: data,
+    atimeMs: data,
+    birthtimeMs: data,
+    mode: data,
+    ino: data,
+    nlink: data,
+    uid: data,
+    gid: data,
+    blocks: data,
+  },
+
   'tar-info': {
     name: { kind: 'text' },
     linkname: { kind: 'text' },
@@ -1018,6 +1146,12 @@ const builtinProperties: Readonly<Record<string, Readonly<Record<string, Value>>
     date_time: { kind: 'data' },
   },
   'process-result': {
+    status: { kind: 'data' },
+    signal: { kind: 'data' },
+    pid: { kind: 'data' },
+    exitCode: { kind: 'data' },
+    exited: { kind: 'data' },
+    error: { kind: 'data' },
     stdout: { kind: 'text' as const },
     stderr: { kind: 'text' as const },
     returncode: { kind: 'data' as const },
@@ -1070,6 +1204,12 @@ const builtinProperty = (receiver: string, member: string): Value | null => {
     return { kind: 'builtin', name: 'record' };
   }
 
+  if (receiver === 'python-ast') {
+    return ['body', 'orelse', 'decorator_list', 'targets'].includes(member)
+      ? { kind: 'sequence', item: { kind: 'builtin', name: 'python-ast' } }
+      : data;
+  }
+
   if (receiver === 'record') {
     return data;
   }
@@ -1084,6 +1224,24 @@ const tableProperty = (receiver: string, member: string): Value | null =>
     : null;
 
 const dataProperties = new Set([
+  'module.builtinModules',
+  'import.meta.url',
+  'import.meta.main',
+  'import.meta.filename',
+  'import.meta.dirname',
+  'process.execPath',
+  'process.ppid',
+  'process.exitCode',
+  'unicodedata.unidata_version',
+  'Deno.version.deno',
+  'Deno.version.v8',
+  'Deno.version.typescript',
+  'Deno.build.os',
+  'Deno.build.arch',
+  'process.release.name',
+  'os.devnull',
+  'sys.maxsize',
+  'sys.byteorder',
   'uuid.NAMESPACE_DNS',
   'uuid.NAMESPACE_URL',
   'uuid.NAMESPACE_OID',
@@ -1131,6 +1289,9 @@ const dataProperties = new Set([
   'process.arch',
   'process.pid',
   'Bun.version',
+  // Bun.argv includes raw launcher flags. It must not inherit the script
+  // argument positions used for process.argv.
+  'Bun.argv',
   'datetime.timezone.utc',
   'sys.version',
   'sys.version_info',

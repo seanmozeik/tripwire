@@ -281,12 +281,26 @@ const isRevisionReference = (
   return binding !== undefined && REVISION_ASSIGNMENT.test(binding.source);
 };
 
+// Pure static brace expansion pathspec with no leading `-`, no `:`, and no shell expansions.
+const STATIC_BRACE_PATHSPEC =
+  /^[A-Za-z0-9._/@+~][A-Za-z0-9._/@+~-]*(?:\{[A-Za-z0-9._/@+~,-]+\}[A-Za-z0-9._/@+~-]*)+$/u;
+
+const hasSafeStaticCandidates = (word: ShellWord): boolean =>
+  STATIC_BRACE_PATHSPEC.test(word.source) ||
+  (word.candidates !== undefined &&
+    word.candidates.length > 0 &&
+    word.candidates.every(
+      (candidate) =>
+        candidate.length > 0 && !candidate.startsWith('-') && !HELPER_URL.test(candidate),
+    ));
+
 const hasComputedArgument = (input: ExecutionInput): boolean =>
   input.words
     .slice(input.subcommandIndex + 1)
     .some(
       (word) =>
         word.kind === 'dynamic' &&
+        !hasSafeStaticCandidates(word) &&
         !(input.subcommand === 'archive' && isRevisionReference(word, input.bindings)),
     );
 

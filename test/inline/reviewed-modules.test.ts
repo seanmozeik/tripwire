@@ -74,6 +74,18 @@ bunTest.test('unlisted, symlinked, missing, and default imports stay blocked', (
     .toBe('deny');
 });
 
+bunTest.test('promise callbacks preserve import policy and inspect further effects', () => {
+  const read = 'import("./tools/helper.ts").then(m=>console.log(m.run("example")))';
+  bunTest.expect(decide(read)).toBe('allow');
+  bunTest.expect(decide(read, 'bun', [])).toBe('deny');
+  bunTest
+    .expect(
+      decide('import("./tools/helper.ts").then(m=>m.run(require("fs").readFileSync(".env")))'),
+    )
+    .toBe('deny');
+  bunTest.expect(decide('import("./tools/helper.ts").then(m=>m.run(()=>1))')).toBe('deny');
+});
+
 bunTest.test('a symbolic link never matches, as the import path or as the listed entry', () => {
   bunTest.expect(decide('import "./tools/alias.ts"', 'bun', [link])).toBe('deny');
   bunTest.expect(decide('import "./tools/unlisted.ts"', 'bun', [link])).toBe('deny');

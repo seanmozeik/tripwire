@@ -42,6 +42,8 @@ interface ShellWord {
    * word carries the values of the whole word. Rules must judge every value.
    */
   readonly candidates?: readonly string[];
+  /** Each branch explicitly assigned a plain, nonempty scalar suitable for source interpolation. */
+  readonly heredocCandidates?: true;
   /** Source text of each word that a loop variable iterates over. Only a loop binding has this. */
   readonly listSources?: readonly string[];
   /** The single variable inside a dynamic word, with the literal text around it. */
@@ -64,7 +66,12 @@ interface ShellRedirect {
   readonly pipeline?: PipelinePosition | undefined;
   readonly cwd: string | null;
   /** Source bytes for a heredoc; never execute these bytes during inspection. */
-  readonly heredoc?: { readonly content: string; readonly quoted: boolean };
+  readonly heredoc?: {
+    readonly content: string;
+    readonly quoted: boolean;
+    /** Shell state at redirection, before any temporary command environment takes effect. */
+    readonly bindings?: ReadonlyMap<string, ShellWord>;
+  };
   readonly op: '>' | '>>' | '<' | '<<' | '<<<' | '<>' | '>&' | '<&' | '&>' | '&>>';
   readonly target: ShellWord;
   readonly range: SourceRange;
@@ -76,12 +83,15 @@ interface PipelinePosition {
 }
 
 interface ShellInvocation {
+  /** Proven foreground order when comparing this command with later output redirects. */
+  readonly sequential?: true;
   /** Its asynchronous shell statement can overlap later statements. */
   readonly background?: boolean;
   /** Submitted shell bindings visible at this invocation; unresolved values stay dynamic. */
   readonly bindings: ReadonlyMap<string, ShellWord>;
   readonly home?: string;
   readonly cwd: string | null;
+  readonly cwdChoices?: readonly string[] | undefined;
   readonly startup: StartupState;
   readonly id: number;
   readonly head: string;

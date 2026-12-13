@@ -1,8 +1,9 @@
 import type { SyntaxNode } from '@lezer/common';
 
-import { data, requireData } from '../data';
+import { sequenceValue } from '../containers';
 import { failInspection } from '../syntax';
 import type { Value } from '../types';
+import { bindPythonTargets } from './unpack';
 
 interface AssignmentContext {
   readonly text: (node: SyntaxNode) => string;
@@ -52,36 +53,36 @@ const inspectPythonAssignment = (
     return true;
   }
 
-  if (parts.some((part) => part.name === ',')) {
-    const at = parts.findIndex((part) => part.name === 'AssignOp');
-    const targets = parts.slice(0, at).filter((part) => part.name !== ',');
-    const expressions = parts.slice(at + 1).filter((part) => part.name !== ',');
+  const at = parts.findIndex((part) => part.name === 'AssignOp');
+  const targets = parts.slice(0, at);
+  const expressions = parts.slice(at + 1);
 
-    if (at === -1 || targets.some((part) => part.name !== 'VariableName')) {
-      return failInspection('Unsupported tuple assignment.');
-    }
-
-    const values = expressions.map((part) => context.evaluate(part));
-    const [first] = values;
-    let items: readonly Value[] = values;
-
-    if (values.length === 1) {
-      if (first?.kind === 'list' && first.opaque !== true) {
-        ({ items } = first);
-      } else {
-        requireData(values);
-        items = targets.map(() => data);
-      }
-    }
-
-    for (const [index, target] of targets.entries()) {
-      context.bind(context.text(target), items[index] ?? data);
-    }
-
-    return true;
+  if (
+    at === -1 ||
+    (!parts.some((part) => part.name === ',') &&
+      !['TupleExpression', 'ParenthesizedExpression', 'ArrayExpression'].includes(
+        targets[0]?.name ?? '',
+      ))
+  ) {
+    return false;
   }
 
-  return false;
+  const [first] = expressions;
+
+  if (first === undefined) {
+    return failInspection('Missing unpacking source.');
+  }
+
+  const value =
+    expressions.length === 1
+      ? context.evaluate(first)
+      : sequenceValue(expressions, context.evaluate);
+
+  bindPythonTargets(targets, value, (target, item) => {
+    context.bind(context.text(target), item);
+  });
+
+  return true;
 };
 
 export { inspectPythonAssignment };

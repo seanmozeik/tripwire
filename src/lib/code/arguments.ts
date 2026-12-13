@@ -1,5 +1,7 @@
 import type { SyntaxNode } from '@lezer/common';
 
+import { data, requireData } from './data';
+import { possibleItem } from './evaluation/references';
 import { failInspection } from './syntax';
 import type { Value } from './types';
 
@@ -26,10 +28,66 @@ const addKeywords = (keywords: Map<string, Value>, entries: ReadonlyMap<string, 
   }
 };
 
+// Logging and variadic math consume only data. Its argument count never determines
+// a path, a process option, a callback or a return value.
+const variadicData = (target: Value): boolean =>
+  target.kind === 'symbol' &&
+  [
+    'print',
+    'console.log',
+    'console.warn',
+    'console.error',
+    'console.info',
+    'Math.max',
+    'Math.min',
+    'Math.hypot',
+  ].includes(target.name);
+
+// Push/unshift always invalidate the receiver. The number of inserted
+// values is immaterial, but later reads can still alias the inserted objects.
+const inserting = (target: Value): boolean =>
+  target.kind === 'method' &&
+  (target.name === 'push' || target.name === 'unshift') &&
+  (target.receiver.kind === 'list' ||
+    (target.receiver.kind === 'data' &&
+      target.receiver.containers?.every((item) => item.kind === 'list') === true));
+
+const expandArgument = (
+  kind: string,
+  value: Value,
+  target: Value,
+  positional: Value[],
+  keywords: Map<string, Value>,
+): void => {
+  if (kind === '**' && value.kind === 'object' && value.opaque !== true) {
+    addKeywords(keywords, value.entries);
+  } else if (kind !== '**' && variadicData(target)) {
+    requireData([value]);
+    positional.push(data);
+  } else if (
+    kind !== '**' &&
+    value.kind === 'list' &&
+    value.opaque !== true &&
+    value.unordered !== true
+  ) {
+    if (positional.length + value.items.length > 128) {
+      return failInspection('Call exceeds the argument count limit.');
+    }
+
+    positional.push(...value.items);
+  } else if (kind === 'Spread' && inserting(target)) {
+    requireData([value]);
+    positional.push(possibleItem(value));
+  } else {
+    return failInspection('Expanded arguments must be statically bounded.');
+  }
+};
+
 const callArguments = (
   parts: readonly SyntaxNode[],
   evaluate: (node: SyntaxNode) => Value,
   source: string,
+  target: Value,
 ): CallArguments => {
   const positional: Value[] = [];
   const keywords = new Map<string, Value>();
@@ -50,14 +108,7 @@ const callArguments = (
 
       const value = evaluate(next);
 
-      if (part.name === '**' && value.kind === 'object' && value.opaque !== true) {
-        addKeywords(keywords, value.entries);
-      } else if (part.name !== '**' && value.kind === 'list' && value.opaque !== true) {
-        positional.push(...value.items);
-      } else {
-        return failInspection('Expanded arguments must be statically bounded.');
-      }
-
+      expandArgument(part.name, value, target, positional, keywords);
       index += 1;
     } else if (parts[index + 1]?.name === 'AssignOp') {
       const value = parts[index + 2];

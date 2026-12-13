@@ -35,8 +35,7 @@ interface DecisionRecord {
 
 const REDACTED = '[REDACTED]';
 
-// Cheap, deterministic scrub. The Betterleaks process is too slow for the hook
-// path, so this covers the common credential shapes in a command line.
+// Redact common credential shapes before writing command lines to the decision log.
 const SECRET_PATTERNS: readonly (readonly [RegExp, string])[] = [
   [
     /(?<head>authorization\s*[:=]\s*)(?:bearer\s+|basic\s+|token\s+)?[^\s'"]+/giu,

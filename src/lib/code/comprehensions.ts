@@ -1,7 +1,9 @@
 import type { SyntaxNode } from '@lezer/common';
 
+import { callArguments, type CallArguments } from './arguments';
 import { iterate, type ControlContext } from './control';
-import { data, requireData } from './data';
+import { requireData } from './data';
+import { generatorResult } from './python/results';
 import { children, failInspection } from './syntax';
 import type { Value } from './types';
 import { unknown } from './values';
@@ -24,14 +26,12 @@ const forClause = (
     return failInspection('Unsupported comprehension.');
   }
 
-  return {
-    clause: {
-      kind: 'for',
-      targets: parts.slice(index + 1, end).filter((target) => target.name !== ','),
-      input,
-    },
-    next: end + 2,
-  };
+  // ParseCode permits a recovery node only around a verified tuple star.
+  const targets = parts
+    .slice(index + 1, end)
+    .map((part) => (part.type.isError ? (part.firstChild ?? part) : part));
+
+  return { clause: { kind: 'for', targets, input }, next: end + 2 };
 };
 
 const clausesOf = (parts: readonly SyntaxNode[], first: number): readonly Clause[] => {
@@ -72,7 +72,12 @@ const allowedLiterals = (
     operator === undefined ||
     context.text(operator) !== 'in' ||
     right === undefined ||
-    !names.has(context.text(left))
+    !names.has(context.text(left)) ||
+    !['TupleExpression', 'ArrayExpression', 'SetExpression', 'VariableName'].includes(right.name) ||
+    (right.name !== 'VariableName' &&
+      children(right).some(
+        (field) => !['(', ')', '[', ']', '{', '}', ',', 'String'].includes(field.name),
+      ))
   ) {
     return null;
   }
@@ -81,6 +86,7 @@ const allowedLiterals = (
 
   if (
     allowed.kind === 'list' &&
+    allowed.opaque !== true &&
     allowed.items.length > 0 &&
     allowed.items.length <= MAX_ALLOWED_VALUES &&
     allowed.items.every((value) => value.kind === 'string')
@@ -137,12 +143,20 @@ const inspectComprehension = (parts: readonly SyntaxNode[], context: ControlCont
     [...loopNames].map((name) => [name, context.bindings.own(name)]),
   );
 
-  const run = (index: number, names: ReadonlySet<string>): void => {
+  const candidates: Value[] = [];
+  const dictionary = scope?.name === 'DictionaryComprehensionExpression';
+
+  const run = (index: number, names: ReadonlySet<string>, eligible = true): void => {
     const clause = clauses[index];
 
     if (clause === undefined) {
       for (const node of head) {
-        requireData([context.evaluate(node)]);
+        const value = context.evaluate(node);
+        requireData([value]);
+
+        if (eligible && node === head.at(-1)) {
+          candidates.push(value);
+        }
       }
 
       return;
@@ -162,7 +176,7 @@ const inspectComprehension = (parts: readonly SyntaxNode[], context: ControlCont
         clause.input,
         context,
         () => {
-          run(index + 1, bound);
+          run(index + 1, bound, eligible);
         },
         scope,
       );
@@ -170,11 +184,15 @@ const inspectComprehension = (parts: readonly SyntaxNode[], context: ControlCont
       return;
     }
 
-    requireData([context.evaluate(clause.condition)]);
+    const predicate = context.evaluate(clause.condition);
+    requireData([predicate]);
+    // Always inspect the body. Omit a candidate from the returned list only
+    // when its own filter is known false for this concrete iteration.
+    const keep = eligible && (predicate.kind !== 'boolean' || predicate.value);
     const narrowed = allowedLiterals(clause.condition, names, context);
 
     if (narrowed === null) {
-      run(index + 1, names);
+      run(index + 1, names, keep);
 
       return;
     }
@@ -183,7 +201,7 @@ const inspectComprehension = (parts: readonly SyntaxNode[], context: ControlCont
 
     for (const value of narrowed.values) {
       context.bindings.set(narrowed.name, value);
-      run(index + 1, names);
+      run(index + 1, names, keep);
     }
 
     context.bindings.set(narrowed.name, previous);
@@ -199,7 +217,114 @@ const inspectComprehension = (parts: readonly SyntaxNode[], context: ControlCont
     }
   }
 
-  return data;
+  // Filters and unknown iteration counts make indices unreliable. A later
+  // loop can still check every candidate without choosing an order.
+  return generatorResult(candidates, dictionary);
 };
 
-export { inspectComprehension };
+const EAGER = new Set([
+  'all',
+  'any',
+  'sum',
+  'min',
+  'max',
+  'sorted',
+  'list',
+  'tuple',
+  'set',
+  'frozenset',
+  'dict',
+  'next',
+  'collections.Counter',
+  'statistics.mean',
+  'statistics.fmean',
+  'statistics.median',
+]);
+
+const consumesNow = (fn: Value): boolean => {
+  if (fn.kind === 'symbol') {
+    return EAGER.has(fn.name);
+  }
+
+  if (fn.kind !== 'method') {
+    return false;
+  }
+
+  const { receiver, name } = fn;
+
+  if (
+    name === 'join' ||
+    (name === 'update' && receiver.kind === 'data' && receiver.containers === undefined)
+  ) {
+    return true;
+  }
+
+  // A built-in collection consumes its input during the call, even if
+  // earlier writes have already made its individual entries uncertain.
+  return (
+    (receiver.kind === 'list' ||
+      receiver.kind === 'object' ||
+      (receiver.kind === 'data' && receiver.containers !== undefined)) &&
+    [
+      'update',
+      'extend',
+      'extendleft',
+      'intersection',
+      'difference',
+      'union',
+      'symmetric_difference',
+    ].includes(name)
+  );
+};
+
+// A generator constructed directly in a known consumer cannot outlive
+// that call. A later argument with effects could still change its inputs
+// before consumption, so only literal defaults get this treatment.
+const comprehensionArguments = (
+  fn: Value,
+  parts: readonly SyntaxNode[],
+  context: ControlContext,
+  source: string,
+  inspect: (visit: () => Value, target?: Value) => Value,
+): CallArguments => {
+  const eager = consumesNow(fn);
+
+  const consume = (fields: readonly SyntaxNode[]): Value => {
+    const visit = () => inspectComprehension(fields, context);
+
+    if (!eager) {
+      return inspect(visit);
+    }
+
+    return fn.kind === 'method' && ['update', 'extend', 'extendleft'].includes(fn.name)
+      ? inspect(visit, fn.receiver)
+      : visit();
+  };
+
+  if (parts.some((part) => part.name === 'for')) {
+    return { positional: [consume(parts)], keywords: new Map<string, Value>() };
+  }
+
+  const [first, key, op, value] = parts;
+
+  const immediate =
+    eager &&
+    first?.name === 'ComprehensionExpression' &&
+    (parts.length === 1 ||
+      (parts.length === 4 &&
+        key !== undefined &&
+        context.text(key) === 'default' &&
+        op?.name === 'AssignOp' &&
+        value !== undefined &&
+        ['Number', 'String', 'Boolean', 'None'].includes(value.name)));
+
+  return callArguments(
+    parts,
+    (part) =>
+      immediate && part === first ? consume(children(part).slice(1, -1)) : context.evaluate(part),
+    source,
+    fn,
+  );
+};
+
+export { inspectComprehension, comprehensionArguments };

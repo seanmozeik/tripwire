@@ -20,13 +20,45 @@ const stream = (allowed: readonly string[]) => (value: Value) => {
 };
 
 const processStreams = {
+  universal_newlines: inert,
+  errors: validateErrorHandler,
   stdin: stream(['subprocess.DEVNULL']),
   stdout: stream(['subprocess.PIPE', 'subprocess.DEVNULL']),
   stderr: stream(['subprocess.PIPE', 'subprocess.DEVNULL', 'subprocess.STDOUT']),
 };
 
+const compressedStream: CallSignature = {
+  parameters: ['filename', 'mode'],
+  options: {
+    encoding: validateCodec,
+    errors: validateErrorHandler,
+    newline: inert,
+    compresslevel: inert,
+    preset: inert,
+  },
+};
+
 const signatures: Readonly<Record<string, CallSignature>> = {
   ...pythonSignatures,
+  'gzip.open': compressedStream,
+  'bz2.open': compressedStream,
+  'lzma.open': compressedStream,
+  'ast.parse': {
+    parameters: ['source', 'filename', 'mode'],
+    options: { type_comments: inert, feature_version: inert },
+  },
+  'ast.dump': {
+    parameters: ['node'],
+    options: {
+      annotate_fields: inert,
+      include_attributes: inert,
+      indent: inert,
+      show_empty: inert,
+    },
+  },
+  'gzip.compress': { parameters: ['data'], options: { compresslevel: inert, mtime: inert } },
+  'os.makedirs': { parameters: ['name', 'mode'], options: { exist_ok: inert } },
+  'os.mkdir': { parameters: ['path', 'mode'] },
   'os.stat': { parameters: ['path'], options: { follow_symlinks: inert } },
   'os.lstat': { parameters: ['path'] },
   'difflib.SequenceMatcher': { parameters: ['isjunk', 'a', 'b'], options: { autojunk: inert } },
@@ -55,11 +87,18 @@ const signatures: Readonly<Record<string, CallSignature>> = {
   },
   'subprocess.check_output': {
     parameters: ['args'],
-    options: { text: inert, encoding: validateCodec, timeout: inert, ...processStreams },
+    options: {
+      input: inert,
+      text: inert,
+      encoding: validateCodec,
+      timeout: inert,
+      ...processStreams,
+    },
   },
   'subprocess.run': {
     parameters: ['args'],
     options: {
+      input: inert,
       text: inert,
       encoding: validateCodec,
       capture_output: inert,
@@ -68,17 +107,40 @@ const signatures: Readonly<Record<string, CallSignature>> = {
       ...processStreams,
     },
   },
+  'subprocess.Popen': {
+    parameters: ['args'],
+    options: { text: inert, encoding: validateCodec, bufsize: inert, ...processStreams },
+  },
   'subprocess.call': { parameters: ['args'], options: { timeout: inert, ...processStreams } },
   'subprocess.check_call': { parameters: ['args'], options: { timeout: inert, ...processStreams } },
   sorted: { parameters: ['iterable'], options: { reverse: inert } },
 };
 
 const pathSignatures: Readonly<Record<string, CallSignature>> = {
+  stat: { parameters: [], options: { follow_symlinks: inert } },
+  exists: { parameters: [], options: { follow_symlinks: inert } },
+  is_file: { parameters: [], options: { follow_symlinks: inert } },
+  is_dir: { parameters: [], options: { follow_symlinks: inert } },
+  open: {
+    parameters: ['mode'],
+    options: {
+      encoding: validateCodec,
+      errors: validateErrorHandler,
+      newline: inert,
+      buffering: inert,
+    },
+  },
   resolve: { parameters: [], options: { strict: inert } },
   unlink: { parameters: [], options: { missing_ok: inert } },
   symlink_to: { parameters: ['target'], options: { target_is_directory: inert } },
-  read_text: { parameters: [], options: { encoding: validateCodec } },
-  write_text: { parameters: ['data'], options: { encoding: validateCodec } },
+  read_text: {
+    parameters: [],
+    options: { encoding: validateCodec, errors: validateErrorHandler, newline: inert },
+  },
+  write_text: {
+    parameters: ['data'],
+    options: { encoding: validateCodec, errors: validateErrorHandler, newline: inert },
+  },
   mkdir: { parameters: [], options: { parents: inert, exist_ok: inert } },
 };
 
@@ -128,7 +190,11 @@ const signatureFor = (fn: Value): CallSignature | undefined => {
     return Object.hasOwn(archiveSignatures, fn.name) ? archiveSignatures[fn.name] : undefined;
   }
 
-  if (fn.receiver.kind === 'path' || fn.receiver.kind === 'path-set') {
+  if (
+    fn.receiver.kind === 'path' ||
+    fn.receiver.kind === 'path-set' ||
+    fn.receiver.kind === 'opaque-path'
+  ) {
     return Object.hasOwn(pathSignatures, fn.name) ? pathSignatures[fn.name] : undefined;
   }
 

@@ -1,8 +1,8 @@
 import type { ShellInvocation, ShellProgram } from '../bash';
+import { standardExecutable } from '../bash/heads';
 import { interpreterInput } from '../code/carriers';
 import { commandName } from '../code/interpreter/names';
 import {
-  HARMLESS_COMMANDS,
   programWritesByRedirect,
   READ_ONLY_MISE_SUBCOMMANDS,
   readOnlyCommand,
@@ -15,13 +15,12 @@ const MISE_STATE_VARIABLE = /^(?:MISE_|__MISE|XDG_|HOME$)/u;
 
 const earlierCommandCannotWrite = (command: ShellInvocation): boolean => {
   if (commandName(command.head) === 'mise') {
-    return READ_ONLY_MISE_SUBCOMMANDS.has(command.words[1]?.value ?? '');
+    return (
+      standardExecutable(command) && READ_ONLY_MISE_SUBCOMMANDS.has(command.words[1]?.value ?? '')
+    );
   }
 
-  return (
-    (HARMLESS_COMMANDS.has(command.head) || readOnlyCommand(command)) &&
-    interpreterInput(command).kind !== 'source'
-  );
+  return readOnlyCommand(command) && interpreterInput(command).kind !== 'source';
 };
 
 // Trust is persistent. A program that writes mise config, runs an unknown program, or redirects

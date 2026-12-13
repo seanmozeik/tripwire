@@ -168,6 +168,7 @@ class ExecutionCarriers {
     const remoteWords = carrier.words.slice(commandStart);
     const remoteEnvironment = unverifiedEnvironment(environment);
     remoteEnvironment.cwd = null;
+    remoteEnvironment.cwdChoices = undefined;
     remoteEnvironment.bindings.delete('HOME');
 
     if (remoteWords.length === 0) {

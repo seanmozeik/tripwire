@@ -4,6 +4,10 @@
 // unchanged. Replacement expressions, nested strings, and comments are scanned
 // separately so no executable source can disappear into string content.
 const normalizePythonStrings = (source: string, reject: (message: string) => never): string => {
+  if (!/[fF][rR]?["']/u.test(source)) {
+    return source;
+  }
+
   const result = source.split('');
   let depth = 0;
 

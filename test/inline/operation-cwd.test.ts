@@ -1,4 +1,5 @@
 import * as bunTest from 'bun:test';
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 
 import { decideBash } from '../../src/dispatch';
@@ -27,7 +28,7 @@ bunTest.test(
     bunTest.expect(report.gap).toBeNull();
     bunTest
       .expect(report.operations.map((operation) => operation.cwd))
-      .toEqual(['/', '/', '/', '/tmp', '/tmp']);
+      .toEqual(['/', '/', path.dirname(realpathSync('/tmp')), '/tmp', '/tmp']);
 
     const nested = analyzeCode(
       'javascript',
@@ -76,7 +77,7 @@ bunTest.test.each([
   'if True:\n os.chdir("/")',
   'True and os.chdir("/")',
   'os.chdir("/") if True else None',
-])('cwd joins forget disagreement: %s', (branch) => {
+])('cwd joins retain both operation locations: %s', (branch) => {
   const report = analyzeCode(
     'python',
     `import os\nos.chdir("/tmp")\n${branch}\nopen("example","w")`,
@@ -84,7 +85,10 @@ bunTest.test.each([
     '/',
   );
 
-  bunTest.expect(report.gap).toContain('working directory');
+  bunTest.expect(report.gap).toBeNull();
+  bunTest
+    .expect(new Set(report.operations.map((operation) => operation.cwd)))
+    .toEqual(new Set(['/tmp', '/']));
 });
 
 bunTest.test('subprocess cwd reaches deletion policy', () => {

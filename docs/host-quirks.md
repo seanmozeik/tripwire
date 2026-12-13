@@ -31,6 +31,12 @@ Cursor post-tool hooks are observational. The tool has already returned output, 
 
 The installer updates `~/.cursor/hooks.json`.
 
+## Command working directories
+
+Cursor shell calls can supply `working_directory` on the event or in the submitted input. Antigravity's `run_command` can supply `Cwd` or `WorkingDirectory`. If the event has no declared directory, a single Antigravity workspace path can supply it. Conflicting locations or a blank location without another valid hint leave the base unknown.
+
+A native `exec_command` can supply a separate `workdir`. Tripwire resolves a relative value against the event's directory. An absolute value can establish a base even when the event's directory is unknown. Code Mode requires an absolute `workdir` when one is supplied.
+
 ## Pi and Oh My Pi
 
 Pi and Oh My Pi load `tripwire-pi.js` through their native extension API:
@@ -50,16 +56,23 @@ The dispatcher maps host tool names to its canonical names:
 
 | Input names                                     | Canonical name |
 | ----------------------------------------------- | -------------- |
-| `bash`, `exec`, `shell`, `run_command`          | `Bash`         |
+| `bash`, `shell`, `run_command`                  | `Bash`         |
+| `exec`, `functions.exec`                        | `CodeMode`     |
+| `exec_command`, `functions.exec_command`        | `ExecCommand`  |
+| `python`                                        | `Python`       |
+| `javascript`, `typescript`                      | `CodeRepl`     |
+| `js_repl`, `python_repl`, `functions.js_repl`   | `StatefulCode` |
 | `read`, `read_file`                             | `Read`         |
 | `write`, `write_file`                           | `Write`        |
 | `edit`, `edit_file`, `multiedit`, `apply_patch` | `Edit`         |
 | `webfetch`, `web_fetch`, `fetch`                | `WebFetch`     |
 | `powershell`                                    | `PowerShell`   |
 
+For compatibility, Tripwire treats an `exec` input with a `command` field as a shell command. It rejects inputs that also supply `code`.
+
 Write-protection follows the input, not the tool name. Any tool input that carries `file_path` (also in each `edits[]` entry of a `MultiEdit`), `notebook_path` (`NotebookEdit`), or an `apply_patch` body (`*** Update File:`, `*** Add File:`, `*** Delete File:`, and `*** Move to:` headers, in `input`, `patch`, `command`, or `diff`) has every path checked by the protected-path rules. Protected paths match without regard to case.
 
-PowerShell pre-tool calls are denied because Tripwire has no PowerShell parser. PowerShell post-tool output is normalized for secret scanning.
+PowerShell pre-tool calls are denied because Tripwire has no PowerShell parser.
 
 ## Package paths
 
@@ -67,17 +80,9 @@ The main registry package installs `tripwire` and `tripwire-hook` as Bun launche
 
 On Darwin arm64, the launchers select the optional `@seanmozeik/tripwire-darwin-arm64` executable. Host installers write this direct executable path into agent settings. On other systems, the launchers and installed hooks run `dist/tripwire.js` with Bun. `TRIPWIRE_FORCE_PORTABLE=1` forces this fallback for diagnostics.
 
-## Betterleaks
-
-Post-tool scanning requires Betterleaks 1.5.0 or later on `PATH`, unless personal config sets an absolute executable path. Tripwire sends tool output on stdin and reads the JSON report from stdout. It does not use a shell or a temporary scan file. It does write one generated Betterleaks config per process (`--config`, mode 0600, private temporary directory). The allowlist features were verified on Betterleaks 1.9.0.
-
-Scanner execution has its own process timeout. Missing executables, timeouts, non-zero exits, and malformed reports produce a post-tool denial on hosts that support one. Output above 4 MiB is scanned in part (the first 3 MiB and the last 1 MiB), and a clean result gives a `secret-scanner-skipped` warning that names the unscanned middle instead of a timeout. Output above 32 MiB is not scanned and gives the same warning. Every tool result is scanned, not only Bash, PowerShell, Read, and WebFetch: Tripwire walks the response and scans each string leaf longer than 16 characters (Grep, Glob, Task, MCP text blocks, WebSearch, notebook cells, and unknown tools). Claude Code and Codex receive the warning as context. Cursor receives it as `agent_message`.
-
-A secret block gives the redacted output once, in the `reason` field. Claude Code and Codex get `{"continue":true,"decision":"block","reason":...}`. Cursor post-tool hooks cannot replace output, so a block returns the allow shape. If a host shows the reason twice, the host repeats it: Tripwire writes it once.
-
 ## Shell parsing
 
-Tripwire uses `unbash` 4.0.10 as its only Bash parser. It walks the typed AST, including lazy word parts and nested parse errors, then produces one security model for all rules. The model covers control flow, loops, cases, groups, subshells, substitutions, redirects, pipelines, static scalar assignments, local functions and aliases, wrapper commands, globs, and narrow same-program `mktemp` path provenance. Unresolved executable names, unresolved nested-shell source, `eval`, unresolved definitions, and computed policy discriminators fail closed.
+Tripwire uses `unbash` to parse Bash. It walks the typed AST, including lazy word parts and nested parse errors, then produces one security model for all rules. The model covers control flow, loops, cases, groups, subshells, substitutions, redirects, pipelines, static scalar assignments, local functions and aliases, wrapper commands, globs, and narrow same-program `mktemp` path provenance. Unresolved executable names, unresolved nested-shell source, `eval`, unresolved definitions, and computed policy discriminators fail closed.
 
 Wrapper commands expose their inner command to the same rules. `env -S` and `--split-string` are split with env's own rules (whitespace, quotes, `\_`, `\$`); a string that expands `$`, uses `\c` or an unknown escape, or is computed denies. Shell options that take a value (`-O`, `-o`, bundled `-euo`) cannot hide the `-c` program, and getopt-style command options (`su -lc`, `--command=`, `flock -nc`, `script -qc`) are read in every form. `sudo -s`, `sudo -i`, `doas -s`, `parallel`, `source <(...)`, and `make`/`just` options that carry inline text (`make -E`, `make -f -`, `just -c`) are analysed or denied. `make`, `just`, `mise run`, and `source file` still run files that Tripwire does not read.
 

@@ -1,12 +1,17 @@
 import path from 'node:path';
 
 import { builtinProperty, dataProperties, environmentName } from './builtins';
-import { data, isData, text } from './data';
+import { data, isData, requireData, text } from './data';
+import { callableSequence } from './evaluation/callback-flow';
+import { joinValues } from './evaluation/choices';
+import { possibleItem } from './evaluation/references';
+import { entryMember } from './filesystem/directory-entries';
+import { sizeOf } from './literals/indices';
 import { failInspection } from './syntax';
 import type { CodeLanguage, Value } from './types';
 import { symbol } from './values';
 
-const indexedValue = (value: Value, key: Value): Value => {
+const indexedValue = (value: Value, key: Value, language: CodeLanguage = 'javascript'): Value => {
   if (value.kind === 'environment') {
     environmentName(key);
   }
@@ -19,9 +24,19 @@ const indexedValue = (value: Value, key: Value): Value => {
     return value.name === 'python-bytes-match' ? { kind: 'bytes' } : text;
   }
 
+  if (value.kind === 'data' && value.containers !== undefined) {
+    const values = value.containers.map((element) => indexedData(element, key, language));
+
+    if (value.incomplete === true) {
+      values.push(data);
+    }
+
+    return joinValues(values);
+  }
+
   return value.kind === 'symbol' && value.name === 'os.environ'
     ? environmentValue(key)
-    : indexedData(value, key);
+    : indexedData(value, key, language);
 };
 
 // A literal, non-credential name reads one environment value as unknown text.
@@ -31,18 +46,29 @@ const environmentValue = (key: Value): Value => {
   return text;
 };
 
-const unorderedItem = (items: readonly Value[]): Value =>
-  items.every((item) => item.kind === 'path')
-    ? { kind: 'path-set', paths: items.map((item) => (item.kind === 'path' ? item.path : '')) }
-    : data;
+const unorderedItem = (source: Extract<Value, { kind: 'list' }>): Value => {
+  if (source.items.length > 0 && source.items.every((item) => item.kind === 'path')) {
+    return { kind: 'path-set', paths: source.items.map((item) => item.path) };
+  }
+
+  if (
+    source.items.length > 0 &&
+    source.items.length <= 16 &&
+    source.items.every((item) => item.kind === 'string')
+  ) {
+    return joinValues(source.items);
+  }
+
+  return possibleItem(source);
+};
 
 const listItem = (value: Extract<Value, { kind: 'list' }>, index: number): Value => {
   if (value.opaque === true) {
-    return data;
+    return possibleItem(value);
   }
 
   if (value.unordered === true) {
-    return unorderedItem(value.items);
+    return unorderedItem(value);
   }
 
   const result = value.items[index] ?? data;
@@ -50,7 +76,7 @@ const listItem = (value: Extract<Value, { kind: 'list' }>, index: number): Value
   return isData(result) ? result : failInspection('Computed access cannot select a callable.');
 };
 
-const indexedData = (value: Value, key: Value): Value => {
+const indexedData = (value: Value, key: Value, language: CodeLanguage): Value => {
   if (
     key.kind === 'string' &&
     (key.value.startsWith('_') || ['constructor', 'prototype'].includes(key.value))
@@ -68,7 +94,7 @@ const indexedData = (value: Value, key: Value): Value => {
       : failInspection('Computed access cannot select a callable.');
   }
 
-  if (value.kind === 'text' || value.kind === 'string') {
+  if (value.kind === 'text' || value.kind === 'string' || value.kind === 'string-set') {
     return text;
   }
 
@@ -76,8 +102,21 @@ const indexedData = (value: Value, key: Value): Value => {
     return data;
   }
 
+  return indexedContainer(value, key, language);
+};
+
+const indexedContainer = (value: Value, key: Value, language: CodeLanguage): Value => {
   if (value.kind === 'list' && key.kind === 'number') {
-    return listItem(value, key.value);
+    const index =
+      language === 'python' && key.value < 0 ? value.items.length + key.value : key.value;
+
+    return listItem(value, index);
+  }
+
+  if (value.kind === 'object' && value.opaque === true) {
+    requireData([value]);
+
+    return possibleItem(value);
   }
 
   if (value.kind === 'object' && key.kind === 'string') {
@@ -86,21 +125,42 @@ const indexedData = (value: Value, key: Value): Value => {
     return isData(result) ? result : failInspection('Computed access cannot select a callable.');
   }
 
+  if ((value.kind === 'list' || value.kind === 'object') && isData(value)) {
+    // A missing key remains possible. Preserve the references that a write
+    // through this dynamic index could mutate, without claiming a known path.
+    return possibleItem(value);
+  }
+
   return failInspection('Computed property access is not inspected.');
 };
 
 const instanceMember = (value: Value, member: string): Value | null => {
+  if (
+    ['path', 'path-set', 'opaque-path'].includes(value.kind) &&
+    (member === 'parts' || member === 'suffixes')
+  ) {
+    return { kind: 'sequence', item: text };
+  }
+
   if (value.kind === 'path-set') {
     if (member === 'parent') {
       return { kind: 'path-set', paths: value.paths.map((target) => path.posix.dirname(target)) };
     }
 
-    return ['name', 'stem', 'suffix'].includes(member)
+    return ['name', 'stem', 'suffix', 'anchor', 'root', 'drive'].includes(member)
       ? text
       : { kind: 'method', receiver: value, name: member };
   }
 
   if (value.kind === 'opaque-path') {
+    if (member === 'parent') {
+      return value;
+    }
+
+    if (['name', 'suffix', 'stem', 'anchor', 'root'].includes(member)) {
+      return text;
+    }
+
     return { kind: 'method', receiver: value, name: member };
   }
 
@@ -133,6 +193,49 @@ const instanceMember = (value: Value, member: string): Value | null => {
   return null;
 };
 
+const symbolMember = (value: Extract<Value, { kind: 'symbol' }>, member: string): Value => {
+  const name = `${value.name}.${member}`;
+
+  if (
+    member === 'default' &&
+    [
+      'fs',
+      'fs.promises',
+      'path',
+      'child_process',
+      'os',
+      'util',
+      'crypto',
+      'module',
+      'process',
+      'url',
+      'buffer',
+      'querystring',
+      'assert',
+    ].includes(value.name)
+  ) {
+    return value;
+  }
+
+  if (['buffer.Buffer', 'url.URL', 'url.URLSearchParams'].includes(name)) {
+    return symbol(member);
+  }
+
+  if (name === 'module.Module' || name === 'assert.strict') {
+    return value;
+  }
+
+  if (name === 'require.path' || name === 'require.main.filename') {
+    return text;
+  }
+
+  if (name === 'process.env' || name === 'Bun.env') {
+    return { kind: 'environment' };
+  }
+
+  return dataProperties.has(name) ? data : symbol(name);
+};
+
 const namedMember = (value: Value, member: string, language: CodeLanguage): Value => {
   if (value.kind === 'builtin' && value.name === 'python-type' && member === '__name__') {
     return text;
@@ -142,20 +245,15 @@ const namedMember = (value: Value, member: string, language: CodeLanguage): Valu
     return failInspection('Runtime reflection is not inspected.');
   }
 
-  const special = instanceMember(value, member);
+  const special =
+    value.kind === 'directory-entry' ? entryMember(value, member) : instanceMember(value, member);
 
   if (special !== null) {
     return special;
   }
 
   if (value.kind === 'symbol') {
-    const name = `${value.name}.${member}`;
-
-    if (name === 'process.env' || name === 'Bun.env') {
-      return { kind: 'environment' };
-    }
-
-    return dataProperties.has(name) ? data : symbol(name);
+    return symbolMember(value, member);
   }
 
   if (value.kind === 'builtin') {
@@ -163,6 +261,8 @@ const namedMember = (value: Value, member: string, language: CodeLanguage): Valu
   }
 
   if (
+    value.kind === 'file-set' ||
+    value.kind === 'promise' ||
     value.kind === 'path' ||
     value.kind === 'file' ||
     value.kind === 'archive' ||
@@ -170,6 +270,30 @@ const namedMember = (value: Value, member: string, language: CodeLanguage): Valu
     value.kind === 'bun-file' ||
     value.kind === 'image'
   ) {
+    return { kind: 'method', receiver: value, name: member };
+  }
+
+  return selectedMember(value, member, language);
+};
+
+const selectedMember = (value: Value, member: string, language: CodeLanguage): Value => {
+  if (
+    value.kind === 'data' &&
+    value.containers !== undefined &&
+    language !== 'python' &&
+    !(value.incomplete === true && ['toFixed', 'toPrecision', 'toLocaleString'].includes(member)) &&
+    value.containers.every((item) => item.kind === 'object')
+  ) {
+    const results = value.containers.map((item) => dataMember(item, member, language));
+
+    if (value.incomplete === true) {
+      results.push(data);
+    }
+
+    return joinValues(results);
+  }
+
+  if (language !== 'python' && callableSequence(value, member)) {
     return { kind: 'method', receiver: value, name: member };
   }
 
@@ -227,6 +351,65 @@ const PYTHON_DATA_PROPERTIES: ReadonlySet<string> = new Set([
   'params',
 ]);
 
+const JS_DATA_METHODS = new Set([
+  'map',
+  'then',
+  'catch',
+  'finally',
+  'entries',
+  'at',
+  'filter',
+  'forEach',
+  'some',
+  'every',
+  'find',
+  'findIndex',
+  'findLastIndex',
+  'findLast',
+  'flatMap',
+  'reduce',
+  'sort',
+  'reverse',
+  'toUpperCase',
+  'toLowerCase',
+  'slice',
+  'concat',
+  'flat',
+  'indexOf',
+  'lastIndexOf',
+  'charAt',
+  'charCodeAt',
+  'codePointAt',
+  'localeCompare',
+  'padStart',
+  'padEnd',
+  'repeat',
+  'trimStart',
+  'trimEnd',
+  'normalize',
+  'toLocaleString',
+  'includes',
+  'startsWith',
+  'endsWith',
+  'join',
+  'split',
+  'trim',
+  'replace',
+  'replaceAll',
+  'toString',
+  'toFixed',
+  'toPrecision',
+  'match',
+  'matchAll',
+  'test',
+  'search',
+  'push',
+  'unshift',
+  'shift',
+  'pop',
+  'splice',
+]);
+
 const dataMember = (value: Value, member: string, language: CodeLanguage): Value => {
   if (value.kind === 'environment') {
     environmentName({ kind: 'string', value: member });
@@ -234,11 +417,25 @@ const dataMember = (value: Value, member: string, language: CodeLanguage): Value
     return data;
   }
 
-  if (member === 'length' && isData(value)) {
+  if (
+    member === 'length' &&
+    language !== 'python' &&
+    (value.kind === 'list' || value.kind === 'string')
+  ) {
+    return sizeOf(value, false);
+  }
+
+  if (member === 'length' && isData(value) && value.kind !== 'object') {
     return data;
   }
 
   if (value.kind === 'object' && language !== 'python') {
+    if (value.opaque === true) {
+      requireData([value]);
+
+      return possibleItem(value);
+    }
+
     return value.entries.get(member) ?? data;
   }
 
@@ -252,57 +449,8 @@ const dataMember = (value: Value, member: string, language: CodeLanguage): Value
   }
 
   if (isData(value)) {
-    if (
-      value.kind === 'data' &&
-      language !== 'python' &&
-      ![
-        'map',
-        'at',
-        'filter',
-        'forEach',
-        'some',
-        'every',
-        'find',
-        'flatMap',
-        'reduce',
-        'sort',
-        'toUpperCase',
-        'toLowerCase',
-        'slice',
-        'concat',
-        'flat',
-        'indexOf',
-        'lastIndexOf',
-        'charAt',
-        'charCodeAt',
-        'codePointAt',
-        'localeCompare',
-        'padStart',
-        'padEnd',
-        'repeat',
-        'trimStart',
-        'trimEnd',
-        'normalize',
-        'toLocaleString',
-        'includes',
-        'startsWith',
-        'endsWith',
-        'join',
-        'split',
-        'trim',
-        'replace',
-        'replaceAll',
-        'toString',
-        'toFixed',
-        'toPrecision',
-        'match',
-        'search',
-        'push',
-        'pop',
-        'splice',
-      ].includes(member)
-    ) {
-      return data;
+    if (value.kind === 'data' && language !== 'python' && !JS_DATA_METHODS.has(member)) {
+      return possibleItem(value);
     }
 
     return { kind: 'method', receiver: value, name: member };

@@ -1,3 +1,6 @@
+import { STARTUP_VARIABLES } from '../interpreter-startup';
+import type { ShellInvocation } from './types';
+
 // Command names that a shell resolves to the same program as a canonical name. Rules match the
 // canonical name, so `gdd`, `gln`, `DD`, and `Rm` get the checks of `dd`, `ln`, and `rm`. The
 // default macOS file system ignores case, and Homebrew installs GNU tools with a `g` prefix.
@@ -84,4 +87,32 @@ const canonicalHead = (name: string): string => {
   return lower.startsWith('g') && GNU_BASE.has(lower.slice(1)) ? lower.slice(1) : name;
 };
 
-export { canonicalHead };
+// A basename suffices for *applying* a restriction. Only a normal lookup or
+// a system path can support a claim that the executable has no write effects.
+const standardExecutable = (command: ShellInvocation): boolean => {
+  const [word] = command.words;
+
+  if (word?.kind !== 'literal') {
+    return false;
+  }
+
+  const system = word.value === `/bin/${command.head}` || word.value === `/usr/bin/${command.head}`;
+
+  if (
+    !system &&
+    word.value !== command.head &&
+    !(GNU_BASE.has(command.head) && word.value === `g${command.head}`)
+  ) {
+    return false;
+  }
+
+  for (const [key, value] of command.bindings) {
+    if (value.inherited !== true && (key === 'PATH' || STARTUP_VARIABLES.has(key))) {
+      return false;
+    }
+  }
+
+  return true;
+};
+
+export { canonicalHead, standardExecutable };

@@ -1,4 +1,5 @@
 import type { ShellInvocation, ShellWord } from '../bash';
+import { heredocSource } from '../bash/heredoc';
 import { hasScriptOperand, SHELL_WRAPPER_HEADS } from '../bash/wrappers';
 import { denoPlan } from './interpreter/deno';
 import {
@@ -19,7 +20,10 @@ import { isInteractiveFlag, isScriptPath, optionKind, pythonOption } from './int
 import type { CodeLanguage } from './types';
 import { uvInvocation, UV_ENVIRONMENT_GUIDANCE } from './uv';
 
-type CarrierInvocation = Pick<ShellInvocation, 'head' | 'words' | 'tokens' | 'redirects'>;
+type CarrierInvocation = Pick<
+  ShellInvocation,
+  'head' | 'words' | 'tokens' | 'redirects' | 'bindings'
+>;
 
 type CodeInput =
   | {
@@ -47,29 +51,161 @@ const interpreterLanguage = (head: string): CodeLanguage | null => {
   return family === null ? null : familyLanguage(family);
 };
 
-const argumentValues = (words: readonly ShellWord[]): readonly (string | null)[] | null => {
+// Only expand literal path components, with a fixed ceiling on both depth
+// and output. No ranges, wildcards, quotes, variables or substitutions.
+const bracePaths = (word: ShellWord): string[] | null => {
   if (
-    words.some(
-      (word) =>
-        word.kind !== 'literal' &&
-        !(
-          word.quoted &&
-          (word.kind === 'trusted-temp-path' ||
-            /^\$(?:[a-zA-Z_][a-zA-Z0-9_]*|\{[a-zA-Z_][a-zA-Z0-9_]*\})$/u.test(word.value))
-        ),
-    )
+    word.quoted ||
+    word.source !== word.value ||
+    word.source.length > 2048 ||
+    !word.source.includes('{') ||
+    !/^[a-zA-Z0-9_./{},-]+$/u.test(word.source)
   ) {
     return null;
   }
 
-  return words.map((word) => (word.kind === 'literal' ? word.value : null));
+  let cursor = 0;
+
+  const group = (depth: number): string[] | null => {
+    if (depth > 8) {
+      return null;
+    }
+
+    let result = [''];
+
+    while (cursor < word.source.length) {
+      const part = word.source[cursor];
+
+      if (part === ',' || part === '}') {
+        break;
+      }
+
+      if (part === '{') {
+        cursor += 1;
+        const choices: string[] = [];
+        let count = 0;
+
+        for (;;) {
+          const choice = group(depth + 1);
+
+          if (choice === null || choice.includes('') || choices.length + choice.length > 128) {
+            return null;
+          }
+
+          choices.push(...choice);
+          count += 1;
+          const delimiter = word.source[cursor];
+          cursor += 1;
+
+          if (delimiter === '}') {
+            break;
+          }
+
+          if (delimiter !== ',') {
+            return null;
+          }
+        }
+
+        if (count < 2 || result.length * choices.length > 128) {
+          return null;
+        }
+
+        result = result.flatMap((prefix) => choices.map((suffix) => prefix + suffix));
+      } else {
+        const start = cursor;
+
+        while (cursor < word.source.length && !'{},'.includes(word.source[cursor] ?? '')) {
+          cursor += 1;
+        }
+
+        const literal = word.source.slice(start, cursor);
+        result = result.map((prefix) => prefix + literal);
+      }
+    }
+
+    return result;
+  };
+
+  const values = group(0);
+
+  return cursor === word.source.length ? values : null;
 };
 
-const standardInput = (invocation: CarrierInvocation, language: CodeLanguage): CodeInput => {
-  const entry = invocation.words.findIndex((word) =>
-    ['-', '/dev/stdin', '/dev/fd/0'].includes(word.value),
-  );
+const argumentValues = (words: readonly ShellWord[]): readonly (string | null)[] | null => {
+  const result: (string | null)[] = [];
 
+  for (const word of words) {
+    if (word.kind === 'literal') {
+      result.push(word.value);
+    } else if (
+      word.quoted &&
+      (word.kind === 'trusted-temp-path' ||
+        /^\$(?:[a-zA-Z_][a-zA-Z0-9_]*|\{[a-zA-Z_][a-zA-Z0-9_]*\})$/u.test(word.value))
+    ) {
+      result.push(null);
+    } else {
+      const values = bracePaths(word);
+
+      if (values === null || result.length + values.length > 128) {
+        return null;
+      }
+
+      result.push(...values);
+    }
+  }
+
+  return result;
+};
+
+const STDIN_ENTRIES = new Set(['-', '/dev/stdin', '/dev/fd/0']);
+
+const pythonStdin = (source: string, skipHeader: boolean): string | null => {
+  // The coding cookie affects byte decoding before Python tokenizes the file.
+  // Only analyze source that the interpreter will decode as UTF-8 or ASCII.
+  const body = skipHeader ? source.replace(/^[^\r\n]*(?:\r\n?|\n|$)/u, '\n') : source;
+  const lines = body.split(/\r\n?|\n/u, 3).slice(skipHeader ? 1 : 0, skipHeader ? 3 : 2);
+
+  for (const line of lines) {
+    const encoding = /^[\uFEFF \t\f]*#.*?coding[:=][ \t]*(?<encoding>[\w.-]+)/u.exec(line)
+      ?.groups?.['encoding'];
+
+    if (encoding !== undefined && !/^(?:utf[-_]?8|ascii|us-ascii)$/iu.test(encoding)) {
+      return null;
+    }
+  }
+
+  return body;
+};
+
+const stdinArguments = (
+  language: CodeLanguage,
+  operand: string | undefined,
+  trailing: readonly (string | null)[],
+) => {
+  if (language === 'python') {
+    return [operand ?? '', ...trailing];
+  }
+
+  return operand === undefined ? [null] : [null, operand, ...trailing];
+};
+
+const stdinBytes = (
+  input: CarrierInvocation['redirects'][number] | undefined,
+  bindings: CarrierInvocation['bindings'],
+): string | null => {
+  if (input?.op === '<<' && input.heredoc !== undefined) {
+    return heredocSource(input.heredoc, bindings);
+  }
+
+  return input?.op === '<<<' && input.target.kind === 'literal' ? input.target.value : null;
+};
+
+const standardInput = (
+  invocation: CarrierInvocation,
+  language: CodeLanguage,
+  entry = -1,
+  skipHeader = false,
+): CodeInput => {
   const trailing = argumentValues(entry === -1 ? [] : invocation.words.slice(entry + 1));
 
   if (trailing === null) {
@@ -78,7 +214,11 @@ const standardInput = (invocation: CarrierInvocation, language: CodeLanguage): C
     );
   }
 
-  const argv = language === 'python' ? ['-', ...trailing] : [null, '-', ...trailing];
+  // With no explicit "-" Python sets argv[0] to the empty string and
+  // Node supplies only the executable. A device operand keeps its name.
+  const operand = invocation.words[entry]?.value;
+
+  const argv = stdinArguments(language, operand, trailing);
 
   const inputs = invocation.redirects.filter((redirect) =>
     ['<<', '<<<', '<', '<&'].includes(redirect.op),
@@ -94,19 +234,24 @@ const standardInput = (invocation: CarrierInvocation, language: CodeLanguage): C
     return irrelevant;
   }
 
-  if (input?.op === '<<' && input.heredoc !== undefined) {
-    if (!input.heredoc.quoted && /[$`\\]/u.test(input.heredoc.content)) {
-      return blocked('Unquoted interpreter heredoc can change during shell expansion.');
-    }
+  const decoded = stdinBytes(input, invocation.bindings);
 
-    return { kind: 'source', language, source: input.heredoc.content, argv };
+  if (decoded === null) {
+    return blocked(
+      input?.op === '<<'
+        ? 'Unquoted interpreter heredoc can change during shell expansion. Quote its delimiter or use a known scalar binding.'
+        : 'Interpreter input bytes are not available for inspection.',
+    );
   }
 
-  if (input?.op === '<<<' && input.target.kind === 'literal') {
-    return { kind: 'source', language, source: input.target.value, argv };
-  }
+  const source =
+    language === 'python'
+      ? pythonStdin(decoded, skipHeader && operand?.startsWith('/') === true)
+      : decoded;
 
-  return blocked('Interpreter input bytes are not available for inspection.');
+  return source === null
+    ? blocked('Python stdin needs a verified source encoding.')
+    : { kind: 'source', language, source, argv };
 };
 
 // These options own the following token. Other runner flags do not need approval.
@@ -267,19 +412,37 @@ const sourceInput = (
 
 const entryInput = (
   invocation: CarrierInvocation,
-  token: string,
-  next: string | undefined,
+  index: number,
   language: CodeLanguage,
+  state: ScanState,
 ): CodeInput | null => {
-  if (['-', '/dev/stdin', '/dev/fd/0'].includes(token)) {
-    return standardInput(invocation, language);
+  const token = invocation.words[index]?.value ?? '';
+
+  if (STDIN_ENTRIES.has(token)) {
+    return standardInput(invocation, language, index, state.skipHeader);
   }
 
-  if (token === '--') {
-    return next === '-' ? standardInput(invocation, language) : irrelevant;
+  if (token !== '--') {
+    return token.startsWith('-') ? null : irrelevant;
   }
 
-  return token.startsWith('-') ? null : irrelevant;
+  const next = invocation.words[index + 1];
+
+  if (next === undefined) {
+    return state.testMode ? irrelevant : standardInput(invocation, language);
+  }
+
+  if (
+    next.kind !== 'literal' &&
+    !state.testMode &&
+    invocation.redirects.some((r) => ['<<', '<<<'].includes(r.op))
+  ) {
+    return blocked('A computed script name may select standard input.');
+  }
+
+  return STDIN_ENTRIES.has(next.value)
+    ? standardInput(invocation, language, index + 1, state.skipHeader)
+    : irrelevant;
 };
 
 // A script operand that starts with a literal path character cannot become an option.
@@ -292,6 +455,7 @@ interface ScanState {
   computed: boolean;
   paths: FlagPaths;
   startup: boolean;
+  skipHeader?: boolean;
   testMode: boolean;
 }
 
@@ -382,13 +546,17 @@ const scanPython = (invocation: CarrierInvocation, state: ScanState, index: numb
   const args = invocation.words.slice(1);
   const token = args[index]?.value ?? '';
   const next = args[index + 1];
-  const entry = entryResult(invocation, state, token, next, 'python');
+  const entry = entryResult(invocation, state, index, 'python');
 
   if (entry !== null) {
     return entry;
   }
 
   const option = pythonOption(token);
+
+  if (option.kind === 'flags' && /^-[bBdEhIOPqsSuvVx?]*x/u.test(token)) {
+    state.skipHeader = true;
+  }
 
   if (option.kind === 'source') {
     const prefix = option.prefix === token ? '' : option.prefix;
@@ -460,11 +628,10 @@ const STDIN_CONTEXT = 'Inline stdin source has unverified interpreter startup op
 const entryResult = (
   invocation: CarrierInvocation,
   state: ScanState,
-  token: string,
-  next: ShellWord | undefined,
+  index: number,
   language: CodeLanguage,
 ): ScanResult | null => {
-  const entry = entryInput(invocation, token, next?.value, language);
+  const entry = entryInput(invocation, index + 1, language, state);
 
   return entry === null
     ? null
@@ -556,7 +723,7 @@ const scanLiteral = (
     return { skip: 0, input: null };
   }
 
-  const entry = entryResult(invocation, state, token, next, language);
+  const entry = entryResult(invocation, state, index, language);
 
   if (entry !== null) {
     return entry;
@@ -621,7 +788,11 @@ const denoInput = (invocation: CarrierInvocation, depth: number): CodeInput => {
   }
 
   if (plan.kind === 'stdin') {
-    return standardInput(invocation, 'typescript');
+    return standardInput(
+      invocation,
+      'typescript',
+      invocation.words.findIndex((word) => word.value === '-'),
+    );
   }
 
   // `deno x tsx -e code` runs a package binary the way npx does.
@@ -759,6 +930,7 @@ const forwardedInput = (
     words,
     tokens: words.map((word) => word.value),
     redirects: invocation.redirects,
+    bindings: invocation.bindings,
   };
 
   const input = interpreterInput(child, depth + 1);

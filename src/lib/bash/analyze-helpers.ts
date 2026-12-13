@@ -1,21 +1,82 @@
-import type { AssignmentPrefix } from 'unbash';
+import { homedir } from 'node:os';
 
+import type { AssignmentPrefix, Command, ParsedScript, SyntaxNode } from 'unbash';
+
+import { hookTemporaryDirectory } from '../environment';
 import { newTrustedTemp, type TempKind } from './temp-taint';
-import type { ShellInvocation, ShellProgram, ShellWord, SourceRange } from './types';
+import { inheritedTemporaryDirectory } from './tmpdir';
+import type {
+  BashAnalysisOptions,
+  ShellInvocation,
+  ShellProgram,
+  ShellWord,
+  SourceRange,
+} from './types';
 import {
   SEGMENT_PLACEHOLDER,
   backgroundPidWord,
+  emptyEnvironment,
+  bindInheritedLiteral,
   boundWord,
   type Environment,
   staticGeneratedValue,
   wordIsStatic,
 } from './values';
 
+// Only a direct foreground command finishes before a subsequent redirect.
+// Stop at pipelines, loops, traps, functions and all nested shell sources.
+const sequentialCommands = (script: ParsedScript): ReadonlySet<Command> => {
+  const commands = new Set<Command>();
+
+  const visit = (node: SyntaxNode): void => {
+    if (node.type === 'Command') {
+      commands.add(node);
+    } else if (node.type === 'AndOr' || (node.type === 'Pipeline' && node.commands.length === 1)) {
+      for (const child of node.commands) {
+        visit(child);
+      }
+    } else if (node.type === 'Redirected') {
+      visit(node.command);
+    }
+  };
+
+  for (const statement of script.commands) {
+    if (statement.background !== true) {
+      visit(statement.command);
+    }
+  }
+
+  return commands;
+};
+
 interface AssignmentEffect {
   readonly binding: ShellWord;
   readonly name: string;
   readonly trustedTemp: TempKind | null;
 }
+
+const initialEnvironment = (options: BashAnalysisOptions): Environment => {
+  const environment = emptyEnvironment();
+  environment.cwd = options.cwd;
+
+  bindInheritedLiteral(environment, 'HOME', options.home ?? homedir());
+
+  if (environment.cwd !== null) {
+    bindInheritedLiteral(environment, 'PWD', environment.cwd);
+  }
+
+  const tmpdir = inheritedTemporaryDirectory(options.tmpdir ?? hookTemporaryDirectory());
+
+  if (tmpdir !== null) {
+    environment.bindings.set('TMPDIR', tmpdir);
+  }
+
+  for (const [index, value] of (options.positionalArguments ?? []).entries()) {
+    bindInheritedLiteral(environment, (index + 1).toString(), value);
+  }
+
+  return environment;
+};
 
 const rangeOf = (node: { readonly pos: number; readonly end: number }): SourceRange => ({
   start: node.pos,
@@ -150,9 +211,11 @@ export {
   forgetsEveryVariable,
   globSegmentTemplate,
   hasAllowBypass,
+  initialEnvironment,
   isExactAssignmentBinding,
   parseFailureProgram,
   rangeOf,
+  sequentialCommands,
 };
 
 export type { AssignmentEffect };

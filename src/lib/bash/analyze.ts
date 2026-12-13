@@ -1,5 +1,4 @@
 import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
 import path from 'node:path';
 
 import {
@@ -17,9 +16,9 @@ import {
   type WordPart,
 } from 'unbash';
 
-import { hookTemporaryDirectory } from '../environment';
 import {
   applyAssignment,
+  initialEnvironment,
   type AssignmentEffect,
   basename,
   globSegmentTemplate,
@@ -27,6 +26,7 @@ import {
   isExactAssignmentBinding,
   parseFailureProgram,
   rangeOf,
+  sequentialCommands,
 } from './analyze-helpers';
 import {
   dynamicBinding,
@@ -34,7 +34,7 @@ import {
   joinBindings,
   visitRepeatedBindings,
 } from './bindings';
-import { changeDirectory, recordCreatedDirectories } from './cwd';
+import { changeDirectory, recordCreatedDirectories, setDirectory } from './cwd';
 import {
   environmentsAgree,
   mapsAgree,
@@ -44,11 +44,11 @@ import {
 } from './environment-merge';
 import { ExecutionInspector } from './execution';
 import { canonicalHead } from './heads';
+import { captureHeredoc } from './heredoc';
 import { collectFunctionWrites, defineAliases, removeAliases } from './scope-effects';
 import { joinStartup } from './startup';
 import { isDirectoryChange, mayChangeDirectory, mayChangeHome } from './state-effects';
 import { taintMark } from './temp-taint';
-import { inheritedTemporaryDirectory } from './tmpdir';
 import type {
   BashAnalysisOptions,
   PipelinePosition,
@@ -63,11 +63,9 @@ import type {
 import {
   DYNAMIC_VALUE,
   backgroundPidWord,
-  bindInheritedLiteral,
   boundWord,
   computedWord,
   cloneEnvironment,
-  emptyEnvironment,
   type Environment,
   isQuotedPart,
   redirectTargetWord,
@@ -89,6 +87,7 @@ import {
 } from './zsh';
 
 interface VisitContext {
+  readonly sequential?: boolean;
   readonly background?: boolean;
   readonly inspectedPipelineInput: boolean;
   readonly source: string;
@@ -126,6 +125,7 @@ class BashAnalyzer {
       this.#lastPipeRunsInShell = true;
     },
   };
+  #sequential?: ReadonlySet<Command>;
   #nextInvocationId = 1;
   #nextPipelineId = 1;
   #lastPipeRunsInShell = false;
@@ -150,23 +150,10 @@ class BashAnalyzer {
   }
 
   analyze(script: ParsedScript): ShellProgram {
-    const environment = emptyEnvironment();
-    environment.cwd = this.#options.cwd;
+    const environment = initialEnvironment(this.#options);
 
-    bindInheritedLiteral(environment, 'HOME', this.#options.home ?? homedir());
-
-    if (environment.cwd !== null) {
-      bindInheritedLiteral(environment, 'PWD', environment.cwd);
-    }
-
-    const tmpdir = inheritedTemporaryDirectory(this.#options.tmpdir ?? hookTemporaryDirectory());
-
-    if (tmpdir !== null) {
-      environment.bindings.set('TMPDIR', tmpdir);
-    }
-
-    for (const [index, value] of (this.#options.positionalArguments ?? []).entries()) {
-      bindInheritedLiteral(environment, (index + 1).toString(), value);
+    if (this.#source.includes('>')) {
+      this.#sequential = sequentialCommands(script);
     }
 
     this.#visitScript(script, environment, {
@@ -429,7 +416,7 @@ class BashAnalyzer {
 
     if (node.type === 'ArithmeticFor') {
       if (mayChangeDirectory(node.body, environment)) {
-        environment.cwd = null;
+        setDirectory(environment, null);
         environment.directoryStack = [];
       }
 
@@ -455,7 +442,7 @@ class BashAnalyzer {
       const loopEnvironment = cloneEnvironment(environment);
 
       if (mayChangeDirectory(node, environment)) {
-        loopEnvironment.cwd = null;
+        setDirectory(loopEnvironment, null);
         loopEnvironment.directoryStack = [];
       }
 
@@ -463,7 +450,9 @@ class BashAnalyzer {
         this.#visitNode(node.clause, iteration, context);
         this.#visitNode(node.body, iteration, context);
       });
-      environment.cwd = environmentsAgree([environment, loopEnvironment]).cwd;
+      const joined = environmentsAgree([environment, loopEnvironment]);
+
+      setDirectory(environment, joined.cwdChoices ?? joined.cwd);
       propagateMap(environment.bindings, joinBindings([environment, loopEnvironment]), new Set());
       propagateMap(
         environment.temps,
@@ -497,7 +486,7 @@ class BashAnalyzer {
     const changesDirectory = mayChangeDirectory(node.body, environment);
 
     if (changesDirectory) {
-      environment.cwd = null;
+      setDirectory(environment, null);
       environment.directoryStack = [];
     }
 
@@ -701,7 +690,7 @@ class BashAnalyzer {
       [name, ...suffix],
       redirects,
       rangeOf(command),
-      context,
+      this.#sequential?.has(command) === true ? { ...context, sequential: true } : context,
       false,
       executionEnvironment,
     );
@@ -738,7 +727,7 @@ class BashAnalyzer {
       assignmentEffects.some((effect) => effect.name === 'CDPATH') &&
       ['cd', 'pushd', 'command', 'builtin'].includes(invocation.head)
     ) {
-      environment.cwd = null;
+      setDirectory(environment, null);
     }
 
     changeDirectory(invocation, environment);
@@ -1383,7 +1372,7 @@ class BashAnalyzer {
         cwd: environment.cwd,
         range: rangeOf(redirect),
         ...(redirect.type === 'HereDoc' && {
-          heredoc: { content: redirect.body.text, quoted: redirect.delimiter?.quoted === true },
+          heredoc: captureHeredoc(redirect, environment.bindings),
         }),
       };
 
@@ -1426,10 +1415,12 @@ class BashAnalyzer {
     const home = environment.bindings.get('HOME');
 
     const invocation: ShellInvocation = {
+      ...(context.sequential === true && { sequential: true }),
       background: context.background === true,
       bindings: new Map(environment.bindings),
       ...(home?.kind === 'literal' && { home: home.value }),
       cwd: environment.cwd,
+      ...(environment.cwdChoices !== undefined && { cwdChoices: environment.cwdChoices }),
       startup: joinStartup(environment.startup),
       id: this.#nextInvocationId,
       head: canonicalHead(basename(executable.value)),
@@ -1617,6 +1608,7 @@ class BashAnalyzer {
         bindings: new Map(environment.bindings),
         startup: joinStartup(environment.startup),
         cwd: environment.cwd,
+        ...(environment.cwdChoices !== undefined && { cwdChoices: environment.cwdChoices }),
         id: 0,
         head: name,
         words: [],

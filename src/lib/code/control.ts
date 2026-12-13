@@ -1,11 +1,16 @@
 import type { SyntaxNode } from '@lezer/common';
 
+import { joinedDirectories, type WorkingDirectory } from '../working-directories';
 import { data, isData, requireData } from './data';
+import { inspectCountedLoop } from './evaluation/counted-loops';
+import { refineBranch } from './evaluation/guards';
+import { containersOf, joinedData, possibleItem } from './evaluation/references';
 import { dictionaryItems } from './python/dictionary';
+import { bindPythonTargets } from './python/unpack';
 import type { Scope, Scopes, ScopeSnapshot } from './scope';
 import { children, failInspection } from './syntax';
-import type { Value } from './types';
-import { textValue, unknown } from './values';
+import type { CodeLanguage, Value } from './types';
+import { revision, textValue, unknown } from './values';
 
 const Flow = { normal: 1, continue: 2, break: 4, return: 8, raise: 16 } as const;
 
@@ -16,13 +21,17 @@ const STATEMENT_FLOW: Readonly<Record<string, number>> = {
 
 interface EvaluationSnapshot {
   readonly scopes: ScopeSnapshot;
-  readonly cwd: string | null;
+  readonly cwd: WorkingDirectory;
   readonly flow: number;
 }
 
 interface ControlContext {
   readonly bindings: Scope;
+  readonly destructure: (node: SyntaxNode, value: Value) => void;
+  readonly indexedBody: (name: string, index: number, body: SyntaxNode) => void;
+  readonly beginIteration: () => void;
   readonly repeat: (body: SyntaxNode, visit: () => void) => void;
+  readonly exceptional: (visit: () => void) => EvaluationSnapshot;
   readonly snapshot: () => EvaluationSnapshot;
   readonly restore: (snapshot: EvaluationSnapshot) => void;
   readonly join: (states: readonly EvaluationSnapshot[]) => void;
@@ -35,14 +44,12 @@ const joinEvaluationStates = (
   states: readonly EvaluationSnapshot[],
   scopes: Scopes,
   accepted: number = Flow.normal,
-): { readonly cwd: string | null; readonly flow: number } => {
+): { readonly cwd: WorkingDirectory; readonly flow: number } => {
   const normal = states.filter((state) => (state.flow & accepted) > 0);
   const reaching = normal.length > 0 ? normal : states;
   scopes.join(reaching.map((state) => state.scopes));
 
-  const cwd = reaching.every((state) => state.cwd === reaching[0]?.cwd)
-    ? (reaching[0]?.cwd ?? null)
-    : null;
+  const cwd = joinedDirectories(reaching.map((state) => state.cwd));
 
   let flow = 0;
 
@@ -55,23 +62,36 @@ const joinEvaluationStates = (
   return { cwd, flow };
 };
 
-const inspectBranches = (node: SyntaxNode, context: ControlContext): void => {
+const inspectBranches = (
+  node: SyntaxNode,
+  context: ControlContext,
+  language: CodeLanguage,
+): void => {
   let before = context.snapshot();
+  let taken = before;
   const states: EvaluationSnapshot[] = [];
   let hasElse = false;
 
   for (const part of children(node)) {
     if (part.name === 'else') {
       hasElse = true;
+      taken = before;
     } else if (!['if', 'elif', '(', ')'].includes(part.name)) {
-      context.restore(before);
-
       if (part.name === 'Body' || part.name === 'Block' || part.name.endsWith('Statement')) {
+        context.restore(taken);
         context.statement(part);
         states.push(context.snapshot());
       } else {
-        requireData([context.evaluate(part)]);
-        before = context.snapshot();
+        context.restore(before);
+        const predicate = context.evaluate(part);
+
+        if (predicate.kind !== 'closure' && predicate.kind !== 'closure-set') {
+          requireData([predicate]);
+        }
+
+        const edges = refineBranch(part, context, language);
+        before = edges.no;
+        taken = edges.yes;
       }
     }
   }
@@ -109,7 +129,7 @@ const forgetLoopWrites = (node: SyntaxNode, context: ControlContext): void => {
         const previous = context.bindings.get(context.text(part));
         context.bindings.assign(
           context.text(part),
-          previous !== undefined && isData(previous) ? data : unknown,
+          previous !== undefined && isData(previous) ? joinedData([data, previous]) : unknown,
         );
       }
     }
@@ -118,10 +138,12 @@ const forgetLoopWrites = (node: SyntaxNode, context: ControlContext): void => {
   if (node.name === 'CallExpression' || node.name === 'MemberExpression') {
     for (const part of parts) {
       if (part.name === 'VariableName') {
-        const value = context.bindings.get(context.text(part));
+        const value = context.bindings.get(context.text(part)) ?? unknown;
 
-        if (value?.kind === 'list' || value?.kind === 'object') {
-          value.opaque = true;
+        // Forgetting a position is an analysis step. Only a real write
+        // should change a revision or trip a lazy input guard.
+        for (const container of containersOf(value)) {
+          container.opaque = true;
         }
       }
     }
@@ -132,47 +154,6 @@ const forgetLoopWrites = (node: SyntaxNode, context: ControlContext): void => {
   }
 };
 
-const bindTarget = (target: SyntaxNode, value: Value, context: ControlContext): void => {
-  if (target.name === 'ArrayPattern') {
-    if (
-      children(target).some((part) => !['[', ']', ',', 'VariableDefinition'].includes(part.name))
-    ) {
-      return failInspection('Destructuring defaults or nested patterns are not inspected.');
-    }
-
-    const names = children(target).filter((part) => part.name === 'VariableDefinition');
-
-    for (const [index, name] of names.entries()) {
-      context.bindings.set(
-        context.text(name),
-        value.kind === 'list' ? (value.items[index] ?? data) : data,
-      );
-    }
-  } else {
-    context.bindings.set(context.text(target), value);
-  }
-};
-
-const TUPLE_TARGETS = new Set(['TupleExpression', 'ParenthesizedExpression', 'ArrayExpression']);
-
-const checkTargets = (targets: readonly SyntaxNode[]): void => {
-  if (targets.length === 0) {
-    return failInspection('Only simple iteration bindings are inspected.');
-  }
-
-  for (const target of targets) {
-    if (TUPLE_TARGETS.has(target.name)) {
-      checkTargets(
-        children(target).filter((part) => !['(', ')', '[', ']', ','].includes(part.name)),
-      );
-    } else if (!['VariableName', 'VariableDefinition', 'ArrayPattern'].includes(target.name)) {
-      return failInspection('Only simple iteration bindings are inspected.');
-    }
-  }
-};
-
-// Python allows several comma-separated targets and nested tuple targets, such as
-// "for i, (a, b) in ...". Each position reads the matching literal item, else inert data.
 const bindTargets = (
   targets: readonly SyntaxNode[],
   value: Value,
@@ -180,24 +161,19 @@ const bindTargets = (
 ): void => {
   const [only] = targets;
 
-  if (targets.length === 1 && only !== undefined && !TUPLE_TARGETS.has(only.name)) {
-    bindTarget(only, value, context);
+  if (
+    targets.length === 1 &&
+    only !== undefined &&
+    ['VariableDefinition', 'ArrayPattern', 'ObjectPattern'].includes(only.name)
+  ) {
+    context.destructure(only, value);
 
     return;
   }
 
-  const items =
-    targets.length === 1 && only !== undefined
-      ? children(only).filter((part) => !['(', ')', '[', ']', ','].includes(part.name))
-      : targets;
-
-  for (const [index, target] of items.entries()) {
-    bindTargets(
-      [target],
-      value.kind === 'list' && value.opaque !== true ? (value.items[index] ?? data) : data,
-      context,
-    );
-  }
+  bindPythonTargets(targets, value, (target, item) => {
+    context.bindings.set(context.text(target), item);
+  });
 };
 
 const containsLoopJump = (node: SyntaxNode): boolean =>
@@ -232,14 +208,47 @@ const iterationValues = (iterable: Value): readonly Value[] => {
   }
 
   if (
-    ['data', 'text', 'string', 'list', 'object', 'file', 'builtin'].includes(iterable.kind) ||
+    [
+      'data',
+      'text',
+      'string',
+      'string-set',
+      'counter',
+      'list',
+      'object',
+      'file',
+      'file-set',
+      'builtin',
+    ].includes(iterable.kind) ||
     (iterable.kind === 'symbol' && iterable.name === 'sys.stdin')
   ) {
-    return [data];
+    return [possibleItem(iterable)];
   }
 
   return failInspection('Iteration needs bounded literals or inert JSON data.');
 };
+
+const iterationKeys = (value: Value): readonly Value[] => {
+  requireData([value]);
+
+  if (value.kind === 'object' && value.opaque !== true) {
+    return Object.keys(Object.fromEntries(value.entries)).map((key) => textValue(key));
+  }
+
+  if (value.kind === 'list' && value.opaque !== true && value.unordered !== true) {
+    return value.items.map((_, index) => textValue(String(index)));
+  }
+
+  return [data];
+};
+
+const mayRepeat = (iterable: Value, body: SyntaxNode | undefined): boolean =>
+  !['list', 'object', 'dictionary-view'].includes(iterable.kind) ||
+  (iterable.kind === 'dictionary-view' &&
+    (iterable.receiver.kind === 'data' || iterable.receiver.opaque === true)) ||
+  ((iterable.kind === 'list' || iterable.kind === 'object') && iterable.opaque === true) ||
+  (iterable.kind === 'list' && iterable.unordered === true) ||
+  (body !== undefined && containsLoopJump(body));
 
 const iterate = (
   targets: readonly SyntaxNode[],
@@ -247,15 +256,15 @@ const iterate = (
   context: ControlContext,
   visit: () => void,
   body?: SyntaxNode,
+  keys = false,
 ): void => {
-  checkTargets(targets);
-
   if (input === undefined) {
     return failInspection('Only simple iteration bindings are inspected.');
   }
 
-  const iterable = context.evaluate(input);
-  const values = iterationValues(iterable);
+  const source = context.evaluate(input);
+  const iterable = !keys && source.kind === 'builtin' ? (source.collection ?? source) : source;
+  const values = keys ? iterationKeys(iterable) : iterationValues(iterable);
 
   if (values.length > 128) {
     return failInspection('Iteration needs bounded literals or inert JSON data.');
@@ -266,15 +275,12 @@ const iterate = (
 
   const container = iterable.kind === 'dictionary-view' ? iterable.receiver : iterable;
 
-  const repeated =
-    !['list', 'object', 'dictionary-view'].includes(iterable.kind) ||
-    ((iterable.kind === 'list' || iterable.kind === 'object') && iterable.opaque === true) ||
-    (iterable.kind === 'list' && iterable.unordered === true) ||
-    (body !== undefined && containsLoopJump(body));
+  const initial = revision(container);
+  const repeated = mayRepeat(iterable, body);
 
   // Empty bodies are also checked; unreachable syntax cannot hide operations.
   for (const value of values.length === 0 ? [unknown] : values) {
-    context.restore({ ...context.snapshot(), flow: Flow.normal });
+    context.beginIteration();
     bindTargets(targets, value, context);
 
     if (repeated) {
@@ -283,7 +289,7 @@ const iterate = (
       visit();
     }
 
-    if ((container.kind === 'list' || container.kind === 'object') && container.opaque === true) {
+    if (revision(container) !== initial) {
       failInspection('Mutation of an iterated container changes the iteration bounds.');
     }
 
@@ -358,6 +364,10 @@ const inspectForSpec = (
     return failInspection('Unbounded JavaScript loop.');
   }
 
+  if (inspectCountedLoop(initStatement, testClause, updateClause, block, context)) {
+    return;
+  }
+
   context.repeat(node, () => {
     evaluateDataNodes(testClause, context);
     context.statement(block);
@@ -375,17 +385,17 @@ const inspectLoop = (node: SyntaxNode, context: ControlContext): void => {
     return;
   }
 
-  const spec = parts.find((part) => part.name === 'ForOfSpec');
+  const spec = parts.find((part) => part.name === 'ForOfSpec' || part.name === 'ForInSpec');
 
   if (spec !== undefined) {
     const fields = children(spec);
     const [, declaration, target, operator, input] = fields;
-    const block = parts.at(2);
+    const block = parts.at(-1);
 
     if (
       fields.length !== 6 ||
       !['const', 'let'].includes(declaration?.name ?? '') ||
-      operator?.name !== 'of' ||
+      (operator?.name !== 'of' && operator?.name !== 'in') ||
       block === undefined
     ) {
       return failInspection('Unsupported JavaScript iteration form.');
@@ -399,6 +409,7 @@ const inspectLoop = (node: SyntaxNode, context: ControlContext): void => {
         context.statement(block);
       },
       block,
+      operator.name === 'in',
     );
 
     return;
@@ -412,7 +423,7 @@ const inspectLoop = (node: SyntaxNode, context: ControlContext): void => {
   }
 
   iterate(
-    parts.slice(1, index).filter((part) => part.name !== ','),
+    parts.slice(1, index),
     parts[index + 1],
     context,
     () => {

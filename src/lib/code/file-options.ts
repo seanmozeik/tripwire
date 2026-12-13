@@ -26,7 +26,7 @@ const validateReadOptions = (name: string, args: readonly Value[]): void => {
     return;
   }
 
-  if (options.kind !== 'object') {
+  if (options.kind !== 'object' || options.opaque === true) {
     return failInspection('Read options are unresolved.');
   }
 
@@ -60,7 +60,7 @@ const validateWriteOptions = (name: string, args: readonly Value[]): void => {
     return;
   }
 
-  if (options.kind !== 'object') {
+  if (options.kind !== 'object' || options.opaque === true) {
     return failInspection('Write options are unresolved.');
   }
 

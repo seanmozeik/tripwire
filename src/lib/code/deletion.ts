@@ -3,6 +3,7 @@ import type { SyntaxNode } from '@lezer/common';
 import { requireData, data } from './data';
 import { children, failInspection } from './syntax';
 import type { Value } from './types';
+import { invalidateContainer } from './values';
 
 interface DeleteContext {
   readonly text: (node: SyntaxNode) => string;
@@ -26,9 +27,7 @@ const deleteTargets = (parts: readonly SyntaxNode[], context: DeleteContext): vo
       const container = context.evaluate(base);
       requireData([container, ...index.map((part) => context.evaluate(part))]);
 
-      if (container.kind === 'list' || container.kind === 'object') {
-        container.opaque = true;
-      }
+      invalidateContainer(container);
     } else {
       return failInspection('Unsupported delete target.');
     }

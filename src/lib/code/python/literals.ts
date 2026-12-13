@@ -5,6 +5,12 @@ import { textValue, valueString } from '../values';
 
 const literalValue = (source: string, language: CodeLanguage): Value => {
   if (language === 'python' && /^(?:b|br|rb)["']/iu.test(source)) {
+    // Bytes literals preserve Unicode escapes as bytes. Do not use the
+    // Unicode string decoder to recover executable input from those forms.
+    if (/\\[uUN]/u.test(source)) {
+      return { kind: 'bytes' };
+    }
+
     return { kind: 'bytes', value: stringLiteral(source.replace(/b/iu, ''), language) };
   }
 

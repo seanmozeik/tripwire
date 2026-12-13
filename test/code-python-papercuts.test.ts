@@ -1,5 +1,6 @@
 import * as bunTest from 'bun:test';
 
+import { decide } from '../src/dispatch';
 import { analyzeCode } from '../src/lib/code/analyze';
 
 bunTest.describe('Python data operation regressions', () => {
@@ -37,14 +38,35 @@ bunTest.describe('Python data operation regressions', () => {
   });
 
   bunTest.test.each([
+    ['import os; os.unlink("a" if True else "/protected")', 'a'],
+    ['import os; os.unlink("/protected"[0:3])', '/pr'],
+  ] as const)('checks the resolved deletion target of %s', (code, target) => {
+    const cwd = '/tripwire-policy-fixture';
+    const report = analyzeCode('python', code, [], cwd);
+
+    bunTest.expect(report.gap).toBeNull();
+    bunTest
+      .expect(report.operations)
+      .toEqual([bunTest.expect.objectContaining({ kind: 'delete', path: target })]);
+
+    const verdict = decide({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'python',
+      cwd,
+      tool_input: { code },
+    });
+
+    bunTest.expect(verdict.kind).toBe('deny');
+    bunTest.expect(verdict.message).toContain('delete outside a verified safe scope');
+  });
+
+  bunTest.test.each([
     'from collections import Counter; import os; Counter(os.unlink)',
     'from collections import Counter; import os; Counter([]).most_common(os.unlink)',
     'import collections; collections.defaultdict(print)',
-    'import os; os.unlink("a" if True else "/protected")',
     'import os; print("a" if True else os.system("id"))',
     'import os; print("a" if os.system("id") else "b")',
     'import os; print("abc"[:os.system("id")])',
-    'import os; os.unlink("/protected"[0:3])',
   ])('does not authorize effects through data: %s', (source) => {
     bunTest
       .expect(analyzeCode('python', source, [], '/tripwire-policy-fixture').gap)

@@ -259,7 +259,7 @@ bunTest.describe('directories made by mkdir -p in the same program', () => {
     for (const command of [
       `cd ${fixtureRoot}/missing && printf x > a.txt`,
       `mkdir -p ${scratch}/other && cd ${scratch}/missing && printf x > a.txt`,
-      `mkdir ${scratch}/plain && cd ${scratch}/plain && printf x > a.txt`,
+      `mkdir ${scratch}/missing-parent/child && cd ${scratch}/missing-parent/child && printf x > a.txt`,
       `mkdir -p ${fixtureRoot}/blocker/sub && cd ${fixtureRoot}/blocker/sub && printf x > a.txt`,
       `mkdir -p "$UNKNOWN" ${scratch}/listed && cd ${scratch}/listed && printf x > a.txt`,
       `mkdir -p ${scratch}/up/../side && cd ${scratch}/side && printf x > a.txt`,

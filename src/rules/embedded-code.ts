@@ -1,47 +1,60 @@
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 
-import { isSafePathTarget, type ShellProgram } from '../lib/bash';
+import { expandCandidates, isSafePathTarget, type ShellProgram } from '../lib/bash';
+import { heredocChoices } from '../lib/bash/heredoc';
 import { UNKNOWN_STARTUP } from '../lib/bash/startup';
 import { analyzeCode } from '../lib/code/analyze';
 import { interpreterInput } from '../lib/code/carriers';
 import type { FlagPaths } from '../lib/code/interpreter/flags';
+import type { InspectionContext } from '../lib/code/interpreter/host-store';
 import { capitalizedLauncher, runtimeFamily } from '../lib/code/interpreter/names';
+import {
+  inheritedHome,
+  uncertainContext,
+  type InlineReads,
+} from '../lib/code/interpreter/read-only';
+import type { PrepareCommand } from '../lib/code/interpreter/repository-read';
 import { resolvePackageJsonModule } from '../lib/code/package-json-module';
 import { processEnvironmentReason } from '../lib/code/process-environment';
 import type { CodeLanguage, CodeOperation } from '../lib/code/types';
 import type { ReviewedModule, SafePathsConfig } from '../lib/config';
 import { allow, deny, merge, warn, type Decision } from '../lib/decision';
-import { STARTUP_VARIABLES } from '../lib/interpreter-startup';
 import {
   earlierWriter,
-  HARMLESS_COMMANDS,
   miseBenign,
+  programWritesByRedirect,
   readOnlyCommand,
   WRITE_REDIRECTS,
 } from '../lib/mise/earlier-commands';
 import { miseTrustProgramReason } from '../lib/mise/trust-program';
 import { applyShellBypass } from './bash-bypass';
 import { transferDecision } from './file-transfer';
+import { lazyCode } from './lazy-code';
 import { listProtect } from './list-protect';
 import { pathProtect } from './path-protect';
-import { readProtect } from './read-protect';
-import { reviewedModuleVerdict } from './reviewed-module';
+import { ReadChecks, readProtect } from './read-protect';
+import { reviewModules, type ReviewedModuleVerdict } from './reviewed-module';
 import { setsTemporaryDirectory } from './temp-environment';
 
-interface CodePolicy {
+interface CodePolicy extends InspectionContext {
+  readonly reads?: InlineReads;
+  readonly sourceCommand?: ShellProgram['invocations'][number];
   readonly safePaths: SafePathsConfig;
+  readonly home?: string | null;
+  readonly codeMode?: boolean;
   readonly reviewedModules: readonly ReviewedModule[];
   /** Earlier command in the same program that can write files; null when none can. */
   readonly priorWriter?: string | null;
   /** Any other command in the program that can write files, whether it runs before or after. */
   readonly concurrentWriter?: string | null;
   readonly cwd: string | null;
-  readonly inspectCommand: (command: string, cwd: string | null) => Decision;
+  readonly prepareCommand?: PrepareCommand;
+  readonly inspectCommand: (command: string, cwd: string | null, writer?: boolean) => Decision;
 }
 
 const startupHarmlessCommand = (command: ShellProgram['invocations'][number]): boolean =>
-  miseBenign(command) || HARMLESS_COMMANDS.has(command.head) || readOnlyCommand(command);
+  miseBenign(command) || readOnlyCommand(command);
 
 const checkedStartupContextChanged = (
   program: ShellProgram,
@@ -88,18 +101,8 @@ const checkedStartupContextChanged = (
   return false;
 };
 
-const uncertainContext = (invocation: ShellProgram['invocations'][number]): boolean =>
-  invocation.startup.kind === 'unverified' ||
-  [...invocation.bindings].some(
-    ([name, binding]) =>
-      STARTUP_VARIABLES.has(name) || (name === 'HOME' && binding.range.end !== 0),
-  );
-
 const codeDeny = (message: string): Decision =>
-  deny(
-    'embedded-code',
-    `${message} Tripwire could not complete inline-code inspection. Use a supported command or a dedicated file tool. Named script files follow the normal tool policy; their contents are not inspected.`,
-  );
+  deny('embedded-code', `${message} Tripwire could not complete inline-code inspection.`);
 
 const canonicalPath = (target: string): string | null => {
   let current = target;
@@ -177,7 +180,7 @@ const quoteArgument = (argument: string): string =>
   `'${argument.replaceAll("'", String.raw`'\''`)}'`;
 
 // Node picks the loader from the real file name, so only a regular .json file loads as data.
-const jsonModuleDecision = (target: string): Decision => {
+const jsonModuleDecision = (target: string, reads: ReadChecks): Decision => {
   try {
     const resolved = realpathSync(target);
 
@@ -185,19 +188,13 @@ const jsonModuleDecision = (target: string): Decision => {
       return codeDeny('JSON imports must resolve to a regular .json file.');
     }
 
-    return merge([readProtect({ file_path: target }), readProtect({ file_path: resolved })]);
+    return merge([reads.check({ file_path: target }), reads.check({ file_path: resolved })]);
   } catch {
     return codeDeny('JSON import target could not be verified.');
   }
 };
 
-const localModuleDecision = (
-  target: string,
-  reviewed: readonly ReviewedModule[],
-  priorWriter: string | null,
-): Decision => {
-  const verdict = reviewedModuleVerdict(target, reviewed, priorWriter);
-
+const localModuleDecision = (verdict: ReviewedModuleVerdict): Decision => {
   if (verdict.kind === 'warn') {
     return warn('reviewed-module-unpinned', verdict.message);
   }
@@ -217,7 +214,18 @@ const pathDecision = (
   operation: Extract<CodeOperation, { path: string }>,
   target: string,
   cwd: string | null,
+  reads: ReadChecks,
 ): Decision => {
+  if (operation.patch !== undefined) {
+    const input = operation.patch.update
+      ? { file_path: target, old_string: '', new_string: operation.patch.added }
+      : { file_path: target, content: operation.patch.added };
+
+    const protect = pathProtect(input);
+
+    return protect.kind === 'allow' ? lazyCode(input) : protect;
+  }
+
   if (operation.kind !== 'read') {
     return pathProtect({ file_path: target, content: '' });
   }
@@ -228,34 +236,78 @@ const pathDecision = (
     return allow('embedded-code');
   }
 
-  const read = readProtect({ file_path: target });
+  const read = reads.check({ file_path: target });
 
   return operation.listing === undefined
     ? read
     : merge([listProtect(target, operation.listing, cwd), read]);
 };
 
-const processDecision = (argv: readonly string[], policy: CodePolicy): Decision => {
-  if (policy.cwd === null) {
-    return codeDeny('The process has an unresolved working directory.');
+const processDecision = (
+  operation: Extract<CodeOperation, { kind: 'process' }>,
+  policy: CodePolicy,
+): Decision => {
+  const { argv, stdin } = operation;
+
+  // RecordOperation has already proved that a child with null cwd is directory-independent.
+  const environmentReason = processEnvironmentReason(argv, stdin);
+
+  if (environmentReason !== null) {
+    return codeDeny(environmentReason);
   }
 
-  const environmentReason = processEnvironmentReason(argv);
+  const command = argv.map((argument) => quoteArgument(argument)).join(' ');
 
-  return environmentReason === null
-    ? policy.inspectCommand(argv.map((argument) => quoteArgument(argument)).join(' '), policy.cwd)
-    : codeDeny(environmentReason);
+  if (stdin === undefined) {
+    return policy.inspectCommand(command, policy.cwd, typeof policy.priorWriter === 'string');
+  }
+
+  // Use the same carrier parser as a quoted heredoc. Its delimiter must
+  // be distinct from every line of the supplied source.
+  const lines = new Set(stdin.split('\n').map((line) => line.trim()));
+  let delimiter = 'TRIPWIRE_STDIN';
+
+  while (lines.has(delimiter)) {
+    if (delimiter.length > 96) {
+      return codeDeny('Ambiguous inline stdin delimiters.');
+    }
+
+    delimiter += '_';
+  }
+
+  if (stdin.endsWith('\\')) {
+    return codeDeny('Incomplete inline stdin continuation.');
+  }
+
+  return policy.inspectCommand(
+    `${command} <<'${delimiter}'\n${stdin}${stdin.endsWith('\n') ? '' : '\n'}${delimiter}`,
+    policy.cwd,
+    typeof policy.priorWriter === 'string',
+  );
 };
 
-const operationDecision = (operation: CodeOperation, originalPolicy: CodePolicy): Decision => {
+const operationDecision = (
+  operation: CodeOperation,
+  originalPolicy: CodePolicy,
+  review: ReturnType<typeof reviewModules>,
+  reads: ReadChecks,
+): Decision => {
   const policy = { ...originalPolicy, cwd: operation.cwd };
 
   if (policy.cwd !== null && policy.cwd !== originalPolicy.cwd && !isDirectory(policy.cwd)) {
     return codeDeny('The operation has an unresolved working directory.');
   }
 
+  if (operation.kind === 'shell') {
+    return policy.inspectCommand(
+      operation.command,
+      policy.cwd,
+      typeof policy.priorWriter === 'string',
+    );
+  }
+
   if (operation.kind === 'process') {
-    return processDecision(operation.argv, policy);
+    return processDecision(operation, policy);
   }
 
   if (operation.kind === 'transfer') {
@@ -279,7 +331,7 @@ const operationDecision = (operation: CodeOperation, originalPolicy: CodePolicy)
       ? codeDeny(
           `Package JSON ${JSON.stringify(operation.specifier)} does not resolve to one local file through node_modules or an exact package export.`,
         )
-      : jsonModuleDecision(target);
+      : jsonModuleDecision(target, reads);
   }
 
   if (policy.cwd === null && !path.isAbsolute(operation.path)) {
@@ -290,15 +342,11 @@ const operationDecision = (operation: CodeOperation, originalPolicy: CodePolicy)
     policy.cwd === null ? path.resolve(operation.path) : path.resolve(policy.cwd, operation.path);
 
   if (operation.kind === 'json-module') {
-    return jsonModuleDecision(target);
+    return jsonModuleDecision(target, reads);
   }
 
   if (operation.kind === 'local-module') {
-    return localModuleDecision(
-      target,
-      originalPolicy.reviewedModules,
-      originalPolicy.concurrentWriter ?? originalPolicy.priorWriter ?? null,
-    );
+    return localModuleDecision(review(target));
   }
 
   if (
@@ -311,7 +359,7 @@ const operationDecision = (operation: CodeOperation, originalPolicy: CodePolicy)
     );
   }
 
-  return pathDecision(operation, target, policy.cwd);
+  return pathDecision(operation, target, policy.cwd, reads);
 };
 
 const HARMLESS_MODULE_COMPANIONS = new Set<CodeOperation['kind']>([
@@ -321,16 +369,118 @@ const HARMLESS_MODULE_COMPANIONS = new Set<CodeOperation['kind']>([
   'local-module',
 ]);
 
+type ChildOperation = Extract<CodeOperation, { kind: 'shell' | 'process' }>;
+
+const childCommand = (argv: readonly string[]): string => {
+  const [exe, option, body] = argv;
+
+  if (exe === '/bin/sh' && option === '-c' && body !== undefined && argv.length === 3) {
+    return body;
+  }
+
+  return argv.map((arg) => quoteArgument(arg)).join(' ');
+};
+
+const childMayWrite = (child: ChildOperation, policy: CodePolicy): boolean => {
+  if (child.kind === 'process' && child.stdin !== undefined) {
+    return true;
+  }
+
+  const command = child.kind === 'shell' ? child.command : childCommand(child.argv);
+  const program = policy.prepareCommand?.(command, child.cwd);
+
+  return (
+    program === null ||
+    program === undefined ||
+    program.diagnostics.length > 0 ||
+    programWritesByRedirect(program) ||
+    program.invocations.some(
+      (invocation) =>
+        !startupHarmlessCommand(invocation) && policy.reads?.check(invocation) !== true,
+    )
+  );
+};
+
+// Siblings can run concurrently, including through Promise.all. A single
+// possible writer affects every other child. Two writers affect each other.
+const siblingWriters = (
+  operations: readonly CodeOperation[],
+  policy: CodePolicy,
+): readonly ChildOperation[] => {
+  const children = operations.filter(
+    (op): op is ChildOperation => op.kind === 'shell' || op.kind === 'process',
+  );
+
+  if (children.length < 2) {
+    return [];
+  }
+
+  const writers: ChildOperation[] = [];
+
+  for (const child of children) {
+    if (writers[0]?.group !== child.group && childMayWrite(child, policy)) {
+      writers.push(child);
+
+      if (writers.length === 2) {
+        break;
+      }
+    }
+  }
+
+  return writers;
+};
+
+const conflictsWithSibling = (
+  operation: CodeOperation,
+  writers: readonly ChildOperation[],
+): boolean => writers.some((writer) => !('group' in operation) || writer.group !== operation.group);
+
+const sourceReport = (
+  language: CodeLanguage,
+  source: string,
+  policy: CodePolicy,
+  argv: readonly (string | null)[] | undefined,
+  review: ReturnType<typeof reviewModules>,
+) => {
+  const report =
+    policy.reads?.cached(policy.sourceCommand) ??
+    analyzeCode(language, source, argv ?? [], policy.cwd, {
+      home: policy.home ?? null,
+      codeMode: policy.codeMode === true,
+      codeModeStore: policy.codeModeStore,
+      prepareCommand: policy.prepareCommand,
+      isDataModule: (target) => review(target).kind === 'data',
+    });
+
+  if (policy.sourceCommand !== undefined) {
+    policy.reads?.remember(policy.sourceCommand, report);
+  }
+
+  return report;
+};
+
 const inspectCode = (
   language: CodeLanguage,
   source: string,
   policy: CodePolicy,
   argv?: readonly (string | null)[],
 ): Decision => {
-  const report = analyzeCode(language, source, argv ?? [], policy.cwd);
+  const review = reviewModules(
+    policy.reviewedModules,
+    policy.concurrentWriter ?? policy.priorWriter ?? null,
+  );
+
+  const report = sourceReport(language, source, policy, argv, review);
 
   if (report.gap !== null) {
-    return codeDeny(report.gap);
+    const where = report.location;
+
+    const hint =
+      where === undefined
+        ? ''
+        : ` Check line ${String(where.line)}, column ${String(where.column)}.`;
+
+    return codeDeny(report.gap + hint);
   }
 
   if (
@@ -344,7 +494,34 @@ const inspectCode = (
     );
   }
 
-  const decisions = report.operations.map((operation) => operationDecision(operation, policy));
+  const writes = report.operations.some((operation) =>
+    ['write', 'delete', 'truncate', 'transfer'].includes(operation.kind),
+  );
+
+  const siblings = writes ? [] : siblingWriters(report.operations, policy);
+  const nestedPolicy = { ...policy, priorWriter: 'an inline filesystem operation' };
+
+  const decisions: Decision[] = [];
+  const reads = new ReadChecks();
+
+  for (const operation of report.operations) {
+    const otherWriter = writes || conflictsWithSibling(operation, siblings);
+
+    const decision = operationDecision(
+      operation,
+      otherWriter ? nestedPolicy : policy,
+      review,
+      reads,
+    );
+
+    if (decision.kind === 'deny') {
+      return decision;
+    }
+
+    if (decision.kind !== 'allow') {
+      decisions.push(decision);
+    }
+  }
 
   // The same source could replace the module before it loads, so no write may accompany an import.
   if (
@@ -391,6 +568,166 @@ const flagPathsDecision = (paths: FlagPaths, cwd: string | null): Decision => {
   );
 };
 
+const invocationPolicy = (
+  program: ShellProgram,
+  invocation: ShellProgram['invocations'][number],
+  policy: CodePolicy,
+  input: ReturnType<typeof interpreterInput>,
+) => ({
+  ...policy,
+  ...(input.kind === 'source' &&
+    (input.paths?.writes.length ?? 0) === 0 && { sourceCommand: invocation }),
+  cwd: invocation.cwd,
+  home: inheritedHome(invocation),
+  priorWriter: policy.priorWriter ?? earlierWriter(program, invocation, 'earlier', policy.reads),
+  // Keep the stricter isolation contract for local modules and filesystem
+  // snapshots. A read-only summary only relaxes interpreter startup ordering.
+  concurrentWriter: policy.concurrentWriter ?? earlierWriter(program, invocation, 'any'),
+});
+
+const inspectInvocation = (
+  program: ShellProgram,
+  invocation: ShellProgram['invocations'][number],
+  policy: CodePolicy,
+  decisions: Decision[],
+): Decision | undefined => {
+  const input = interpreterInput(invocation);
+  const capitalized = capitalizedLauncher(invocation.head);
+
+  if (capitalized !== null) {
+    decisions.push(
+      codeDeny(
+        `The launcher ${invocation.head} is spelled with capitals, so its child command is not unwrapped for inspection. Write it as ${capitalized}.`,
+      ),
+    );
+  }
+
+  // Most commands have no inline source. Avoid repeated scans of unrelated
+  // commands and redirects, particularly in long pipelines.
+  if (input.kind === 'irrelevant' && input.paths === undefined) {
+    return undefined;
+  }
+
+  const localPolicy = invocationPolicy(program, invocation, policy, input);
+
+  if (input.kind === 'blocked') {
+    decisions.push(applyShellBypass(program, codeDeny(input.reason)));
+  } else if (input.paths !== undefined) {
+    decisions.push(flagPathsDecision(input.paths, localPolicy.cwd));
+  }
+
+  if (input.kind === 'command') {
+    if (uncertainContext(invocation) && input.requiresContext) {
+      return codeDeny('The forwarded command has an unverified execution context.');
+    }
+
+    decisions.push(
+      policy.inspectCommand(input.command, localPolicy.cwd, localPolicy.priorWriter !== null),
+    );
+  }
+
+  if (input.kind === 'source') {
+    if (invocation.startup.kind === 'unverified') {
+      return codeDeny(invocation.startup.reason);
+    }
+
+    if (
+      invocation.startup.kind === 'checked' &&
+      (typeof policy.priorWriter === 'string' || checkedStartupContextChanged(program, invocation))
+    ) {
+      return codeDeny(
+        'mise exec startup blocked: earlier commands, redirects, or environment assignments can change the inspected configuration.',
+      );
+    }
+
+    if (uncertainContext(invocation)) {
+      return codeDeny(UNKNOWN_STARTUP);
+    }
+
+    if (runtimeFamily(invocation.head) === 'bun' && localPolicy.priorWriter !== null) {
+      return codeDeny(
+        `bun loads bunfig.toml before inline source, and ${localPolicy.priorWriter} earlier in the same program can write it. Run the inline source as its own command.`,
+      );
+    }
+
+    if (
+      input.language === 'python' &&
+      /\btempfile\b/u.test(input.source) &&
+      setsTemporaryDirectory(program, input.source)
+    ) {
+      return codeDeny(
+        'tempfile follows TMPDIR, TMP, and TEMP, which this command sets, so its directory is not verified.',
+      );
+    }
+
+    decisions.push(inspectCode(input.language, input.source, localPolicy, input.argv));
+  }
+
+  return undefined;
+};
+
+// The runtime launcher, its flags and its embedded source must agree for
+// every reachable directory. Share the candidate budget with computed words.
+const sourceCandidates = (invocation: ShellProgram['invocations'][number]) => {
+  const variants = expandCandidates(invocation) ?? [invocation];
+  const input = invocation.redirects.find((item) => item.heredoc?.bindings !== undefined);
+
+  if (input?.heredoc === undefined) {
+    return variants;
+  }
+
+  const sources = heredocChoices(
+    input.heredoc,
+    invocation.bindings,
+    Math.floor(32 / variants.length),
+  );
+
+  if (sources === null) {
+    return variants;
+  }
+
+  const result: ShellProgram['invocations'][number][] = [];
+
+  for (const variant of variants) {
+    for (const content of sources) {
+      const replacement = { ...input, heredoc: { content, quoted: true } };
+      result.push({
+        ...variant,
+        redirects: variant.redirects.map((item) => (item === input ? replacement : item)),
+      });
+    }
+  }
+
+  return result;
+};
+
+const inlineCandidates = (invocation: ShellProgram['invocations'][number]) => {
+  if (runtimeFamily(invocation.head) === null) {
+    return [invocation];
+  }
+
+  const variants = sourceCandidates(invocation);
+  const directories = invocation.cwdChoices;
+
+  if (
+    directories === undefined ||
+    directories.length === 0 ||
+    directories.length * variants.length > 32
+  ) {
+    return variants;
+  }
+
+  const combinations: ShellProgram['invocations'][number][] = [];
+
+  for (const variant of variants) {
+    for (const cwd of directories) {
+      combinations.push({ ...variant, cwd, cwdChoices: undefined });
+    }
+  }
+
+  return combinations;
+};
+
 const embeddedCode = (program: ShellProgram, policy: CodePolicy): Decision => {
   const decisions: Decision[] = [];
   const trustReason = miseTrustProgramReason(program);
@@ -400,73 +737,12 @@ const embeddedCode = (program: ShellProgram, policy: CodePolicy): Decision => {
   }
 
   for (const invocation of program.invocations) {
-    const input = interpreterInput(invocation);
-    const capitalized = capitalizedLauncher(invocation.head);
+    for (const candidate of inlineCandidates(invocation)) {
+      const blocked = inspectInvocation(program, candidate, policy, decisions);
 
-    if (capitalized !== null) {
-      decisions.push(
-        codeDeny(
-          `The launcher ${invocation.head} is spelled with capitals, so its child command is not unwrapped for inspection. Write it as ${capitalized}.`,
-        ),
-      );
-    }
-
-    const localPolicy = {
-      ...policy,
-      cwd: invocation.cwd,
-      priorWriter: earlierWriter(program, invocation),
-      concurrentWriter: earlierWriter(program, invocation, 'any'),
-    };
-
-    if (input.kind === 'blocked') {
-      decisions.push(applyShellBypass(program, codeDeny(input.reason)));
-    } else if (input.paths !== undefined) {
-      decisions.push(flagPathsDecision(input.paths, localPolicy.cwd));
-    }
-
-    if (input.kind === 'command') {
-      if (uncertainContext(invocation) && input.requiresContext) {
-        return codeDeny('The forwarded command has an unverified execution context.');
+      if (blocked !== undefined) {
+        return blocked;
       }
-
-      decisions.push(policy.inspectCommand(input.command, localPolicy.cwd));
-    }
-
-    if (input.kind === 'source') {
-      if (invocation.startup.kind === 'unverified') {
-        return codeDeny(invocation.startup.reason);
-      }
-
-      if (
-        invocation.startup.kind === 'checked' &&
-        checkedStartupContextChanged(program, invocation)
-      ) {
-        return codeDeny(
-          'mise exec startup blocked: earlier commands, redirects, or environment assignments can change the inspected configuration.',
-        );
-      }
-
-      if (uncertainContext(invocation)) {
-        return codeDeny(UNKNOWN_STARTUP);
-      }
-
-      if (runtimeFamily(invocation.head) === 'bun' && localPolicy.priorWriter !== null) {
-        return codeDeny(
-          `bun loads bunfig.toml before inline source, and ${localPolicy.priorWriter} earlier in the same program can write it. Run the inline source as its own command.`,
-        );
-      }
-
-      if (
-        input.language === 'python' &&
-        /\btempfile\b/u.test(input.source) &&
-        setsTemporaryDirectory(program, input.source)
-      ) {
-        return codeDeny(
-          'tempfile follows TMPDIR, TMP, and TEMP, which this command sets, so its directory is not verified.',
-        );
-      }
-
-      decisions.push(inspectCode(input.language, input.source, localPolicy, input.argv));
     }
   }
 

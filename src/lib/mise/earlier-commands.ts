@@ -1,11 +1,9 @@
 import type { ShellInvocation, ShellProgram } from '../bash';
+import { standardExecutable } from '../bash/heads';
 import { interpreterInput } from '../code/carriers';
 import { commandName } from '../code/interpreter/names';
+import type { InlineReads } from '../code/interpreter/read-only';
 import { strictReadOnly } from './read-only-commands';
-
-// Commands that cannot rewrite mise config and cannot run another program. Redirects are
-// checked separately. `mise` is handled by subcommand below.
-const HARMLESS_COMMANDS = new Set(['cd', 'pwd', 'printf', 'echo', 'true', 'false']);
 
 const READ_ONLY_MISE_SUBCOMMANDS = new Set([
   'ls',
@@ -21,21 +19,24 @@ const READ_ONLY_MISE_SUBCOMMANDS = new Set([
 // Search and listing commands cannot rewrite the mise config that startup inspection read.
 // Flags that run another program or write a file stay unsafe.
 const READ_ONLY_COMMANDS = new Set([
+  'cd',
+  'pwd',
+  'printf',
+  'echo',
+  'true',
+  'false',
   'ls',
   'head',
   'tail',
   'wc',
   'cat',
   'grep',
-  'rg',
-  'fd',
   'cut',
   'tr',
   'test',
   '[',
   'sleep',
   'which',
-  'git',
 ]);
 
 // `mise exec` runs another program that is inspected on its own, and the listed subcommands only
@@ -61,7 +62,7 @@ const miseSubcommand = (command: ShellInvocation): string => {
 };
 
 const miseBenign = (command: ShellInvocation): boolean => {
-  if (commandName(command.head) !== 'mise') {
+  if (commandName(command.head) !== 'mise' || !standardExecutable(command)) {
     return false;
   }
 
@@ -73,11 +74,11 @@ const miseBenign = (command: ShellInvocation): boolean => {
 const readOnlyCommand = (command: ShellInvocation): boolean => {
   const name = commandName(command.head);
 
-  if (!READ_ONLY_COMMANDS.has(name) || name !== command.head) {
-    return false;
-  }
-
-  return ['rg', 'fd', 'git'].includes(name) ? strictReadOnly(command, name) : true;
+  return (
+    name === command.head &&
+    standardExecutable(command) &&
+    (READ_ONLY_COMMANDS.has(name) || strictReadOnly(command, name))
+  );
 };
 
 const WRITE_REDIRECTS = new Set(['>', '>>', '>&', '<>', '&>', '&>>', '>|']);
@@ -87,43 +88,56 @@ const harmlessRedirect = (redirect: ShellProgram['redirects'][number]): boolean 
   (redirect.target.value === '/dev/null' ||
     (redirect.op === '>&' && /^(?:\d+-?|-)$/u.test(redirect.target.value)));
 
-const programWritesByRedirect = (program: ShellProgram): boolean =>
-  [...program.redirects, ...program.invocations.flatMap((command) => command.redirects)].some(
-    (redirect) => WRITE_REDIRECTS.has(redirect.op) && !harmlessRedirect(redirect),
-  );
+const programWritesByRedirect = (program: ShellProgram, before?: ShellInvocation): boolean => {
+  const relevant = (redirect: ShellProgram['redirects'][number]): boolean =>
+    WRITE_REDIRECTS.has(redirect.op) &&
+    !harmlessRedirect(redirect) &&
+    (before?.sequential !== true ||
+      redirect.beforeInvocationId === undefined ||
+      redirect.beforeInvocationId <= before.id);
 
-// The first command in the program that can write a file, or a redirect that does. Inline source
-// counts as a writer; wrapper heads such as mise do not. By default only commands before
-// `invocation` count; `any` also counts commands after it, which can run at the same time in a
-// pipeline or a background job.
+  return (
+    program.redirects.some(relevant) ||
+    program.invocations.some((command) => command.redirects.some(relevant))
+  );
+};
+
+// A background job and its pipeline peers can start after a later command.
+// Local modules also depend on every other writer in the program.
 const earlierWriter = (
   program: ShellProgram,
   invocation: ShellInvocation,
-  scope: 'any' | 'earlier' = 'earlier',
+  scope: 'any' | 'earlier',
+  reads?: InlineReads,
 ): string | null => {
-  if (programWritesByRedirect(program)) {
+  if (programWritesByRedirect(program, scope === 'earlier' ? invocation : undefined)) {
     return 'a shell redirect';
   }
 
-  const others = program.invocations.filter((command) =>
-    scope === 'any' ? command.id !== invocation.id : command.id < invocation.id,
-  );
+  for (const command of program.invocations) {
+    const relevant =
+      scope === 'any' ||
+      command.id < invocation.id ||
+      invocation.background === true ||
+      (invocation.pipeline !== undefined && invocation.pipeline.id === command.pipeline?.id);
 
-  const writer = others.find(
-    (command) =>
-      !miseBenign(command) && !HARMLESS_COMMANDS.has(command.head) && !readOnlyCommand(command),
-  );
+    if (relevant && command.id !== invocation.id) {
+      const harmless = miseBenign(command) || readOnlyCommand(command);
 
-  if (writer !== undefined) {
-    return writer.head;
+      if (
+        (!harmless || interpreterInput(command).kind === 'source') &&
+        reads?.check(command) !== true
+      ) {
+        return command.head;
+      }
+    }
   }
 
-  return others.find((command) => interpreterInput(command).kind === 'source')?.head ?? null;
+  return null;
 };
 
 export {
   earlierWriter,
-  HARMLESS_COMMANDS,
   miseBenign,
   programWritesByRedirect,
   READ_ONLY_MISE_SUBCOMMANDS,

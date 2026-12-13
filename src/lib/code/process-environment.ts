@@ -170,8 +170,11 @@ const argvReason = (input: readonly string[]): string | null => {
   return null;
 };
 
-const processEnvironmentReason = (argv: readonly string[]): string | null => {
-  const reason = argvReason(argv);
+const processEnvironmentReason = (argv: readonly string[], stdin?: string): string | null => {
+  const shell = SHELLS.has(path.posix.basename(argv[0] ?? '').toLowerCase());
+
+  const reason =
+    argvReason(argv) ?? (shell && stdin !== undefined ? shellStringReason(stdin) : null);
 
   return reason === null
     ? null

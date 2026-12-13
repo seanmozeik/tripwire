@@ -1,11 +1,14 @@
 import path from 'node:path';
 
+import type { DirectoryContext } from '../working-directories';
+import { checkTraversal } from './filesystem/traversal';
+import { repositoryRead, type PrepareCommand } from './interpreter/repository-read';
 import { failInspection } from './syntax';
 import type { CodeEffect, CodeOperation, CodeRange } from './types';
 
-interface OperationContext {
-  readonly cwd: string | null;
+interface OperationContext extends DirectoryContext {
   readonly range: CodeRange;
+  readonly prepareCommand?: PrepareCommand | undefined;
   readonly operations: CodeOperation[];
 }
 
@@ -24,36 +27,67 @@ const checkLinkTarget = (cwd: string | null, source: string, destination: string
   }
 };
 
-const recordOperation = (context: OperationContext, ...operations: readonly CodeEffect[]): void => {
-  for (const operation of operations) {
-    const { cwd } = context;
-
-    if (cwd === null) {
-      let paths: readonly string[] = [];
-
-      if (operation.kind === 'transfer') {
-        paths = [...operation.sources, operation.destination];
-      } else if (operation.kind !== 'process' && operation.kind !== 'json-package') {
-        paths = [operation.path];
-      }
-
-      if (paths.length === 0 || paths.some((target) => !path.isAbsolute(target))) {
-        return failInspection('An operation depends on an unresolved working directory.');
-      }
-      // Absolute file operands retain null: they do not need a directory.
-    }
-
-    if (operation.kind === 'transfer' && operation.command === 'ln') {
-      checkLinkTarget(cwd, operation.sources[0] ?? '', operation.destination);
-    }
-
-    context.operations.push({ ...operation, cwd });
+const operationPaths = (operation: CodeEffect): readonly string[] => {
+  if (operation.kind === 'transfer') {
+    return [...operation.sources, operation.destination];
   }
+
+  return 'path' in operation ? [operation.path] : [];
+};
+
+const recordOperation = (context: OperationContext, ...operations: readonly CodeEffect[]): void => {
+  const count = context.cwdChoices?.length ?? 1;
+
+  if (count === 0 || context.operations.length + operations.length * count > 4096) {
+    return failInspection('Code exceeds the operation budget.');
+  }
+
+  for (const operation of operations) {
+    if (context.cwdChoices === undefined) {
+      recordAt(context, operation, context.cwd);
+    } else {
+      for (const cwd of context.cwdChoices) {
+        recordAt(context, operation, cwd);
+      }
+    }
+  }
+};
+
+const recordAt = (context: OperationContext, operation: CodeEffect, cwd: string | null): void => {
+  if (cwd === null || operation.kind === 'transfer') {
+    const paths = operationPaths(operation);
+
+    if (
+      cwd === null &&
+      (paths.length === 0
+        ? !repositoryRead(operation, context.prepareCommand)
+        : paths.some((target) => !path.isAbsolute(target)))
+    ) {
+      return failInspection('An operation depends on an unresolved working directory.');
+    }
+
+    for (const target of paths) {
+      checkTraversal(target, cwd);
+    }
+  } else if ('path' in operation) {
+    checkTraversal(operation.path, cwd);
+  }
+
+  if (operation.kind === 'transfer' && operation.command === 'ln') {
+    checkLinkTarget(cwd, operation.sources[0] ?? '', operation.destination);
+  }
+
+  context.operations.push({ ...operation, cwd });
 };
 
 // Explicit process calls retain their conservative mutation footprint. Unlike
 // inline file APIs, these still go through full command policy evaluation.
-const recordProcess = (context: OperationContext, argv: readonly string[]): void => {
+const recordProcess = (
+  context: OperationContext,
+  argv: readonly string[],
+  group: number,
+  stdin?: string,
+): void => {
   const [command] = argv;
   let mutations: readonly string[] | null = null;
 
@@ -63,7 +97,14 @@ const recordProcess = (context: OperationContext, argv: readonly string[]): void
     mutations = argv.slice(-1);
   }
 
-  recordOperation(context, { kind: 'process', argv, mutations, range: context.range });
+  recordOperation(context, {
+    kind: 'process',
+    group,
+    argv,
+    mutations,
+    range: context.range,
+    ...(stdin !== undefined && { stdin }),
+  });
 };
 
 export { recordOperation, recordProcess };

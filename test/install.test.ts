@@ -290,4 +290,32 @@ bunTest.describe('Antigravity installation', () => {
     bunTest.expect(merged['otherHook']).toEqual({ PreToolUse: [] });
     bunTest.expect(recordField(merged, 'tripwire')).toBeDefined();
   });
+
+  bunTest.test('symlinks hooks.json into existing T3 Code Antigravity provider dirs', async () => {
+    const nativeCommand = '/opt/tripwire/bin/tripwire --tripwire-hook';
+
+    const providerConfigDir = pathModule.join(
+      homeDirectory,
+      '.t3',
+      'userdata',
+      'providers',
+      'antigravity',
+      'provider-hash-1',
+      'config',
+    );
+
+    await mkdir(providerConfigDir, { recursive: true });
+
+    const first = await installAntigravity({ homeDirectory, hookCommand: nativeCommand });
+    bunTest.expect(first.success).toBe(true);
+    const linkPath = pathModule.join(providerConfigDir, 'hooks.json');
+    const linkStatus = await lstat(linkPath);
+    bunTest.expect(linkStatus.isSymbolicLink()).toBe(true);
+    bunTest
+      .expect(await readlink(linkPath))
+      .toBe(pathModule.join(homeDirectory, '.gemini', 'config', 'hooks.json'));
+
+    const second = await installAntigravity({ homeDirectory, hookCommand: nativeCommand });
+    bunTest.expect(second.message).toStartWith('Already configured:');
+  });
 });

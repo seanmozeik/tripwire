@@ -1,6 +1,7 @@
 import type { ArithmeticExpression } from 'unbash';
 
 import { currentEnvironment } from '../environment';
+import { directScalar } from './heredoc';
 import type { ShellInvocation, ShellWord } from './types';
 import { cloneEnvironment, DYNAMIC_VALUE, type Environment } from './values';
 
@@ -11,6 +12,7 @@ const dynamicBinding = (word: ShellWord): ShellWord => {
     inherited: _inherited,
     segmentTemplate: _template,
     candidates: _candidates,
+    heredocCandidates: _heredocCandidates,
     listSources: _listSources,
     arrayElements: _arrayElements,
     ...rest
@@ -26,6 +28,7 @@ const assignedNameOf = (word: ShellWord): string | undefined =>
 
 const sameFacts = (left: ShellWord, right: ShellWord): boolean =>
   left.segmentTemplate === right.segmentTemplate &&
+  left.heredocCandidates === right.heredocCandidates &&
   JSON.stringify(left.candidates) === JSON.stringify(right.candidates) &&
   JSON.stringify(left.listSources) === JSON.stringify(right.listSources) &&
   JSON.stringify(left.arrayElements) === JSON.stringify(right.arrayElements);
@@ -82,7 +85,17 @@ const joinBinding = (
 
   const candidates = word.segmentTemplate === undefined ? candidateValues(name, words) : null;
 
-  return candidates === null ? dynamicBinding(word) : { ...dynamicBinding(word), candidates };
+  if (candidates === null) {
+    return dynamicBinding(word);
+  }
+
+  const explicit = words.every(
+    (item) =>
+      item !== undefined &&
+      (directScalar(item) || (item.kind === 'dynamic' && item.heredocCandidates === true)),
+  );
+
+  return { ...dynamicBinding(word), candidates, ...(explicit && { heredocCandidates: true }) };
 };
 
 const joinBindings = (environments: readonly Environment[]): Map<string, ShellWord> => {

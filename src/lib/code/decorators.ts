@@ -49,6 +49,7 @@ const inspectDecorator = (
       children(options).filter((part) => !['(', ')', ','].includes(part.name)),
       context.evaluate,
       context.source,
+      target,
     );
 
     requireData([...given.positional, ...given.keywords.values()]);

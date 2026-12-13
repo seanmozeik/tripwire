@@ -4,7 +4,7 @@ import path from 'node:path';
 import { type Decision, allow, deny } from '../lib/decision';
 import type { EditInput, WriteInput } from '../lib/event';
 import type { PathOnlyTarget } from '../lib/file-write-targets';
-import { resolveExistingPath, resolveWritePath } from '../lib/path-resolution';
+import { resolveReadPath, resolveWritePath } from '../lib/path-resolution';
 import { homeDirectories, sensitiveWriteSpecs } from './sensitive-writes';
 
 interface ProtectedPathSpec {
@@ -89,22 +89,39 @@ const expandTilde = (submittedPath: string): string =>
     ? path.join(homedir(), submittedPath.slice(1))
     : submittedPath;
 
-const classifyProtectedPath = (
-  submittedPath: string,
-  access: PathAccess,
-  specs: readonly ProtectedPathSpec[],
-): ProtectedPathSpec | null => {
-  const absolutePath = path.resolve(expandTilde(submittedPath));
+const pathCandidates = (submittedPath: string, access: PathAccess): readonly string[] => {
+  const expanded = expandTilde(submittedPath);
+  const absolutePath = path.resolve(expanded);
 
   const resolvedPath =
-    access === 'write' ? resolveWritePath(absolutePath) : resolveExistingPath(absolutePath);
+    access === 'write' ? resolveWritePath(absolutePath) : resolveReadPath(absolutePath);
 
-  const candidates = [submittedPath, absolutePath];
+  const candidates =
+    submittedPath === absolutePath ? [absolutePath] : [submittedPath, absolutePath];
 
   if (resolvedPath !== null && !candidates.includes(resolvedPath)) {
     candidates.push(resolvedPath);
   }
 
+  // A Read event can contain a literal leading tilde. Check the unexpanded
+  // filesystem spelling too, including a symlink in the literal "~" directory.
+  if (access === 'read' && expanded !== submittedPath) {
+    const literal = path.resolve(submittedPath);
+    const resolved = resolveReadPath(literal);
+    candidates.push(literal);
+
+    if (resolved !== null) {
+      candidates.push(resolved);
+    }
+  }
+
+  return candidates;
+};
+
+const matchProtectedPath = <Spec extends ProtectedPathSpec>(
+  candidates: readonly string[],
+  specs: readonly Spec[],
+): Spec | null => {
   for (const candidate of candidates) {
     for (const spec of specs) {
       if (withoutCase(spec.pattern).test(candidate)) {
@@ -115,6 +132,12 @@ const classifyProtectedPath = (
 
   return null;
 };
+
+const classifyProtectedPath = (
+  submittedPath: string,
+  access: PathAccess,
+  specs: readonly ProtectedPathSpec[],
+): ProtectedPathSpec | null => matchProtectedPath(pathCandidates(submittedPath, access), specs);
 
 interface PathProtectOptions {
   /** The Write and Edit tools may change project-level mise and direnv files. */
@@ -160,6 +183,6 @@ const pathProtect = (
 
 export type { PathAccess, ProtectedPathSpec };
 
-export { classifyProtectedPath, pathProtect };
+export { classifyProtectedPath, matchProtectedPath, pathCandidates, pathProtect };
 
 export { resolveWritePath } from '../lib/path-resolution';

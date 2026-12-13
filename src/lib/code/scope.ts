@@ -1,17 +1,71 @@
-import { data, isData, text } from './data';
+import { joinValues } from './evaluation/choices';
+import { failInspection } from './syntax';
 import type { Value } from './types';
 import { unknown } from './values';
 
 class Scope extends Map<string, Value> {
   readonly parent: Scope | undefined;
+  #observed: Set<string> | undefined;
+  #deferredData: Set<string> | undefined;
+  #prefixes?: Set<Map<string, Value>>;
 
-  constructor(parent?: Scope, values?: ReadonlyMap<string, Value>) {
-    super(values);
+  observeWrites(prefix: Map<string, Value>): void {
+    (this.#prefixes ??= new Set()).add(prefix);
+  }
+
+  stopObservingWrites(prefix: Map<string, Value>): void {
+    this.#prefixes?.delete(prefix);
+  }
+
+  protect(name: string, exact: boolean): void {
+    if (exact) {
+      (this.#observed ??= new Set()).add(name);
+    } else {
+      (this.#deferredData ??= new Set()).add(name);
+    }
+  }
+
+  override set(name: string, value: Value): this {
+    // If the result carried no known values, scalar changes are harmless.
+    // A new callable or mutable reference still needs fresh inspection.
+    if (
+      this.#deferredData?.has(name) === true &&
+      this.get(name) !== value &&
+      !['string', 'number', 'boolean', 'text', 'bytes', 'string-set'].includes(value.kind)
+    ) {
+      failInspection('A deferred operation observes a new capability or reference.');
+    }
+
+    if (this.#observed?.has(name) === true && this.get(name) !== value) {
+      failInspection('A deferred operation observes a reassigned variable.');
+    }
+
+    if (this.#prefixes !== undefined) {
+      for (const prefix of this.#prefixes) {
+        const prior = prefix.get(name) ?? this.get(name) ?? unknown;
+        prefix.set(name, joinValues([prior, value]));
+      }
+    }
+
+    return super.set(name, value);
+  }
+
+  // Restoring the analysis cursor is not an assignment by the program.
+  restoreBinding(name: string, value: Value): void {
+    super.set(name, value);
+  }
+
+  // Builtins are immutable fallback bindings. Only user overrides belong in branch snapshots.
+  readonly #defaults: ReadonlyMap<string, Value> | undefined;
+
+  constructor(parent?: Scope, defaults?: ReadonlyMap<string, Value>) {
+    super();
     this.parent = parent;
+    this.#defaults = defaults;
   }
 
   override get(name: string): Value | undefined {
-    return super.get(name) ?? this.parent?.get(name);
+    return super.get(name) ?? this.parent?.get(name) ?? this.#defaults?.get(name);
   }
 
   /** The binding held by this scope itself, ignoring parents. */
@@ -28,27 +82,13 @@ class Scope extends Map<string, Value> {
   }
 }
 
-const joinValues = (values: readonly Value[]): Value => {
-  const [first] = values;
-
-  if (first !== undefined && values.every((value) => value === first)) {
-    return first;
-  }
-
-  if (values.every((value) => value.kind === 'text' || value.kind === 'string')) {
-    return text;
-  }
-
-  return values.every((value) => isData(value)) ? data : unknown;
-};
-
 type ScopeSnapshot = ReadonlyMap<Scope, ReadonlyMap<string, Value>>;
 
 class Scopes {
   readonly #scopes = new Set<Scope>();
 
-  create(parent?: Scope, values?: ReadonlyMap<string, Value>): Scope {
-    const scope = new Scope(parent, values);
+  create(parent?: Scope, defaults?: ReadonlyMap<string, Value>): Scope {
+    const scope = new Scope(parent, defaults);
     this.#scopes.add(scope);
 
     return scope;
@@ -62,6 +102,24 @@ class Scopes {
     const scopes = new Map<Scope, ReadonlyMap<string, Value>>();
     const values = new Set<Value>();
 
+    const visitCallable = (value: Extract<Value, { kind: 'closure' | 'closure-set' }>): void => {
+      if (value.kind === 'closure-set') {
+        for (const fn of value.functions) {
+          visitValue(fn);
+        }
+
+        return;
+      }
+
+      visitScope(value.scope);
+
+      for (const parameter of value.parameters) {
+        if (parameter.fallback !== undefined) {
+          visitValue(parameter.fallback);
+        }
+      }
+    };
+
     const visitValue = (value: Value): void => {
       if (values.has(value)) {
         return;
@@ -69,14 +127,8 @@ class Scopes {
 
       values.add(value);
 
-      if (value.kind === 'closure') {
-        visitScope(value.scope);
-
-        for (const parameter of value.parameters) {
-          if (parameter.fallback !== undefined) {
-            visitValue(parameter.fallback);
-          }
-        }
+      if (value.kind === 'closure' || value.kind === 'closure-set') {
+        visitCallable(value);
       } else if (value.kind === 'instance' || value.kind === 'class') {
         for (const method of value.methods.values()) {
           visitValue(method);
@@ -94,6 +146,8 @@ class Scopes {
         for (const item of value.items) {
           visitValue(item);
         }
+      } else if (value.kind === 'promise') {
+        visitValue(value.result);
       } else if (value.kind === 'sequence') {
         visitValue(value.item);
       } else if (value.kind === 'dictionary-view') {
@@ -133,7 +187,7 @@ class Scopes {
       scope.clear();
 
       for (const [name, value] of values) {
-        scope.set(name, value);
+        scope.restoreBinding(name, value);
       }
     }
   }
@@ -145,7 +199,7 @@ class Scopes {
       scope.clear();
 
       for (const name of names) {
-        scope.set(name, joinValues(maps.map((map) => map.get(name) ?? unknown)));
+        scope.restoreBinding(name, joinValues(maps.map((map) => map.get(name) ?? unknown)));
       }
     }
   }

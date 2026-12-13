@@ -80,6 +80,12 @@ for (const file of expectedFiles.filter((name) => name.endsWith('.js'))) {
     .scanImports(shebang === undefined ? source : source.slice(shebang.length))
     .map((entry) => entry.path);
 
+  // The package root loads unrelated platform services. A fresh consumer
+  // can resolve those services against a newer transitive Effect runtime.
+  if (file === 'index.js' && imports.includes('@effect/platform-bun')) {
+    fail('Import the required @effect/platform-bun submodule directly in the library.');
+  }
+
   for (const specifier of imports) {
     if (specifier.startsWith('.') || specifier.startsWith('/')) {
       fail(`${file} imports the local file ${specifier}; each built file must stand alone.`);

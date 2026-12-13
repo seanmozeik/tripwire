@@ -1,6 +1,12 @@
 import type { SyntaxNode } from '@lezer/common';
 
-import { requireData } from './data';
+import { data, requireData } from './data';
+import {
+  possibleItem,
+  opaqueView,
+  containersOf,
+  rememberInsertions,
+} from './evaluation/references';
 import { children, failInspection, stringLiteral } from './syntax';
 import type { Value } from './types';
 
@@ -8,6 +14,7 @@ interface ObjectContext {
   readonly evaluate: (node: SyntaxNode) => Value;
   readonly text: (node: SyntaxNode) => string;
   readonly entries: Map<string, Value>;
+  readonly extra?: Value[];
 }
 
 const computedProperty = (fields: readonly SyntaxNode[], context: ObjectContext): boolean => {
@@ -28,12 +35,47 @@ const computedProperty = (fields: readonly SyntaxNode[], context: ObjectContext)
   const item = context.evaluate(value);
 
   if (computed.kind === 'string' || computed.kind === 'number') {
+    if (computed.value === '__proto__') {
+      return failInspection('Prototype mutation requires inspection.');
+    }
+
     context.entries.set(String(computed.value), item);
 
     return false;
   }
 
   requireData([item]);
+  context.extra?.push(item);
+
+  return true;
+};
+
+const spreadObject = (target: Map<string, Value>, source: Value): boolean => {
+  requireData([source]);
+
+  if (
+    source.kind !== 'object' ||
+    source.opaque === true ||
+    source.entries.size + target.size > 128
+  ) {
+    return false;
+  }
+
+  for (const [key, val] of source.entries) {
+    target.set(key, val);
+  }
+
+  return true;
+};
+
+const spreadProperty = (context: ObjectContext, expression: SyntaxNode): boolean => {
+  const source = context.evaluate(expression);
+
+  if (spreadObject(context.entries, source)) {
+    return false;
+  }
+
+  context.extra?.push(possibleItem(source));
 
   return true;
 };
@@ -43,9 +85,7 @@ const objectProperty = (property: SyntaxNode, context: ObjectContext): boolean =
   const [key, separator, value] = fields;
 
   if (key?.name === 'Spread' && separator !== undefined && fields.length === 2) {
-    requireData([context.evaluate(separator)]);
-
-    return true;
+    return spreadProperty(context, separator);
   }
 
   if (key?.name === '[') {
@@ -80,6 +120,22 @@ const objectProperty = (property: SyntaxNode, context: ObjectContext): boolean =
   return false;
 };
 
+// Computed fields and unknown spreads destroy key precision but do not
+// clone the nested objects. A mutation through the copy still reaches them.
+const opaqueRecord = (entries: Map<string, Value>, extra: readonly Value[]): Value => {
+  const fields = [...entries.values(), ...extra];
+  requireData(fields);
+
+  if (!fields.some((value) => containersOf(value).length > 0)) {
+    return data;
+  }
+
+  const result: Value = { kind: 'object', entries, opaque: true };
+  rememberInsertions(result, extra);
+
+  return result;
+};
+
 const objectValue = (
   node: SyntaxNode,
   evaluate: (node: SyntaxNode) => Value,
@@ -87,16 +143,15 @@ const objectValue = (
 ): Value => {
   const entries = new Map<string, Value>();
   let spread = false;
+  const extra: Value[] = [];
 
   for (const property of children(node).filter((part) => !['{', '}', ','].includes(part.name))) {
-    const opaque = objectProperty(property, { evaluate, text, entries });
+    const opaque = objectProperty(property, { evaluate, text, entries, extra });
     spread ||= opaque;
   }
 
   if (spread) {
-    requireData([...entries.values()]);
-
-    return { kind: 'data' };
+    return opaqueRecord(entries, extra);
   }
 
   return { kind: 'object', entries };
@@ -107,29 +162,47 @@ const dictionaryValue = (node: SyntaxNode, evaluate: (node: SyntaxNode) => Value
   const entries = new Map<string, Value>();
   const computed: Value[] = [];
 
-  for (let index = 0; index < parts.length; index += 3) {
-    const [keyNode, separator, valueNode] = parts.slice(index, index + 3);
+  for (let index = 0; index < parts.length;) {
+    const first = parts[index];
 
-    if (keyNode === undefined || separator?.name !== ':' || valueNode === undefined) {
-      return failInspection('Unsupported dictionary entry.');
-    }
+    if (first?.name === '**') {
+      const spreadTarget = parts[index + 1];
 
-    const key = evaluate(keyNode);
+      if (spreadTarget === undefined) {
+        return failInspection('Unsupported dictionary entry.');
+      }
 
-    if (key.kind === 'string') {
-      entries.set(key.value, evaluate(valueNode));
+      const value = evaluate(spreadTarget);
+
+      if (!spreadObject(entries, value)) {
+        computed.push(possibleItem(value));
+      }
+
+      index += 2;
     } else {
-      // A key computed from inert data cannot be looked up by name. The dictionary then only
-      // holds inert data, so nothing in it can later authorize a path.
-      requireData([key]);
-      computed.push(evaluate(valueNode));
+      const [keyNode, separator, valueNode] = parts.slice(index, index + 3);
+
+      if (keyNode === undefined || separator?.name !== ':' || valueNode === undefined) {
+        return failInspection('Unsupported dictionary entry.');
+      }
+
+      const key = evaluate(keyNode);
+
+      if (key.kind === 'string') {
+        entries.set(key.value, evaluate(valueNode));
+      } else {
+        // A key computed from inert data cannot be looked up by name. The dictionary then only
+        // holds inert data, so nothing in it can later authorize a path.
+        requireData([key]);
+        computed.push(evaluate(valueNode));
+      }
+
+      index += 3;
     }
   }
 
   if (computed.length > 0) {
-    requireData([...computed, ...entries.values()]);
-
-    return { kind: 'data' };
+    return opaqueRecord(entries, computed);
   }
 
   return { kind: 'object', entries };
@@ -150,7 +223,11 @@ const formatValue = (node: SyntaxNode, evaluate: (node: SyntaxNode) => Value): V
     requireData([evaluate(fields[0])]);
 
     for (const spec of fields.slice(1)) {
-      if (spec.name !== 'FormatSpec' && spec.name !== 'FormatConversion') {
+      if (
+        spec.name !== 'FormatSpec' &&
+        spec.name !== 'FormatConversion' &&
+        spec.name !== 'FormatSelfDoc'
+      ) {
         return failInspection('Unsupported format specifier.');
       }
 
@@ -167,4 +244,78 @@ const formatValue = (node: SyntaxNode, evaluate: (node: SyntaxNode) => Value): V
   return { kind: 'text' };
 };
 
-export { objectValue, dictionaryValue, formatValue };
+const arrayValue = (node: SyntaxNode, evaluate: (node: SyntaxNode) => Value): Value => {
+  return sequenceValue(children(node), evaluate, node.name === 'SetExpression');
+};
+
+const sequenceValue = (
+  nodes: readonly SyntaxNode[],
+  evaluate: (node: SyntaxNode) => Value,
+  isSet = false,
+): Value => {
+  const parts = nodes.filter((part) => !['[', ']', '(', ')', '{', '}', ','].includes(part.name));
+
+  const items: Value[] = [];
+
+  // Array holes shift every following positional binding. Do not compress them away.
+  let opaque = nodes.some(
+    (part, index) => part.name === ',' && ['[', ','].includes(nodes[index - 1]?.name ?? ''),
+  );
+
+  let unordered = isSet;
+
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index];
+
+    if (part === undefined) {
+      return failInspection('Missing array element.');
+    }
+
+    if (['Spread', '*'].includes(part.name)) {
+      const next = parts[index + 1];
+
+      if (next === undefined) {
+        return failInspection('Missing spread operand.');
+      }
+
+      const operand = evaluate(next);
+      const value = operand.kind === 'builtin' ? (operand.collection ?? operand) : operand;
+
+      if (value.kind === 'list' && value.opaque !== true) {
+        unordered ||= value.unordered === true;
+
+        if (items.length + value.items.length > 4096) {
+          return failInspection('Expanded sequence exceeds the value inspection budget.');
+        }
+
+        items.push(...value.items);
+      } else {
+        requireData([value]);
+        items.push(possibleItem(value));
+        opaque = true;
+      }
+
+      index += 1;
+    } else {
+      items.push(evaluate(part));
+    }
+  }
+
+  if (opaque) {
+    requireData(items);
+
+    return opaqueView(data, items);
+  }
+
+  return unordered ? { kind: 'list', items, unordered: true } : { kind: 'list', items };
+};
+
+export {
+  sequenceValue,
+  arrayValue,
+  objectValue,
+  objectProperty,
+  spreadObject,
+  dictionaryValue,
+  formatValue,
+};

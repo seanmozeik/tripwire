@@ -45,4 +45,32 @@ const resolveWritePath = (absolutePath: string, seen: Set<string> = new Set<stri
   return path.join(resolveWritePath(parent, seen), path.basename(absolutePath));
 };
 
-export { resolveExistingPath, resolveWritePath };
+// A file may appear between inspection and a later read. Check a dangling
+// link's destination too, without treating it as an existing allowlisted file.
+const resolveReadPath = (absolutePath: string): string | null => {
+  const resolved = resolveExistingPath(absolutePath);
+
+  if (resolved !== null) {
+    return resolved;
+  }
+
+  try {
+    if (lstatSync(absolutePath, { throwIfNoEntry: false })?.isSymbolicLink() !== true) {
+      return null;
+    }
+  } catch (cause) {
+    if (
+      cause instanceof Error &&
+      'code' in cause &&
+      ['ENOENT', 'ENOTDIR', 'EACCES', 'ELOOP', 'ENAMETOOLONG', 'EPERM'].includes(String(cause.code))
+    ) {
+      return null;
+    }
+
+    throw cause;
+  }
+
+  return resolveWritePath(absolutePath);
+};
+
+export { resolveExistingPath, resolveReadPath, resolveWritePath };

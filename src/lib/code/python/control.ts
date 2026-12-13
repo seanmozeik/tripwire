@@ -1,8 +1,9 @@
 import type { SyntaxNode } from '@lezer/common';
 
 import { isBuiltinException } from '../builtins';
-import { Flow, forgetLoopWrites, type ControlContext, type EvaluationSnapshot } from '../control';
+import type { ControlContext } from '../control';
 import { data, requireData } from '../data';
+import { inspectTryPaths } from '../evaluation/exceptions';
 import { children, failInspection } from '../syntax';
 import type { Value } from '../types';
 
@@ -56,20 +57,6 @@ const inspectHandler = (
   context.statement(clause.body);
 };
 
-const inspectFinally = (
-  body: SyntaxNode,
-  states: readonly EvaluationSnapshot[],
-  context: ControlContext,
-): readonly EvaluationSnapshot[] =>
-  states.map((state) => {
-    context.restore({ ...state, flow: Flow.normal });
-    context.statement(body);
-    const after = context.snapshot();
-    const inherited = (after.flow & Flow.normal) > 0 ? state.flow : 0;
-
-    return { ...after, flow: (after.flow & ~Flow.normal) | inherited };
-  });
-
 const inspectPythonTry = (
   node: SyntaxNode,
   context: ControlContext,
@@ -82,41 +69,23 @@ const inspectPythonTry = (
     return failInspection('Missing try body.');
   }
 
-  const before = context.snapshot();
-  context.statement(body);
-  let normal = context.snapshot();
-  const handlers: EvaluationSnapshot[] = [];
-  let finalBody: SyntaxNode | undefined;
+  const branches = clauses(parts.slice(parts.indexOf(body) + 1));
 
-  for (const clause of clauses(parts.slice(parts.indexOf(body) + 1))) {
-    if (clause.kind === 'except') {
-      context.restore(before);
-      // A handler can start after any prefix of the try body. Forget its writes
-      // without contaminating the successful exit from that body.
-      forgetLoopWrites(body, context);
-      context.restore({ ...context.snapshot(), flow: Flow.normal });
+  const handlers = branches
+    .filter((branch) => branch.kind === 'except')
+    .map((clause) => () => {
       inspectHandler(clause, context, bind);
-      handlers.push(context.snapshot());
-    } else if (clause.kind === 'else') {
-      context.restore(normal);
-      context.statement(clause.body);
-      normal = context.snapshot();
-    } else {
-      finalBody = clause.body;
-    }
-  }
+    });
 
-  const states = [normal, ...handlers];
-
-  if (finalBody === undefined) {
-    context.join(states);
-  } else {
-    context.restore(before);
-    forgetLoopWrites(body, context);
-    // Unhandled exceptions also execute finally, even with except clauses.
-    states.push({ ...context.snapshot(), flow: Flow.raise });
-    context.join(inspectFinally(finalBody, states, context));
-  }
+  inspectTryPaths(
+    {
+      body,
+      handlers,
+      otherwise: branches.find((clause) => clause.kind === 'else')?.body,
+      cleanup: branches.find((clause) => clause.kind === 'finally')?.body,
+    },
+    context,
+  );
 };
 
 export { inspectPythonTry };

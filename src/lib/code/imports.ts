@@ -1,7 +1,7 @@
 import type { SyntaxNode } from '@lezer/common';
 
 import { children, failInspection, stringLiteral } from './syntax';
-import type { CodeLanguage, Value } from './types';
+import type { Value } from './types';
 import { moduleName, symbol } from './values';
 
 const pythonModuleBinding = (
@@ -11,7 +11,11 @@ const pythonModuleBinding = (
   const qualified = from === null ? moduleName(name, 'python') : `${from}.${name}`;
 
   // An unaliased "import os.path" binds os, while "from os import path" binds os.path.
-  return { qualified, bound: from === null ? (qualified.split('.')[0] ?? qualified) : qualified };
+  return {
+    qualified,
+    bound:
+      from === null && name !== 'posixpath' ? (qualified.split('.')[0] ?? qualified) : qualified,
+  };
 };
 
 const dottedImport = (
@@ -108,8 +112,8 @@ const pythonImport = (
 const javascriptImport = (
   parts: readonly SyntaxNode[],
   text: (node: SyntaxNode) => string,
-  language: CodeLanguage,
-  resolveModule: (specifier: string) => string = (specifier) => moduleName(specifier, language),
+  resolveModule: (specifier: string) => Value,
+  property: (value: Value, name: string) => Value,
 ): ReadonlyMap<string, Value> => {
   const source = parts.find((part) => part.name === 'String');
 
@@ -120,23 +124,18 @@ const javascriptImport = (
   const module = resolveModule(stringLiteral(text(source)));
   const group = parts.find((part) => part.name === 'ImportGroup');
 
-  if (group === undefined) {
-    const binding = parts.find((part) => part.name === 'VariableDefinition');
+  const bindings = new Map<string, Value>();
+  const binding = parts.find((part) => part.name === 'VariableDefinition');
 
-    if (binding === undefined) {
-      // A side-effect import binds nothing. Its module was already resolved or rejected above.
-      return new Map();
-    }
-
-    return new Map([[text(binding), symbol(module)]]);
+  if (binding !== undefined) {
+    bindings.set(text(binding), module);
   }
 
-  if (parts.some((part) => part.name === 'VariableDefinition')) {
-    return failInspection('Combined default and named import requires review.');
+  if (group === undefined) {
+    return bindings;
   }
 
   const names = children(group).filter((part) => !['{', '}', ','].includes(part.name));
-  const bindings = new Map<string, Value>();
 
   for (let index = 0; index < names.length; index += 1) {
     const imported = names[index];
@@ -151,7 +150,7 @@ const javascriptImport = (
       return failInspection('Import alias is unresolved.');
     }
 
-    bindings.set(text(alias), symbol(`${module}.${text(imported)}`));
+    bindings.set(text(alias), property(module, text(imported)));
 
     if (alias !== imported) {
       index += 2;

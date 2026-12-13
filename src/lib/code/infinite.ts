@@ -1,41 +1,59 @@
 import { data, isData, requireData } from './data';
+import { containersOf } from './evaluation/references';
+import { zippedSequence } from './literal-data';
+import { selected } from './python/iterables';
+import { failInspection } from './syntax';
 import type { Value } from './types';
+import { guardIteration } from './values';
 
-const INFINITE: Value = { kind: 'infinite' };
-
-const isBounded = (value: Value): boolean =>
-  value.kind === 'list' || value.kind === 'string' || (value.kind !== 'infinite' && isData(value));
-
-// `itertools.count`, `cycle`, and a `repeat` with no count never end. The value is not data, so
-// list(), sum(), enumerate(), a loop, or any other consumer is refused. Only `islice` and a
-// `zip` that also has a bounded sequence cut it short.
+// An infinite source is never inert. Only a finite slice or a zip with
+// another bounded input can consume it, and both retain element aliases.
 const infiniteCall = (name: string, args: readonly Value[]): Value | null => {
+  const [first] = args;
+
   if (name === 'itertools.count' || name === 'itertools.cycle') {
     requireData(args);
 
-    return INFINITE;
+    if (name === 'itertools.cycle' && first !== undefined) {
+      for (const source of containersOf(first)) {
+        guardIteration(source);
+      }
+
+      return { kind: 'infinite', item: selected(first) };
+    }
+
+    return { kind: 'infinite', item: data };
   }
 
   if (name === 'itertools.repeat' && args.length === 1) {
     requireData(args);
 
-    return INFINITE;
+    return { kind: 'infinite', item: first ?? data };
   }
 
-  if (name === 'itertools.islice' && args[0]?.kind === 'infinite') {
+  if (name === 'itertools.islice' && first?.kind === 'infinite') {
     requireData(args.slice(1));
+    const stop = args.length === 2 ? args[1] : args[2];
 
-    return data;
+    if (args.length > 4 || stop?.kind !== 'number' || stop.value < 0) {
+      return failInspection('An infinite iterator needs a finite slice stop.');
+    }
+
+    return { kind: 'list', items: [first.item], unordered: true };
   }
 
-  if (name === 'zip' && args.some((arg) => arg.kind === 'infinite')) {
-    const others = args.filter((arg) => arg.kind !== 'infinite');
+  if (
+    name === 'zip' &&
+    args.some((arg) => arg.kind === 'infinite') &&
+    args.some((arg) => isData(arg))
+  ) {
+    const bounded = args.map((arg): Value =>
+      arg.kind === 'infinite' ? { kind: 'list', items: [arg.item], unordered: true } : arg,
+    );
 
-    if (others.some((arg) => isBounded(arg))) {
-      requireData(others);
+    requireData(bounded);
 
-      return data;
-    }
+    return zippedSequence(bounded);
   }
 
   return null;

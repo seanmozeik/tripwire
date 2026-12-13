@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 
 import { type Decision, allow, deny } from '../lib/decision';
+import { pathPattern } from '../lib/filename-pattern';
 import { resolveExistingPath } from '../lib/path-resolution';
 
 // Reading a credential file is already refused. Listing the directory that holds it still
@@ -33,60 +34,16 @@ const credentialDirectories = (): readonly string[] => {
 
 const SSH_DIRECTORY = /(?<prefix>^|\/)\.ssh(?:\/|$)/u;
 
-// One path segment of a glob as a regular expression. A leading wildcard does not match a
-// name that starts with a dot, as in Python's glob module.
-const segmentPattern = (segment: string): string => {
-  let source = '';
-
-  for (let index = 0; index < segment.length; index += 1) {
-    const character = segment.charAt(index);
-
-    if (character === '*') {
-      source += '[^/]*';
-    } else if (character === '?') {
-      source += '[^/]';
-    } else if (character === '[') {
-      const end = segment.indexOf(']', index + 2);
-
-      if (end === -1) {
-        source += String.raw`\[`;
-      } else {
-        const body = segment.slice(index + 1, end).replace(/^!/u, '^');
-        source += `[${body.replaceAll('\\', String.raw`\\`)}]`;
-        index = end;
-      }
-    } else {
-      source += character.replaceAll(/[$()+.[\\\]^{|}]/gu, String.raw`\$&`);
-    }
-  }
-
-  return /^[*?[]/u.test(segment) ? `(?!\\.)${source}` : source;
-};
-
-const globRegex = (pattern: string): RegExp => {
-  const segments = pattern.split('/');
-
-  const parts = segments.map((segment, index) => {
-    const last = index === segments.length - 1;
-
-    if (segment === '**') {
-      return last ? String.raw`(?!\.)[^/]+` : String.raw`(?:(?!\.)[^/]+/)*`;
-    }
-
-    return `${segmentPattern(segment)}${last ? '' : '/'}`;
-  });
-
-  return new RegExp(`^${parts.join('')}$`, 'u');
-};
+interface Listing {
+  readonly recursive: boolean;
+  readonly pattern?: string | undefined;
+  readonly includeHidden?: boolean;
+}
 
 const within = (candidate: string, directory: string): boolean =>
   candidate === directory || candidate.startsWith(`${directory}/`);
 
-const listingDenied = (
-  target: string,
-  listing: { readonly recursive: boolean; readonly pattern?: string | undefined },
-  cwd: string | null,
-): boolean => {
+const listingDenied = (target: string, listing: Listing, cwd: string | null): boolean => {
   const candidates = new Set([target]);
   const real = resolveExistingPath(target);
 
@@ -113,23 +70,21 @@ const listingDenied = (
         ? path.posix.normalize(listing.pattern)
         : path.posix.join(cwd, listing.pattern);
 
-    const matcher = globRegex(absolute);
+    const matcher = pathPattern(absolute, listing);
+
+    if (matcher === null) {
+      return true;
+    }
 
     return directories.some((entry) =>
-      [entry, ...PROBE_NAMES.map((name) => `${entry}/${name}`)].some((probe) =>
-        matcher.test(probe),
-      ),
+      [entry, ...PROBE_NAMES.map((name) => `${entry}/${name}`)].some((probe) => matcher(probe)),
     );
   }
 
   return false;
 };
 
-const listProtect = (
-  target: string,
-  listing: { readonly recursive: boolean; readonly pattern?: string | undefined },
-  cwd: string | null,
-): Decision =>
+const listProtect = (target: string, listing: Listing, cwd: string | null): Decision =>
   listingDenied(target, listing, cwd)
     ? deny(
         'embedded-code',

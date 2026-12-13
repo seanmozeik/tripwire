@@ -1,11 +1,23 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+} from 'node:fs';
 import path from 'node:path';
 
+import { isDataModule } from '../lib/code/filesystem/data-module';
 import type { ReviewedModule } from '../lib/config';
+import { readProtect } from './read-protect';
 
 type ReviewedModuleVerdict =
   | { readonly kind: 'allow' }
+  | { readonly kind: 'data'; readonly bytes: number }
   | { readonly kind: 'warn'; readonly message: string }
   | { readonly kind: 'deny'; readonly message: string };
 
@@ -57,6 +69,7 @@ const reviewedModuleVerdict = (
   target: string,
   reviewed: readonly ReviewedModule[],
   priorWriter: string | null,
+  remaining: number,
 ): ReviewedModuleVerdict => {
   if (priorWriter !== null) {
     return denyModule(
@@ -84,6 +97,12 @@ const reviewedModuleVerdict = (
     const matches = reviewed.flatMap((entry) => matchEntry(entry, resolved) ?? []);
 
     if (matches.length === 0) {
+      const bytes = readDataModule(resolved, remaining);
+
+      if (bytes !== null) {
+        return { kind: 'data', bytes };
+      }
+
       return denyModule(
         `Module ${JSON.stringify(target)} can execute code that was not inspected. List it in the inlineImports.reviewedModules config as { "path", "sha256" } to allow it.`,
       );
@@ -110,4 +129,67 @@ const reviewedModuleVerdict = (
   }
 };
 
-export { reviewedModuleVerdict, type ReviewedModuleVerdict };
+const readDataModule = (file: string, remaining: number): number | null => {
+  if (!/\.(?:[cm]?[jt]s)$/u.test(file) || readProtect({ file_path: file }).kind !== 'allow') {
+    return null;
+  }
+
+  const descriptor = openSync(
+    file,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+
+  try {
+    const info = fstatSync(descriptor);
+
+    if (!info.isFile() || info.size === 0 || info.size > remaining) {
+      return null;
+    }
+
+    const buffer = Buffer.alloc(info.size + 1);
+
+    if (readSync(descriptor, buffer, 0, buffer.length, 0) !== info.size) {
+      return null;
+    }
+
+    const source = new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, info.size));
+
+    return isDataModule(source, file.endsWith('ts')) ? info.size : null;
+  } finally {
+    closeSync(descriptor);
+  }
+};
+
+// The verifier and the policy decision share one snapshot. Its lifetime
+// ends with this inline program, including after a denied attempt.
+const reviewModules = (
+  reviewed: readonly ReviewedModule[],
+  priorWriter: string | null,
+): ((target: string) => ReviewedModuleVerdict) => {
+  const checked = new Map<string, ReviewedModuleVerdict>();
+  let remaining = 65_536;
+
+  return (target) => {
+    const cached = checked.get(target);
+
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    if (checked.size >= 16) {
+      return denyModule('Too many local modules to inspect in one program.');
+    }
+
+    const verdict = reviewedModuleVerdict(target, reviewed, priorWriter, remaining);
+
+    if (verdict.kind === 'data') {
+      remaining -= verdict.bytes;
+    }
+
+    checked.set(target, verdict);
+
+    return verdict;
+  };
+};
+
+export { reviewModules, type ReviewedModuleVerdict };

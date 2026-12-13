@@ -7,6 +7,7 @@ const python = (source: string): string => `python3 -I -c ${quote(source)}`;
 const decide = (command: string) => decideBash(command, {}, { cwd: '/tripwire-policy-fixture' });
 
 bunTest.test.each([
+  "import subprocess\nsubprocess.run('git status', shell=True, stdin=subprocess.DEVNULL)",
   "import subprocess\nr = subprocess.run(['git', 'status', '--short'], capture_output=True, text=True, stdin=subprocess.DEVNULL)\nprint(r.stdout)",
   String.raw`import re
 n = 'State'.lower()
@@ -39,7 +40,7 @@ bunTest.test.each([
   "import subprocess\nsubprocess.run(['git', 'status'], stdin=3)",
   "import subprocess, sys\nsubprocess.run(['git', 'status'], stdin=sys.stdin)",
   "import subprocess\nsubprocess.run(['git', 'status'], stdin=subprocess.PIPE)",
-  "import subprocess\nsubprocess.run('git status', shell=True, stdin=subprocess.DEVNULL)",
+  "import subprocess\nsubprocess.run('git reset --hard', shell=True, stdin=subprocess.DEVNULL)",
   "import subprocess, os\nsubprocess.run([os.getenv('PATH')], stdin=subprocess.DEVNULL)",
   "import subprocess\nsubprocess.run(['rm', '-rf', '/Users/example/Documents'], stdin=subprocess.DEVNULL)",
   "import re, os\nprint(re.sub('a', lambda m: os.getenv('AWS_SECRET_ACCESS_KEY'), 'a'))",

@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 
+import type { WorkingDirectory } from '../working-directories';
 import type { CallArguments } from './arguments';
+import { data } from './data';
 import type { Scope } from './scope';
 import type { Value } from './types';
 
@@ -119,7 +121,7 @@ const recursionKey = (
   body: { readonly from: number; readonly to: number },
   scope: Scope,
   args: CallArguments,
-  cwd: string | null,
+  cwd: WorkingDirectory,
 ): string => {
   const budget: Budget = { left: 400 };
   const chain: string[] = [];
@@ -137,4 +139,32 @@ const recursionKey = (
   ].join('|');
 };
 
-export { recursionKey };
+// Exploring both sides of a base case can otherwise count forever. Widen
+// only recursive numeric arguments before inspecting the body again. A
+// computed path or command must still resolve under that wider input.
+const recursiveArguments = (
+  body: { readonly from: number; readonly to: number },
+  args: CallArguments,
+  active: ReadonlySet<string>,
+): CallArguments => {
+  if (active.size === 0) {
+    return args;
+  }
+
+  const prefix = `${body.from}:${body.to}|`;
+
+  for (const key of active) {
+    if (key.startsWith(prefix)) {
+      return {
+        positional: args.positional.map((value) => (value.kind === 'number' ? data : value)),
+        keywords: new Map(
+          [...args.keywords].map(([name, value]) => [name, value.kind === 'number' ? data : value]),
+        ),
+      };
+    }
+  }
+
+  return args;
+};
+
+export { recursionKey, recursiveArguments };

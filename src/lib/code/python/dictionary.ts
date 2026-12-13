@@ -1,9 +1,14 @@
+import { possibleItem } from '../evaluation/references';
 import { failInspection } from '../syntax';
 import type { Value } from '../types';
 import { textValue } from '../values';
 
 const dictionaryView = (receiver: Value, name: string, args: readonly Value[]): Value | null => {
-  if (receiver.kind !== 'object' || !['keys', 'values', 'items'].includes(name)) {
+  if (
+    (receiver.kind !== 'object' &&
+      !(receiver.kind === 'data' && receiver.containers !== undefined)) ||
+    !['keys', 'values', 'items'].includes(name)
+  ) {
     return null;
   }
 
@@ -17,7 +22,11 @@ const dictionaryView = (receiver: Value, name: string, args: readonly Value[]): 
 };
 
 const dictionaryItems = (view: Extract<Value, { kind: 'dictionary-view' }>): Value => {
-  if (view.receiver.opaque === true || view.receiver.entries.size > 128) {
+  if (view.receiver.kind === 'data' || view.receiver.opaque === true) {
+    return { kind: 'list', unordered: true, items: [possibleItem(view)] };
+  }
+
+  if (view.receiver.entries.size > 128) {
     return failInspection('Dictionary view iteration needs unchanged bounded literal entries.');
   }
 

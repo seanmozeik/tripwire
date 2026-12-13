@@ -30,6 +30,7 @@ const BACKGROUND_PID_VALUE = '__tripwire_background_pid__';
 interface Environment {
   dialect: 'bash' | 'zsh';
   cwd: string | null;
+  cwdChoices?: readonly string[] | undefined;
   startup: StartupState;
   directoryStack: (string | null)[];
   /** Absolute literal `mkdir -p` targets made earlier on this path of the program. */
@@ -80,6 +81,7 @@ const emptyEnvironment = (): Environment => ({
 const cloneEnvironment = (environment: Environment): Environment => ({
   dialect: environment.dialect,
   cwd: environment.cwd,
+  cwdChoices: environment.cwdChoices,
   startup: joinStartup(environment.startup),
   directoryStack: [...environment.directoryStack],
   createdDirectories: new Set(environment.createdDirectories),

@@ -1,9 +1,8 @@
-import { cpuUsage } from 'node:process';
-
 import type { SyntaxNode } from '@lezer/common';
 import { parser as javascript } from '@lezer/javascript';
 import { parser as python } from '@lezer/python';
 
+import { inspectionCpuUsage } from './evaluation/cpu';
 import { normalizePythonStrings } from './python/source';
 import type { CodeLanguage } from './types';
 
@@ -50,16 +49,61 @@ const syntaxError = (language: CodeLanguage, source: string, offset: number): ne
   );
 };
 
+const tuplePart = (part: SyntaxNode) => part.name === ',' || part.name === 'VariableName';
+
+// Lezer wraps a single '*' in an error node for unparenthesized
+// comprehension targets. Accept only a complete, flat tuple of names with
+// exactly one starred name. All other recovery nodes remain syntax errors.
+const comprehensionStar = (node: SyntaxNode, source: string): boolean => {
+  const { parent } = node;
+  const star = node.firstChild;
+
+  if (
+    parent === null ||
+    (parent.name !== 'ArgList' && !parent.name.endsWith('ComprehensionExpression')) ||
+    star?.name !== '*' ||
+    star.nextSibling !== null ||
+    node.to !== node.from + 1 ||
+    source[node.from] !== '*'
+  ) {
+    return false;
+  }
+
+  let left = node.prevSibling;
+  let right = node.nextSibling;
+
+  while (left !== null && tuplePart(left)) {
+    left = left.prevSibling;
+  }
+
+  while (right !== null && tuplePart(right)) {
+    right = right.nextSibling;
+  }
+
+  if (left?.name !== 'for' || right?.name !== 'in') {
+    return false;
+  }
+
+  const target = source.slice(left.to, right.from);
+  const tuple = target.split(',');
+
+  return (
+    target.indexOf('*') === target.lastIndexOf('*') &&
+    tuple.length >= 2 &&
+    tuple.every((part) => /^[A-Za-z_]\w*$/u.test(part.trim().replace(/^\*\s*/u, '')))
+  );
+};
+
 const parseCode = (language: CodeLanguage, source: string): SyntaxNode => {
   if (source.length > MAX_SOURCE) {
     throw new CodeInspectionError('Code exceeds the source size limit.');
   }
 
   // Charge normalization and parser work, not time spent descheduled on a busy host.
-  const started = cpuUsage();
+  const started = inspectionCpuUsage();
 
   const overBudget = (): boolean => {
-    const elapsed = cpuUsage(started);
+    const elapsed = inspectionCpuUsage(started);
 
     return elapsed.user + elapsed.system > 40_000;
   };
@@ -85,28 +129,30 @@ const parseCode = (language: CodeLanguage, source: string): SyntaxNode => {
   }
 
   let count = 0;
-  const stack = [{ node: tree.topNode, depth: 0 }];
+  let depth = 0;
+  // Lezer visits nodes with one cursor. Charge CPU in bounded batches and again at the
+  // end so short inputs use the same time budget as large ones.
+  tree.iterate({
+    enter(node) {
+      count += 1;
 
-  while (stack.length > 0) {
-    const item = stack.pop();
+      if (count > MAX_NODES || depth > MAX_DEPTH || (count % 32 === 0 && overBudget())) {
+        throw new CodeInspectionError('Code exceeds the tree inspection budget.');
+      }
 
-    if (item === undefined) {
-      break;
-    }
+      if (node.type.isError && !(language === 'python' && comprehensionStar(node.node, source))) {
+        syntaxError(language, source, node.from);
+      }
 
-    count += 1;
+      depth += 1;
+    },
+    leave() {
+      depth -= 1;
+    },
+  });
 
-    if (count > MAX_NODES || item.depth > MAX_DEPTH || overBudget()) {
-      throw new CodeInspectionError('Code exceeds the tree inspection budget.');
-    }
-
-    if (item.node.type.isError) {
-      syntaxError(language, source, item.node.from);
-    }
-
-    for (const node of children(item.node).toReversed()) {
-      stack.push({ node, depth: item.depth + 1 });
-    }
+  if (overBudget()) {
+    throw new CodeInspectionError('Code exceeds the tree inspection budget.');
   }
 
   return tree.topNode;
@@ -131,21 +177,45 @@ const stringLiteral = (text: string, language: CodeLanguage = 'javascript'): str
 
   const body = literal.slice(delimiter.length, -delimiter.length);
 
-  return raw ? body : decodeEscapes(body);
+  return raw ? body : decodeEscapes(body, language);
 };
 
-const decodeEscapes = (body: string): string => {
-  const simple: Readonly<Record<string, string>> = {
-    n: '\n',
-    r: '\r',
-    t: '\t',
-    b: '\b',
-    f: '\f',
-    v: '\v',
-    '\\': '\\',
-    "'": "'",
-    '"': '"',
-  };
+const SIMPLE_ESCAPES: Readonly<Record<string, string>> = {
+  n: '\n',
+  r: '\r',
+  t: '\t',
+  b: '\b',
+  f: '\f',
+  v: '\v',
+  '\\': '\\',
+  "'": "'",
+  '"': '"',
+};
+
+const unicodeEscape = (
+  body: string,
+  index: number,
+  language: CodeLanguage,
+): { value: string; end: number } => {
+  const prefix = body[index];
+  const braced = language !== 'python' && prefix === 'u' && body[index + 1] === '{';
+  const start = index + (braced ? 2 : 1);
+  const count = { x: 2, u: 4, U: 8 }[prefix ?? ''] ?? 4;
+  const end = braced ? body.indexOf('}', start) : start + count;
+  const digits = body.slice(start, end);
+  const value = Number.parseInt(digits, 16);
+
+  if (end < start || end > body.length || !/^[0-9a-f]+$/iu.test(digits) || value > 0x10_ff_ff) {
+    return failInspection('Unsupported Unicode escape.');
+  }
+
+  return { value: String.fromCodePoint(value), end: braced ? end : end - 1 };
+};
+
+const decodeEscapes = (body: string, language: CodeLanguage = 'python'): string => {
+  if (!body.includes('\\')) {
+    return body;
+  }
 
   let result = '';
 
@@ -160,20 +230,22 @@ const decodeEscapes = (body: string): string => {
         return failInspection('Incomplete escape.');
       }
 
-      if (simple[escaped] !== undefined) {
-        result += simple[escaped];
-      } else if (escaped === 'x' || escaped === 'u') {
-        const count = escaped === 'x' ? 2 : 4;
-        const digits = body.slice(index + 1, index + 1 + count);
-
-        if (digits.length !== count || !/^[0-9a-f]+$/iu.test(digits)) {
-          return failInspection('Unsupported Unicode escape.');
+      if (SIMPLE_ESCAPES[escaped] !== undefined) {
+        result += SIMPLE_ESCAPES[escaped];
+      } else if (escaped === 'x' || escaped === 'u' || (escaped === 'U' && language === 'python')) {
+        const decoded = unicodeEscape(body, index, language);
+        result += decoded.value;
+        index = decoded.end;
+      } else if (escaped === '\n' || escaped === '\r') {
+        if (escaped === '\r' && body[index + 1] === '\n') {
+          index += 1;
         }
-
-        result += String.fromCodePoint(Number.parseInt(digits, 16));
-        index += count;
-      } else {
-        return failInspection('Unsupported string escape.');
+      } else if (/\d/u.test(escaped) || (language === 'python' && escaped === 'N')) {
+        return failInspection('Unsupported numeric or named character escape.');
+      } else if (language === 'python') {
+        result += `\\${escaped}`;
+      } else if (!['\u2028', '\u2029'].includes(escaped)) {
+        result += escaped;
       }
     } else {
       result += char;

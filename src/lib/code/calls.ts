@@ -1,24 +1,40 @@
 import path from 'node:path';
 
-import { resolveShellPath } from '../bash/cwd';
+import type { WorkingDirectory } from '../working-directories';
 import type { CallArguments } from './arguments';
 import { builtinCall, builtinMethod } from './builtins';
 import { normalizeCallArguments } from './call-signatures';
 import { callbackCall } from './callbacks';
 import { data, dataCall, dataMethod, isData, requireData, text } from './data';
+import { alternativeCall } from './evaluation/alternatives';
+import { joinValues } from './evaluation/choices';
+import { keyedCall } from './evaluation/keyed';
+import { asyncCall, promise } from './evaluation/promises';
+import { opaqueView, possibleItem } from './evaluation/references';
 import { validateReadOptions, validateWriteOptions } from './file-options';
-import { listedPaths } from './filesystem/path-listing';
-import { filesystemValueCall } from './filesystem/path-values';
-import { recordOperation, recordProcess, type OperationContext } from './operations';
-import { isPackageJsonSpecifier } from './package-json-module';
+import { resolveDirectories } from './filesystem/directories';
+import { entryCall } from './filesystem/directory-entries';
+import { PATH_METADATA, metadataCall, opaquePathCall } from './filesystem/metadata';
+import { directoryValues, listedPaths } from './filesystem/path-listing';
+import { filesystemValueCall, pathlibMethod, constructedPath } from './filesystem/path-values';
+import { codeModeCall } from './interpreter/mode';
+import { processCall } from './interpreter/process';
+import { indexedSequence, literalJson, literalSplit, objectSequence } from './literal-data';
+import { platformCall } from './literals/platform';
+import { exactMethod, literalConversion } from './literals/scalar';
+import { recordOperation, type OperationContext } from './operations';
 import { pythonLibraryCall } from './python-library';
+import { dictionaryAdditions } from './python/collections';
+import { randomSelection } from './python/iterables';
+import { operatorCall } from './python/operators';
+import { shlexCall } from './python/shlex';
+import { stdinCall } from './python/streams';
 import { resolvePathCall } from './resolved-paths';
 import { failInspection } from './syntax';
 import { tarMethod } from './tarfile';
 import type { CodeLanguage, Value } from './types';
 import {
-  moduleName,
-  pythonJoin,
+  invalidateContainer,
   REVIEWED_MODULE_PREFIX,
   symbol,
   textValue,
@@ -59,49 +75,14 @@ const FILE_OPERATIONS = new Map<string, 'delete' | 'read' | 'write' | 'truncate'
   ]),
 ]);
 
-const PROCESS = new Set([
-  'subprocess.run',
-  'subprocess.call',
-  'subprocess.check_call',
-  'subprocess.check_output',
-  'subprocess.Popen',
-  'child_process.execFile',
-  'child_process.execFileSync',
-  'child_process.spawn',
-  'child_process.spawnSync',
-]);
-
 interface CallContext extends OperationContext {
+  readonly home: string | null;
+  readonly deferred: (fn: Value, values: readonly Value[]) => Value;
   readonly callback: (fn: Value, args: readonly Value[], repeated?: boolean) => Value;
   readonly language: CodeLanguage;
-  readonly changeCwd: (cwd: string | null) => void;
+  readonly changeCwd: (cwd: WorkingDirectory) => void;
   readonly repeated: boolean;
 }
-
-const processArguments = (name: string, args: readonly Value[]): readonly string[] => {
-  const [first, second] = args;
-
-  if (name.startsWith('subprocess.')) {
-    if (args.length !== 1 || first?.kind !== 'list' || first.opaque === true) {
-      return failInspection('Subprocess options or shell execution require review.');
-    }
-
-    if (first.items.length === 0) {
-      return failInspection('Empty subprocess argument list.');
-    }
-
-    return first.items.map((value) => valueString(value));
-  }
-
-  if (args.length > 2 || (second !== undefined && second.kind !== 'list')) {
-    return failInspection('Subprocess options require review.');
-  }
-
-  return [
-    valueString(first),
-    ...(second?.kind === 'list' ? second.items.map((value) => valueString(value)) : []),
-  ];
-};
 
 const pathEffect = (
   receiver: Extract<Value, { kind: 'path' | 'file' }>,
@@ -131,13 +112,6 @@ const pathEffect = (
     return resolvePathCall(receiver.path, member, args, context);
   }
 
-  if (receiver.kind === 'path' && member === 'with_name') {
-    return {
-      kind: 'path',
-      path: path.posix.join(path.posix.dirname(receiver.path), valueString(args[0])),
-    };
-  }
-
   if (receiver.kind === 'path' && member === 'relative_to') {
     if (args.length !== 1) {
       return failInspection('Relative paths need one literal ancestor.');
@@ -157,10 +131,7 @@ const pathEffect = (
     return { kind: 'path', path: relative.length === 0 ? '.' : relative };
   }
 
-  if (
-    receiver.kind === 'path' &&
-    ['stat', 'is_symlink', 'exists', 'is_file', 'is_dir'].includes(member)
-  ) {
+  if (receiver.kind === 'path' && PATH_METADATA.has(member)) {
     requireData(args);
     recordOperation(context, {
       kind: 'read',
@@ -195,6 +166,7 @@ const listPath = (
     range: context.range,
     listing: {
       recursive: member === 'rglob' || pattern?.includes('**') === true,
+      ...(pattern !== undefined && { includeHidden: true }),
       pattern: pattern === undefined ? undefined : path.posix.join(directory, pattern),
       ...(paths.kind === 'list' && { snapshot: true }),
     },
@@ -203,13 +175,27 @@ const listPath = (
   return paths;
 };
 
+const sizedRead = (receiver: Value, args: readonly Value[]): boolean =>
+  receiver.kind === 'file' &&
+  args.length === 1 &&
+  args[0]?.kind === 'number' &&
+  Number.isSafeInteger(args[0].value) &&
+  args[0].value >= 0 &&
+  args[0].value <= 10_000_000;
+
 const pathCall = (
   receiver: Extract<Value, { kind: 'path' | 'file' }>,
   member: string,
   args: readonly Value[],
   context: CallContext,
 ): Value => {
-  const extra = pathEffect(receiver, member, args, context);
+  if (receiver.kind === 'path' && member === 'open') {
+    return openFile([receiver, ...args], context);
+  }
+
+  const extra =
+    (receiver.kind === 'path' ? pathlibMethod(receiver.path, member, args, context) : null) ??
+    pathEffect(receiver, member, args, context);
 
   if (extra !== null) {
     return extra;
@@ -223,6 +209,15 @@ const pathCall = (
     return unknown;
   }
 
+  return fileMethod(receiver, member, args, context);
+};
+
+const fileMethod = (
+  receiver: Extract<Value, { kind: 'path' | 'file' }>,
+  member: string,
+  args: readonly Value[],
+  context: OperationContext,
+): Value => {
   const kinds: Readonly<Record<string, 'delete' | 'read' | 'write'>> =
     receiver.kind === 'path'
       ? {
@@ -234,7 +229,7 @@ const pathCall = (
           write_bytes: 'write',
           mkdir: 'write',
         }
-      : { read: 'read', readlines: 'read', readline: 'read', write: 'write' };
+      : { read: 'read', readlines: 'read', readline: 'read', write: 'write', writelines: 'write' };
 
   const kind = kinds[member];
 
@@ -242,7 +237,7 @@ const pathCall = (
     return failInspection(`Unsupported ${receiver.kind} method: ${member}.`);
   }
 
-  if (kind === 'read' && args.length > 0) {
+  if (kind === 'read' && args.length > 0 && !sizedRead(receiver, args)) {
     return failInspection('File read encoding and offset options require review.');
   }
 
@@ -257,13 +252,15 @@ const pathCall = (
   recordOperation(context, { kind, path: receiver.path, range: context.range });
 
   if (kind === 'read' && member !== 'readlines') {
-    return member === 'read_bytes' || receiver.binary === true ? { kind: 'bytes' } : text;
+    return member === 'read_bytes' || (receiver.kind === 'file' && receiver.binary === true)
+      ? { kind: 'bytes' }
+      : text;
   }
 
   return data;
 };
 
-const openFile = (args: readonly Value[], context: CallContext): Value => {
+const openFile = (args: readonly Value[], context: CallContext, compressed = false): Value => {
   if (args.length > 2) {
     return failInspection('File opener options are not inspected.');
   }
@@ -285,7 +282,7 @@ const openFile = (args: readonly Value[], context: CallContext): Value => {
     at: 'write',
   };
 
-  const kind = access[mode];
+  const kind = Object.hasOwn(access, mode) ? access[mode] : undefined;
 
   if (kind === undefined) {
     return failInspection('Unsupported file open mode.');
@@ -294,7 +291,9 @@ const openFile = (args: readonly Value[], context: CallContext): Value => {
   const target = valueString(args[0]);
   recordOperation(context, { kind, path: target, range: context.range });
 
-  return { kind: 'file', path: target, ...(mode.includes('b') && { binary: true }) };
+  const binary = compressed ? !mode.includes('t') : mode.includes('b');
+
+  return { kind: 'file', path: target, ...(binary && { binary: true }) };
 };
 
 const collectionMethod = (
@@ -312,10 +311,18 @@ const collectionMethod = (
     isData(fn.receiver) &&
     [
       'append',
+      'appendleft',
+      'popleft',
+      'extendleft',
+      'rotate',
       'extend',
       'insert',
       'push',
       'pop',
+      'popitem',
+      'remove',
+      'shift',
+      'unshift',
       'splice',
       'update',
       'clear',
@@ -327,11 +334,21 @@ const collectionMethod = (
   ) {
     requireData([fn.receiver, ...args]);
 
-    if (fn.receiver.kind === 'list' || fn.receiver.kind === 'object') {
-      fn.receiver.opaque = true;
+    const additions = ['update', 'extend', 'extendleft'].includes(fn.name)
+      ? args.map((item) => possibleItem(item))
+      : args;
+
+    invalidateContainer(fn.receiver, additions);
+
+    if (['pop', 'shift', 'popleft'].includes(fn.name)) {
+      return possibleItem(fn.receiver, args);
     }
 
-    return data;
+    if (fn.name === 'popitem' || fn.name === 'splice') {
+      return opaqueView(fn.receiver);
+    }
+
+    return fn.name === 'reverse' ? fn.receiver : data;
   }
 
   return null;
@@ -411,10 +428,11 @@ const pathSetMethod = (
   );
 
   if (results.length > 0 && results.every((result) => result.kind === 'path')) {
-    return {
-      kind: 'path-set',
-      paths: results.map((result) => (result.kind === 'path' ? result.path : '')),
-    };
+    return { kind: 'path-set', paths: results.map((result) => result.path) };
+  }
+
+  if (results.length > 0 && results.every((item) => item.kind === 'file')) {
+    return joinValues(results);
   }
 
   requireData(results);
@@ -431,18 +449,16 @@ const methodCall = (
   args: readonly Value[],
   context: CallContext,
 ): Value => {
+  if (fn.receiver.kind === 'directory-entry') {
+    return entryCall(args);
+  }
+
   if (fn.receiver.kind === 'path-set') {
     return pathSetMethod(fn.receiver, fn.name, args, context);
   }
 
   if (fn.receiver.kind === 'opaque-path') {
-    requireData(args);
-
-    if (['resolve', 'readlink', 'with_name', 'with_suffix'].includes(fn.name)) {
-      return fn.receiver;
-    }
-
-    return failInspection('Filesystem-derived paths cannot authorize file operations.');
+    return opaquePathCall(fn.name, args);
   }
 
   const extra = collectionMethod(fn, args);
@@ -511,7 +527,7 @@ const printCall = (fn: Value, input: CallArguments): Value | null => {
 };
 
 // Inert data holds no code, so calling it can only pass inert arguments and return data. This
-// covers functions over data (operator.itemgetter), attributes that double as methods, and the
+// covers functions over data, attributes that double as methods, and the
 // constructors of field-only records.
 const inertCall = (fn: Value, input: CallArguments, language: CodeLanguage): Value | null => {
   const inertArguments = [...input.positional, ...input.keywords.values()];
@@ -534,8 +550,95 @@ const inertCall = (fn: Value, input: CallArguments, language: CodeLanguage): Val
   return null;
 };
 
+const literalMethod = (
+  fn: Extract<Value, { kind: 'method' }>,
+  input: CallArguments,
+  args: readonly Value[],
+  language: CodeLanguage,
+): Value | null => {
+  if (
+    language === 'python' &&
+    fn.name === 'update' &&
+    (fn.receiver.kind === 'object' || fn.receiver.kind === 'data')
+  ) {
+    requireData([fn.receiver]);
+    invalidateContainer(fn.receiver, dictionaryAdditions(input));
+
+    return data;
+  }
+
+  if (language === 'python' && fn.receiver.kind === 'builtin' && fn.receiver.name === 'Random') {
+    return randomSelection(`random.${fn.name}`, input);
+  }
+
+  if (language !== 'python' && fn.name === 'entries' && args.length === 0) {
+    return indexedSequence(fn.receiver);
+  }
+
+  if (fn.receiver.kind === 'string' && fn.name === 'split' && input.keywords.size === 0) {
+    requireData(args);
+
+    return literalSplit(fn.receiver.value, args, language);
+  }
+
+  return exactMethod(fn, input, language);
+};
+
+const literalCall = (name: string, args: readonly Value[], context: CallContext): Value | null => {
+  if (
+    (name === 'json.loads' || name === 'JSON.parse') &&
+    args.length === 1 &&
+    args[0]?.kind === 'string'
+  ) {
+    return literalJson(args[0].value);
+  }
+
+  if (
+    ['Object.entries', 'Object.keys', 'Object.values'].includes(name) &&
+    args.length === 1 &&
+    args[0] !== undefined
+  ) {
+    return objectSequence(name, args[0]);
+  }
+
+  if (name === 'pathlib.Path.cwd' && args.length === 0 && context.cwd !== null) {
+    return { kind: 'path', path: context.cwd };
+  }
+
+  if (
+    ['fs.realpathSync', 'fs.realpathSync.native', 'os.path.realpath'].includes(name) &&
+    args.length === 1
+  ) {
+    const result = resolvePathCall(valueString(args[0]), 'resolve', [], context);
+
+    return result.kind === 'path' ? textValue(result.path) : text;
+  }
+
+  return (
+    keyedCall(name, args) ??
+    platformCall(name, args) ??
+    stdinCall(name, args) ??
+    filesystemValueCall(name, args, context)
+  );
+};
+
 const resolveCall = (fn: Value, input: CallArguments, context: CallContext): Value => {
-  const callback = callbackCall(fn, input, context.callback, context.language);
+  if (fn.kind === 'symbol' && fn.name.startsWith('fs.promises.')) {
+    return promise(
+      resolveCall(symbol(`fs.${fn.name.slice('fs.promises.'.length)}`), input, context),
+    );
+  }
+
+  const operator =
+    context.language === 'python'
+      ? operatorCall(fn, input, (method, args) => resolveCall(method, args, context))
+      : null;
+
+  if (operator !== null) {
+    return operator;
+  }
+
+  const callback = resolveCallback(fn, input, context);
 
   if (callback !== null) {
     return callback;
@@ -547,7 +650,17 @@ const resolveCall = (fn: Value, input: CallArguments, context: CallContext): Val
     return printed;
   }
 
-  const process = processCall(fn, input, context);
+  return resolveEffect(fn, input, context);
+};
+
+const resolveCallback = (fn: Value, input: CallArguments, context: CallContext): Value | null =>
+  (context.language === 'python'
+    ? null
+    : asyncCall(fn, input, context, (plain) => resolveCall(fn, plain, context))) ??
+  callbackCall(fn, input, context.callback, context.language);
+
+const resolveEffect = (fn: Value, input: CallArguments, context: CallContext): Value => {
+  const process = processCall(fn, input, context) ?? shlexCall(fn, input);
 
   if (process !== null) {
     return process;
@@ -561,8 +674,20 @@ const resolveCall = (fn: Value, input: CallArguments, context: CallContext): Val
 
   const args = normalizeCallArguments(fn, input);
 
+  return (
+    alternativeCall(fn, args, (target, row) => resolvedArguments(target, input, row, context)) ??
+    resolvedArguments(fn, input, args, context)
+  );
+};
+
+const resolvedArguments = (
+  fn: Value,
+  input: CallArguments,
+  args: readonly Value[],
+  context: CallContext,
+): Value => {
   if (fn.kind === 'method') {
-    return methodCall(fn, args, context);
+    return literalMethod(fn, input, args, context.language) ?? methodCall(fn, args, context);
   }
 
   if (fn.kind !== 'symbol') {
@@ -570,13 +695,23 @@ const resolveCall = (fn: Value, input: CallArguments, context: CallContext): Val
   }
 
   const { name } = fn;
+
+  if (context.cwdChoices !== undefined && DIRECTORY_QUERIES.has(name)) {
+    return joinValues(
+      context.cwdChoices.map((cwd) =>
+        resolvedArguments(fn, input, args, { ...context, cwd, cwdChoices: undefined }),
+      ),
+    );
+  }
+
   const directory = directoryCall(name, args, context);
 
   if (directory !== null) {
     return directory;
   }
 
-  const builtin = builtinCall(name, args);
+  const builtin =
+    literalCall(name, args, context) ?? literalConversion(name, input) ?? builtinCall(name, args);
 
   if (builtin !== null) {
     return builtin;
@@ -617,6 +752,10 @@ const resolveCall = (fn: Value, input: CallArguments, context: CallContext): Val
 };
 
 const effectCall = (name: string, args: readonly Value[], context: CallContext): Value => {
+  if (name.startsWith('code-mode:')) {
+    return codeModeCall(name, args, context);
+  }
+
   // The rule layer already required the module to be listed as reviewed. Its calls may only
   // receive inert data and return inert data, so they cannot hand a path back to the inspector.
   if (name.startsWith(REVIEWED_MODULE_PREFIX)) {
@@ -625,45 +764,12 @@ const effectCall = (name: string, args: readonly Value[], context: CallContext):
     return data;
   }
 
-  if (name === 'require') {
-    const target = valueString(args[0]);
-
-    if (args.length === 1 && /^(?:\.{1,2}\/|\/).*\.json$/u.test(target)) {
-      recordOperation(context, { kind: 'json-module', path: target, range: context.range });
-
-      return data;
-    }
-
-    // Only Node is modeled: Bun and tsx can remap bare specifiers through tsconfig paths.
-    if (args.length === 1 && context.language === 'javascript' && isPackageJsonSpecifier(target)) {
-      recordOperation(context, { kind: 'json-package', specifier: target, range: context.range });
-
-      return data;
-    }
-
-    return symbol(moduleName(target, context.language));
-  }
-
   if (['pathlib.Path', 'pathlib.PosixPath'].includes(name)) {
-    return { kind: 'path', path: pythonJoin(args.map((value) => valueString(value))) };
+    return constructedPath(args);
   }
 
-  if (name === 'os.path.join') {
-    return textValue(pythonJoin(args.map((value) => valueString(value))));
-  }
-
-  const filesystem = filesystemValueCall(name, args);
-
-  if (filesystem !== null) {
-    return filesystem;
-  }
-
-  if (name === 'path.join') {
-    return textValue(path.posix.join(...args.map((value) => valueString(value))));
-  }
-
-  if (name === 'open') {
-    return openFile(args, context);
+  if (name === 'open' || ['gzip.open', 'bz2.open', 'lzma.open'].includes(name)) {
+    return openFile(args, context, name !== 'open');
   }
 
   if (name === 'Bun.write') {
@@ -681,19 +787,6 @@ const effectCall = (name: string, args: readonly Value[], context: CallContext):
     requireData(args);
 
     return data;
-  }
-
-  if (name === 'Bun.spawnSync') {
-    recordProcess(context, processArguments('subprocess.run', args));
-
-    return {
-      kind: 'object',
-      entries: new Map([
-        ['stdout', text],
-        ['stderr', text],
-        ['exitCode', data],
-      ]),
-    };
   }
 
   if (name === 'Bun.file') {
@@ -773,61 +866,26 @@ const transferCommand = (name: string): 'mv' | 'cp' =>
     : 'cp';
 
 const transferCall = (name: string, args: readonly Value[], context: CallContext): Value | null => {
+  const metadata = metadataCall(name, args, context);
+
+  if (metadata !== null) {
+    return metadata;
+  }
+
+  if (['fs.readdirSync', 'fs.readdir', 'os.listdir', 'os.walk', 'os.scandir'].includes(name)) {
+    return directoryValues(name, args, context);
+  }
+
   if (
     [
-      'fs.statSync',
-      'fs.lstatSync',
-      'fs.existsSync',
-      'fs.access',
-      'fs.accessSync',
-      'fs.stat',
-      'fs.lstat',
-      'os.stat',
-      'os.lstat',
-      'os.path.lexists',
-      'os.path.exists',
-      'os.path.isfile',
-      'os.path.isdir',
-      'os.path.islink',
-      'os.path.getsize',
-      'os.path.getmtime',
+      'fs.mkdirSync',
+      'fs.mkdir',
+      'os.makedirs',
+      'os.mkdir',
+      'Deno.mkdirSync',
+      'Deno.mkdir',
     ].includes(name)
   ) {
-    if (args.length < 1 || args.length > (name.startsWith('fs.') ? 3 : 1)) {
-      return failInspection('Metadata checks need a literal path and checked options.');
-    }
-
-    for (const option of args.slice(1)) {
-      if (option.kind === 'closure' && name.startsWith('fs.') && !name.endsWith('Sync')) {
-        requireData([context.callback(option, [data, data])]);
-      } else {
-        requireData([option]);
-      }
-    }
-
-    recordOperation(context, {
-      kind: 'read',
-      metadata: true,
-      path: valueString(args[0]),
-      range: context.range,
-    });
-
-    return data;
-  }
-
-  if (['fs.readdirSync', 'os.listdir', 'os.walk'].includes(name)) {
-    requireData(args.slice(1));
-    recordOperation(context, {
-      kind: 'read',
-      path: valueString(args[0]),
-      range: context.range,
-      listing: { recursive: name === 'os.walk' || args.length > 1 },
-    });
-
-    return data;
-  }
-
-  if (name === 'fs.mkdirSync') {
     requireData(args.slice(1));
     recordOperation(context, { kind: 'write', path: valueString(args[0]), range: context.range });
 
@@ -886,25 +944,18 @@ const transferCall = (name: string, args: readonly Value[], context: CallContext
   return data;
 };
 
-const processCall = (fn: Value, input: CallArguments, context: CallContext): Value | null => {
-  if (fn.kind !== 'symbol' || !PROCESS.has(fn.name)) {
-    return null;
-  }
-
-  const keywords = new Map(input.keywords);
-  let { cwd } = context;
-
-  if (keywords.has('cwd')) {
-    const target = valueString(keywords.get('cwd'));
-    cwd = resolveShellPath(target, cwd);
-    keywords.delete('cwd');
-  }
-
-  const args = normalizeCallArguments(fn, { ...input, keywords });
-  recordProcess({ ...context, cwd }, processArguments(fn.name, args));
-
-  return fn.name === 'subprocess.check_output' ? text : { kind: 'builtin', name: 'process-result' };
-};
+// Only distribute queries that return a path or string. A callback or state
+// change must run once with the full set of possible directories.
+const DIRECTORY_QUERIES = new Set([
+  'process.cwd',
+  'os.getcwd',
+  'pathlib.Path.cwd',
+  'fs.realpathSync',
+  'fs.realpathSync.native',
+  'os.path.realpath',
+  'os.path.abspath',
+  'path.resolve',
+]);
 
 const directoryCall = (
   name: string,
@@ -916,8 +967,7 @@ const directoryCall = (
       return failInspection('Repeated or computed working-directory changes require inspection.');
     }
 
-    const target = valueString(args[0]);
-    context.changeCwd(resolveShellPath(target, context.cwd));
+    context.changeCwd(resolveDirectories(args[0], context));
 
     return data;
   }

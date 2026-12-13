@@ -5,6 +5,7 @@ import {
   lstat,
   mkdir,
   open,
+  readdir,
   readFile,
   readlink,
   realpath,
@@ -757,6 +758,74 @@ export const installCursor = async (
   }
 };
 
+const linkT3ProviderHooks = async (
+  providerConfigDir: string,
+  hooksTargetPath: string,
+): Promise<boolean> => {
+  try {
+    const dirStatus = await stat(providerConfigDir);
+
+    if (!dirStatus.isDirectory()) {
+      return false;
+    }
+  } catch (error) {
+    if (isErrno(error, 'ENOENT') || isErrno(error, 'ENOTDIR')) {
+      return false;
+    }
+
+    throw error;
+  }
+
+  const linkPath = `${providerConfigDir}/hooks.json`;
+
+  try {
+    await lstat(linkPath);
+
+    return false;
+  } catch (error) {
+    if (!isErrno(error, 'ENOENT')) {
+      return false;
+    }
+  }
+
+  await symlink(hooksTargetPath, linkPath);
+
+  return true;
+};
+
+const linkT3AntigravityHooks = async (
+  homeDirectory: string,
+  hooksTargetPath: string,
+): Promise<boolean> => {
+  const providersRoot = `${homeDirectory}/.t3/userdata/providers/antigravity`;
+  let entries;
+
+  try {
+    entries = await readdir(providersRoot, { withFileTypes: true });
+  } catch (error) {
+    if (isErrno(error, 'ENOENT')) {
+      return false;
+    }
+
+    throw error;
+  }
+
+  let linkedAny = false;
+
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      const linked = await linkT3ProviderHooks(
+        `${providersRoot}/${entry.name}/config`,
+        hooksTargetPath,
+      );
+
+      linkedAny ||= linked;
+    }
+  }
+
+  return linkedAny;
+};
+
 export const installAntigravity = async (
   options: InstallOptions = {},
 ): Promise<{ success: boolean; message: string }> => {
@@ -796,15 +865,22 @@ export const installAntigravity = async (
     };
 
     const nextRaw = `${JSON.stringify(config, null, 2)}\n`;
+    const fileChanged = raw !== nextRaw;
 
-    if (raw === nextRaw) {
+    if (fileChanged) {
+      await mkdir(configDirectory, { recursive: true });
+      await replaceTextAtomically(configPath, nextRaw);
+    }
+
+    const linkedT3 = await linkT3AntigravityHooks(homeDirectory, configPath);
+
+    if (!fileChanged && !linkedT3) {
       return { success: true, message: `Already configured: ${configPath}` };
     }
 
-    await mkdir(configDirectory, { recursive: true });
-    await replaceTextAtomically(configPath, nextRaw);
+    const action = raw === undefined ? 'Created' : 'Updated';
 
-    return { success: true, message: `${raw === undefined ? 'Created' : 'Updated'} ${configPath}` };
+    return { success: true, message: `${action} ${configPath}` };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
 

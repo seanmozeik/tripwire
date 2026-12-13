@@ -1,16 +1,39 @@
 import { validateCodec, validateErrorHandler } from './codecs';
+import { opaqueView, possibleItem, flattenedView, shallowCopy } from './evaluation/references';
 import type { OperationContext } from './operations';
 import { dictionaryView, dictionaryItems } from './python/dictionary';
+import { setCandidates } from './python/sets';
 import { checkStreamRead } from './resource-bounds';
 import { failInspection } from './syntax';
 import type { CodeLanguage, Value } from './types';
+import { invalidateContainer } from './values';
 
 // Inert data has no user-defined coercions or callables. Unknown bytes cannot
 // authorize a path, a process argument, or a callable.
 const data: Value = { kind: 'data' };
 const text: Value = { kind: 'text' };
 
+const INERT_SCALARS = new Set<Value['kind']>([
+  'string',
+  'string-set',
+  'bytes',
+  'number',
+  'boolean',
+  'text',
+  'counter',
+  'directory-entry',
+  'data',
+  'builtin',
+  'path',
+  'path-set',
+  'opaque-path',
+]);
+
 const isData = (value: Value): boolean => {
+  if (INERT_SCALARS.has(value.kind)) {
+    return true;
+  }
+
   const pending = [value];
   const seen = new Set<Value>();
 
@@ -26,26 +49,15 @@ const isData = (value: Value): boolean => {
 
       if (current.kind === 'list') {
         pending.push(...current.items);
+      } else if (current.kind === 'promise') {
+        pending.push(current.result);
       } else if (current.kind === 'sequence') {
         pending.push(current.item);
       } else if (current.kind === 'dictionary-view') {
         pending.push(current.receiver);
       } else if (current.kind === 'object') {
         pending.push(...current.entries.values());
-      } else if (
-        !new Set([
-          'string',
-          'bytes',
-          'number',
-          'text',
-          'counter',
-          'data',
-          'builtin',
-          'path',
-          'path-set',
-          'opaque-path',
-        ]).has(current.kind)
-      ) {
+      } else if (!INERT_SCALARS.has(current.kind)) {
         return false;
       }
     }
@@ -91,9 +103,6 @@ const replaceText = (args: readonly Value[], language: CodeLanguage): Value => {
 
 // Non-mutating Array.prototype methods that return inert data for inert data.
 const JS_PURE_ARRAY_METHODS = new Set([
-  'slice',
-  'concat',
-  'flat',
   'indexOf',
   'lastIndexOf',
   'charCodeAt',
@@ -120,7 +129,7 @@ const textMethod = (
   args: readonly Value[],
   language: CodeLanguage,
 ): Value | null => {
-  if (['string', 'text', 'data', 'bytes'].includes(receiver.kind)) {
+  if (['string', 'string-set', 'text', 'data', 'bytes'].includes(receiver.kind)) {
     const result: Value = receiver.kind === 'bytes' ? { kind: 'bytes' } : text;
 
     if (name === 'join' && args.length === 1) {
@@ -223,6 +232,7 @@ const textMethod = (
         'index',
         'indexOf',
         'match',
+        'matchAll',
         'search',
         'test',
         'group',
@@ -250,7 +260,22 @@ const javascriptDataMethod = (
 
     requireData([receiver]);
 
-    return data;
+    return possibleItem(receiver);
+  }
+
+  if (name === 'flat') {
+    requireData([receiver]);
+
+    return flattenedView(receiver);
+  }
+
+  if (name === 'slice' || name === 'concat') {
+    requireData([receiver]);
+
+    return opaqueView(
+      receiver,
+      args.flatMap((item) => [item, possibleItem(item)]),
+    );
   }
 
   if (!isData(receiver)) {
@@ -340,6 +365,18 @@ const PYTHON_DATA_METHODS: ReadonlySet<string> = new Set([
   'total',
 ]);
 
+const pythonCollectionResult = (receiver: Value, name: string, args: readonly Value[]): Value => {
+  if (name === 'copy') {
+    return shallowCopy(receiver);
+  }
+
+  if (['intersection', 'difference', 'union', 'symmetric_difference'].includes(name)) {
+    return setCandidates(name, [receiver, ...args]) ?? data;
+  }
+
+  return data;
+};
+
 const dataMethod = (
   receiver: Value,
   name: string,
@@ -379,15 +416,15 @@ const dataMethod = (
     ['get', 'keys', 'values', 'items', 'count', 'index', 'setdefault'].includes(name) &&
     isData(receiver)
   ) {
-    if (name === 'setdefault' && receiver.kind === 'object') {
-      receiver.opaque = true;
+    if (name === 'setdefault') {
+      invalidateContainer(receiver, args.slice(1));
     }
 
-    return data;
+    return name === 'get' || name === 'setdefault' ? possibleItem(receiver, args.slice(1)) : data;
   }
 
   if (language === 'python' && PYTHON_DATA_METHODS.has(name) && isData(receiver)) {
-    return data;
+    return pythonCollectionResult(receiver, name, args);
   }
 
   return failInspection(`Unsupported data method: ${name}.`);
@@ -451,13 +488,12 @@ const listConversion = (name: string, args: readonly Value[]): Value => {
   const [first] = args;
   const input = first?.kind === 'dictionary-view' ? dictionaryItems(first) : first;
 
-  if (
-    !['list', 'sorted'].includes(name) ||
-    args.length !== 1 ||
-    input?.kind !== 'list' ||
-    input.opaque === true
-  ) {
+  if (!['list', 'sorted'].includes(name) || args.length !== 1 || input === undefined) {
     return data;
+  }
+
+  if (input.kind !== 'list' || input.opaque === true) {
+    return opaqueView(input);
   }
 
   // Preserve every candidate rather than guessing a sorted enumeration order.
@@ -488,7 +524,13 @@ const dataCall = (
       return failInspection('JSON callbacks and serialization options require review.');
     }
 
-    return ['json.loads', 'JSON.parse'].includes(name) ? data : text;
+    const [input] = args;
+
+    if (name === 'json.loads' || name === 'JSON.parse') {
+      return data;
+    }
+
+    return name === 'str' && input?.kind === 'string' ? input : text;
   }
 
   if (pureDataCalls.has(name)) {

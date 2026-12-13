@@ -1,6 +1,6 @@
 import { miseStartupSafe } from '../mise/startup';
 import { miseTrustIsSafe } from '../mise/trust';
-import { resolveDirectory } from './cwd';
+import { enterDirectory } from './cwd';
 import type { ExecutionContext, ExecutionHost } from './execution-types';
 import { joinStartup, UNKNOWN_STARTUP } from './startup';
 import type { ShellInvocation } from './types';
@@ -187,11 +187,7 @@ const optionValue = (
   cursor.args.options.push({ name: flag ?? '', value: target.value });
 
   if (spec.cwdOptions?.includes(flag ?? '') === true) {
-    cursor.environment.cwd = resolveDirectory(
-      target,
-      cursor.environment.cwd,
-      cursor.environment.createdDirectories,
-    );
+    enterDirectory(cursor.environment, target);
   }
 
   if (!word.value.includes('=')) {
@@ -281,11 +277,7 @@ const wrapperOperand = (
 
   if (cursor.operands > 0) {
     if (spec.cwdOperand === (spec.operands ?? 0) - cursor.operands) {
-      cursor.environment.cwd = resolveDirectory(
-        word,
-        cursor.environment.cwd,
-        cursor.environment.createdDirectories,
-      );
+      enterDirectory(cursor.environment, word);
     }
 
     cursor.operands -= 1;

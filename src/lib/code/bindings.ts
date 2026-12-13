@@ -1,6 +1,7 @@
 import type { SyntaxNode } from '@lezer/common';
 
 import { data, requireData } from './data';
+import { joinedData, opaqueView } from './evaluation/references';
 import { indexedValue, namedMember } from './members';
 import { children, failInspection } from './syntax';
 import type { CodeLanguage, Value } from './types';
@@ -11,6 +12,18 @@ interface BindingContext {
   readonly evaluate: (node: SyntaxNode) => Value;
   readonly set: (name: string, value: Value) => void;
 }
+
+const bindingItem = (value: Value, position: number): Value => {
+  if (value.kind === 'list' && value.opaque !== true && value.unordered !== true) {
+    const item = value.items[position];
+
+    if (item?.kind === 'closure' || item?.kind === 'closure-set') {
+      return item;
+    }
+  }
+
+  return indexedValue(value, { kind: 'number', value: position });
+};
 
 const bindArrayPattern = (node: SyntaxNode, value: Value, context: BindingContext): void => {
   const parts = children(node).slice(1, -1);
@@ -32,16 +45,16 @@ const bindArrayPattern = (node: SyntaxNode, value: Value, context: BindingContex
         requireData([value]);
         bindPattern(
           target,
-          value.kind === 'list' && value.opaque !== true
+          value.kind === 'list' && value.opaque !== true && value.unordered !== true
             ? { kind: 'list', items: value.items.slice(position) }
-            : data,
+            : opaqueView(value),
           context,
         );
 
         return;
       }
 
-      let item = indexedValue(value, { kind: 'number', value: position });
+      let item = bindingItem(value, position);
 
       if (parts[index + 1]?.name === 'Equals') {
         const fallback = parts[index + 2];
@@ -52,7 +65,7 @@ const bindArrayPattern = (node: SyntaxNode, value: Value, context: BindingContex
 
         const alternative = context.evaluate(fallback);
         requireData([item, alternative]);
-        item = data;
+        item = joinedData([data, item, alternative]);
         index += 2;
       }
 

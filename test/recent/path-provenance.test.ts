@@ -194,7 +194,9 @@ bunTest.describe('recent filesystem path provenance', () => {
   });
 
   bunTest.test('fails closed above the listing budget', () => {
-    for (let index = 0; index < 130; index += 1) {
+    // The fixture already contains a.ts and b.ts. Add 1,023 names for
+    // the first listing whose complete contents cannot be inspected.
+    for (let index = 0; index < 1023; index += 1) {
       writeFileSync(path.join(root, 'scripts', `${index}.ts`), 'fixture');
     }
 

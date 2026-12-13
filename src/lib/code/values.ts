@@ -1,7 +1,57 @@
-import path from 'node:path';
-
+import { containersOf, rememberInsertions, reachable } from './evaluation/references';
 import { failInspection } from './syntax';
 import type { CodeLanguage, Value } from './types';
+
+// Python map and os.walk observe subsequent mutations of their inputs.
+// A snapshot of either cannot justify file access once that input changes.
+const guardedIterations = new WeakSet<Value>();
+
+const guardIteration = (value: Value): void => {
+  guardedIterations.add(value);
+};
+
+// An already opaque input can still be iterated for data processing. Track
+// writes during the loop separately from writes that happened before it.
+const revisions = new WeakMap<Value, number>();
+
+const revision = (value: Value): number => {
+  let result = 0;
+
+  for (const item of containersOf(value)) {
+    result += revisions.get(item) ?? 0;
+  }
+
+  return result;
+};
+
+const checkMutation = (value: Value): void => {
+  if (guardedIterations.has(value)) {
+    failInspection('Mutation changes the candidates of a lazy iteration.');
+  }
+
+  revisions.set(value, (revisions.get(value) ?? 0) + 1);
+};
+
+const invalidateContainer = (value: Value, insertions: readonly Value[] = []): void => {
+  // If the receiver has no stable identity, a later write through it can
+  // reach every object just inserted. Do not trust their previous contents.
+  if (
+    insertions.length > 0 &&
+    value.kind === 'data' &&
+    (value.incomplete === true || value.containers === undefined)
+  ) {
+    for (const escaped of reachable(insertions)) {
+      checkMutation(escaped);
+      escaped.opaque = true;
+    }
+  }
+
+  for (const target of containersOf(value)) {
+    checkMutation(target);
+    target.opaque = true;
+    rememberInsertions(target, insertions);
+  }
+};
 
 const unknown: Value = { kind: 'unknown' };
 const symbol = (name: string): Value => ({ kind: 'symbol', name });
@@ -19,6 +69,10 @@ const valueString = (value: Value | undefined): string => {
     return value.value;
   }
 
+  if (value?.kind === 'directory-entry' && value.entryPath !== undefined) {
+    return value.entryPath;
+  }
+
   if (value?.kind === 'path') {
     return value.path;
   }
@@ -27,6 +81,14 @@ const valueString = (value: Value | undefined): string => {
 };
 
 const PYTHON_MODULES = new Set([
+  'posixpath',
+  'ast',
+  'copy',
+  'contextlib',
+  'gzip',
+  'bz2',
+  'lzma',
+  'stat',
   'pprint',
   'zlib',
   'plistlib',
@@ -86,9 +148,29 @@ const PYTHON_MODULES = new Set([
   'typing',
 ]);
 
-const JS_MODULES = new Set(['fs', 'fs/promises', 'path', 'child_process', 'crypto', 'util', 'os']);
+const JS_MODULES = new Set([
+  'module',
+  'process',
+  'buffer',
+  'url',
+  'querystring',
+  'assert',
+  'assert/strict',
+  'fs',
+  'fs/promises',
+  'path',
+  'path/posix',
+  'child_process',
+  'crypto',
+  'util',
+  'os',
+]);
 
 const PYTHON_GLOBALS = [
+  'eval',
+  'exec',
+  'callable',
+  'hasattr',
   'isinstance',
   'bytes',
   'bytearray',
@@ -106,6 +188,7 @@ const PYTHON_GLOBALS = [
   'oct',
   'hex',
   'print',
+  'input',
   'dict',
   'set',
   'tuple',
@@ -134,13 +217,27 @@ const PYTHON_GLOBALS = [
 ];
 
 const JS_GLOBALS = [
+  'eval',
+  'BigInt',
+  'Headers',
+  'encodeURIComponent',
+  'decodeURIComponent',
+  'encodeURI',
+  'decodeURI',
+  'atob',
+  'btoa',
+  'TextDecoder',
+  'TextEncoder',
   'Error',
   'TypeError',
   'setInterval',
+  'setImmediate',
+  'queueMicrotask',
   'setTimeout',
   'console',
   'require',
   'JSON',
+  'Promise',
   'Deno',
   'Bun',
   'Math',
@@ -164,16 +261,33 @@ const JS_GLOBALS = [
   'Intl',
 ];
 
-const initialBindings = (language: CodeLanguage): Map<string, Value> =>
-  new Map<string, Value>([
-    ...(language === 'python' ? PYTHON_GLOBALS : JS_GLOBALS).map((name): [string, Value] => [
-      name,
-      symbol(name),
-    ]),
-    ...(language === 'python'
-      ? ['Ellipsis', 'NotImplemented'].map((name): [string, Value] => [name, { kind: 'data' }])
-      : ['undefined', 'NaN', 'Infinity'].map((name): [string, Value] => [name, { kind: 'data' }])),
-  ]);
+const defaults = new Map<CodeLanguage, ReadonlyMap<string, Value>>();
+
+const initialBindings = (
+  language: CodeLanguage,
+  exceptions: ReadonlySet<string>,
+): ReadonlyMap<string, Value> => {
+  const cached = defaults.get(language);
+
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  const bindings = new Map<string, Value>();
+  const python = language === 'python';
+
+  for (const name of python ? [...PYTHON_GLOBALS, ...exceptions] : JS_GLOBALS) {
+    bindings.set(name, symbol(name));
+  }
+
+  for (const name of python ? ['Ellipsis', 'NotImplemented'] : ['undefined', 'NaN', 'Infinity']) {
+    bindings.set(name, { kind: 'data' });
+  }
+
+  defaults.set(language, bindings);
+
+  return bindings;
+};
 
 const moduleName = (name: string, language: CodeLanguage): string => {
   const normalized = language !== 'python' && name.startsWith('node:') ? name.slice(5) : name;
@@ -185,18 +299,48 @@ const moduleName = (name: string, language: CodeLanguage): string => {
     );
   }
 
-  return normalized === 'fs/promises' ? 'fs' : normalized;
-};
-
-// Python resets the prefix at an absolute component. Node path.join does not.
-const pythonJoin = (parts: readonly string[]): string => {
-  let result = '';
-
-  for (const part of parts) {
-    result = part.startsWith('/') ? part : path.posix.join(result, part);
+  if (normalized === 'assert/strict') {
+    return 'assert';
   }
 
-  return result;
+  if (normalized === 'posixpath') {
+    return 'os.path';
+  }
+
+  if (normalized === 'path/posix') {
+    return 'path';
+  }
+
+  return normalized === 'fs/promises' ? 'fs.promises' : normalized;
+};
+
+// Pathlib discards '.' and repeated separators. Resolving '..' here would be
+// premature, since a parent component could be a symlink.
+const pythonJoin = (parts: readonly string[]): string => {
+  const components: string[] = [];
+  let root = '';
+  let total = 0;
+
+  for (const part of parts) {
+    total += part.length;
+
+    if (total > 65_536) {
+      return failInspection('A resolved path exceeds its size limit.');
+    }
+
+    if (part.startsWith('/')) {
+      components.length = 0;
+      root = /^\/\/(?!\/)/u.test(part) ? '//' : '/';
+    }
+
+    for (const item of part.split('/')) {
+      if (item !== '' && item !== '.') {
+        components.push(item);
+      }
+    }
+  }
+
+  return root + components.join('/') || '.';
 };
 
 // Calls on a module loaded from a reviewed local script carry this prefix and an absolute path.
@@ -207,6 +351,10 @@ const isLocalModuleSpecifier = (specifier: string): boolean => /^(?:\.{1,2}\/|\/
 export {
   REVIEWED_MODULE_PREFIX,
   isLocalModuleSpecifier,
+  checkMutation,
+  guardIteration,
+  revision,
+  invalidateContainer,
   initialBindings,
   moduleName,
   pythonJoin,

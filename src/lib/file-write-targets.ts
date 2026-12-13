@@ -27,6 +27,7 @@ interface PatchFile {
   readonly action: string;
   readonly file: string;
   readonly added: string[];
+  moveTo?: string;
 }
 
 const patchFiles = (patch: string): { files: PatchFile[]; moves: string[] } => {
@@ -40,6 +41,11 @@ const patchFiles = (patch: string): { files: PatchFile[]; moves: string[] } => {
     if (header === undefined) {
       if (move !== undefined) {
         moves.push(move);
+        const file = files.at(-1);
+
+        if (file !== undefined) {
+          file.moveTo = move;
+        }
       } else if (line.startsWith('+')) {
         files.at(-1)?.added.push(line.slice(1).replace(/\r$/u, ''));
       }
@@ -49,6 +55,36 @@ const patchFiles = (patch: string): { files: PatchFile[]; moves: string[] } => {
   }
 
   return { files, moves };
+};
+
+// Nested tool inputs need an unambiguous envelope. A missing target must
+// never turn a malformed or partially parsed patch into an empty operation.
+const checkedPatch = (patch: string): readonly PatchFile[] | null => {
+  const lines = patch.replaceAll('\r\n', '\n').trimEnd().split('\n');
+
+  if (lines[0] !== '*** Begin Patch' || lines.at(-1) !== '*** End Patch' || patch.includes('\0')) {
+    return null;
+  }
+
+  const headers = lines
+    .slice(1, -1)
+    .filter((line) => line.trimStart().startsWith('***') && line !== '*** End of File');
+
+  const { files, moves } = patchFiles(lines.join('\n'));
+
+  if (
+    headers.length !== files.length + moves.length ||
+    files.filter((file) => file.moveTo !== undefined).length !== moves.length ||
+    files.some(
+      (file) =>
+        file.file.trim() === '' ||
+        (file.moveTo !== undefined && (file.action !== 'Update' || file.moveTo.trim() === '')),
+    )
+  ) {
+    return null;
+  }
+
+  return files;
 };
 
 const patchTarget = (file: PatchFile): FileWriteTarget => {
@@ -149,4 +185,4 @@ const fileWriteTargets = (input: unknown): readonly FileWriteTarget[] => {
 
 export type { FileWriteTarget, PathOnlyTarget };
 
-export { fileWriteTargets };
+export { checkedPatch, fileWriteTargets };

@@ -2,6 +2,8 @@ import { lstatSync, readlinkSync } from 'node:fs';
 import path from 'node:path';
 
 import { resolveWritePath } from '../path-resolution';
+import { joinValues } from './evaluation/choices';
+import { checkTraversal } from './filesystem/traversal';
 import { recordOperation, type OperationContext } from './operations';
 import { failInspection } from './syntax';
 import type { CodeOperation, Value } from './types';
@@ -10,6 +12,10 @@ const overlaps = (first: string, second: string): boolean =>
   first === second || first.startsWith(`${second}/`) || second.startsWith(`${first}/`);
 
 const changedPaths = (operation: CodeOperation): readonly string[] | null => {
+  if (operation.kind === 'shell') {
+    return null;
+  }
+
   if (operation.kind === 'process') {
     return operation.mutations;
   }
@@ -37,12 +43,23 @@ const resolvePathCall = (
   args: readonly Value[],
   context: OperationContext,
 ): Value => {
-  if (args.length > 0 || context.cwd === null) {
+  if (context.cwdChoices !== undefined && !path.isAbsolute(submitted)) {
+    return joinValues(
+      context.cwdChoices.map((cwd) =>
+        resolvePathCall(submitted, method, args, { ...context, cwd, cwdChoices: undefined }),
+      ),
+    );
+  }
+
+  if (args.length > 0 || (context.cwd === null && !path.isAbsolute(submitted))) {
     return failInspection('Path resolution needs a known working directory and checked options.');
   }
 
   assertStablePath(submitted, context);
-  const target = path.resolve(context.cwd, submitted);
+
+  const target =
+    context.cwd === null ? path.resolve(submitted) : path.resolve(context.cwd, submitted);
+
   const actual = resolveWritePath(target);
 
   recordOperation(context, { kind: 'read', path: target, range: context.range });
@@ -59,6 +76,8 @@ const resolvePathCall = (
 };
 
 const assertStablePath = (submitted: string, context: OperationContext): void => {
+  checkTraversal(submitted, context.cwd);
+
   if (context.cwd === null && !path.isAbsolute(submitted)) {
     return failInspection('Filesystem inspection needs a known working directory.');
   }
@@ -66,24 +85,23 @@ const assertStablePath = (submitted: string, context: OperationContext): void =>
   const target =
     context.cwd === null ? path.resolve(submitted) : path.resolve(context.cwd, submitted);
 
-  const actual = resolveWritePath(target);
+  let actual: string | undefined;
+
+  const matches = (value: string, cwd: string | null): boolean => {
+    if (!path.isAbsolute(value) && cwd === null) {
+      return true;
+    }
+
+    const mutation = cwd === null ? path.resolve(value) : path.resolve(cwd, value);
+    actual ??= resolveWritePath(target);
+
+    return overlaps(target, mutation) || overlaps(actual, resolveWritePath(mutation));
+  };
 
   for (const operation of context.operations) {
     const affected = changedPaths(operation);
 
-    if (
-      affected === null ||
-      affected.some((value) => {
-        if (!path.isAbsolute(value) && operation.cwd === null) {
-          return true;
-        }
-
-        const mutation =
-          operation.cwd === null ? path.resolve(value) : path.resolve(operation.cwd, value);
-
-        return overlaps(target, mutation) || overlaps(actual, resolveWritePath(mutation));
-      })
-    ) {
+    if (affected === null || affected.some((value) => matches(value, operation.cwd))) {
       return failInspection(
         'Earlier filesystem effects can change this resolved path. Use a literal destination that can be checked directly.',
       );
@@ -92,12 +110,22 @@ const assertStablePath = (submitted: string, context: OperationContext): void =>
 };
 
 const validateListingSnapshots = (operations: readonly CodeOperation[]): void => {
+  let mutations: CodeOperation[] | undefined;
+
   for (const operation of operations) {
     if (operation.kind === 'read' && operation.listing?.snapshot === true) {
-      assertStableListing(operation.path, {
+      mutations ??= operations.filter(
+        (candidate) => candidate.kind !== 'read' && !contentOnlyWrite(candidate),
+      );
+
+      if (mutations.length === 0) {
+        return;
+      }
+
+      assertStablePath(operation.path, {
         cwd: operation.cwd,
         range: operation.range,
-        operations: [...operations],
+        operations: mutations,
       });
     }
   }

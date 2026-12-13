@@ -92,12 +92,12 @@ Production hook evaluation isolates each rule. If one rule throws, Tripwire logs
 Failure behavior depends on the stage and host:
 
 - A missing personal config uses defaults. Invalid JSON, unknown keys, permission errors, and other read errors deny the next pre-tool call.
-- Post-tool scanning still runs when personal config is invalid. It uses the default scanner settings for that call.
+- Tripwire allows post-tool events without scanning tool output.
 - A malformed native single-event hook input returns the host allow response. A malformed private batch is denied.
 - Invalid Cursor pre-tool input is denied. Cursor post-tool output cannot be replaced after execution, so Tripwire returns the host allow response.
 - Pi and Oh My Pi deny a tool call when the dispatcher fails. A post-tool denial or dispatcher failure stops the session.
 
-PowerShell pre-tool calls are denied because Tripwire does not parse PowerShell grammar. PowerShell post-tool output is still scanned.
+PowerShell pre-tool calls are denied because Tripwire does not parse PowerShell grammar.
 
 Internal errors are written to `~/.claude/tripwire.log`. Logging failure does not change the hook response.
 
@@ -147,7 +147,6 @@ Personal workflow preferences belong in `~/.config/tripwire/config.json`. A miss
     { "pattern": "project-safe-tool", "message": "This command is allowed by personal config." }
   ],
   "ruleActions": { "no-verify": "deny" },
-  "secretScanner": { "executable": "betterleaks", "timeoutMs": 5000 },
   "shell": {
     "executionCarrierAliases": [{ "command": ["just", "tailnet", "ssh"], "equivalentTo": "ssh" }]
   },
@@ -163,7 +162,11 @@ Personal workflow preferences belong in `~/.config/tripwire/config.json`. A miss
 
 `readProtect.allowPaths` is optional. It lists absolute directory prefixes that hold fake development data, such as a seed directory with a `credentials.json` that is not a real credential. A file under a listed prefix is exempt from the read rules in the Read tool, in shell read commands, and in the inline-code read check. Entries are literal: no globs and no `..` segments. A leading `~` expands to the hook's home directory. An entry must be absolute after expansion, and config validation rejects `/`, the home directory itself, and any ancestor of the home directory. Tripwire resolves the target to its real path before it compares prefixes, so a symbolic link or a `..` segment cannot leave a listed prefix. A listed prefix never unprotects `.ssh`, `.aws`, or `.gnupg` paths, private-key files (`id_rsa`, `id_ed25519`, `*.pem`, `*.key`), `.git-credentials`, `.netrc`, or `~/.npmrc`. A project-level `.npmrc` is readable without a listed prefix; only `~/.npmrc` is protected from reads, and write protection for every `.npmrc` is unchanged.
 
-`inlineImports.reviewedModules` lists local scripts that you have reviewed. Inline JavaScript such as `bun -e 'import { run } from "./helper.ts"'` or `node -e 'import("./helper.js")'` may load a local script only when it matches a listed entry. Use the object form `{ "path": "/absolute/path", "sha256": "<64 lowercase hex digits>" }`. The hash is required in that form, and Tripwire verifies it against the file's bytes each time, so a replaced or edited file stops matching. A plain absolute path string is still accepted but is unsafe against replacement: it only compares real paths, and Tripwire warns once per session with the hash to pin. The default list is empty, so every local import stays denied. An unlisted file, a symbolic link (as the import path or as the listed entry), a missing file, a hash mismatch, and a computed specifier all stay denied. The import is also denied when an earlier command in the same program can write files, move or link them, or run an unverified program, and when the same source writes or spawns a process. Calls into a reviewed module can pass only inert data and return inert data, so the result cannot become a path or a command.
+`inlineImports.reviewedModules` lists local executable modules that you have reviewed. Use `{ "path": "/absolute/path", "sha256": "<64 lowercase hex digits>" }`. Tripwire checks the file against the digest on each decision. A plain absolute path still works, but an edited file at that path would still load. Tripwire warns once per session and prints the hash to pin. A digest mismatch always blocks the import.
+
+The default list is empty. Tripwire can still check an exact JSON import or a small local JavaScript or TypeScript module that exports only literal data, such as `export const sizes = [8, 16]`. It parses declarations and exports without loading the module. It rejects calls, getters, functions, further imports and unresolved values in an unlisted module. The inspector checks up to 16 local modules per program with a shared 65,536-byte budget for unlisted source.
+
+A local executable module needs a literal import and a matching review entry. A computed import or `require` can use a supported builtin or verified data. Tripwire rejects ambiguous paths, missing files and symlinks to local source. A command that might replace the module blocks the import. The same inline program cannot combine a local source import with writes, deletions or child processes. Calls into reviewed modules can only pass and return inert data.
 
 An execution-carrier alias states that a fixed command path has the same nested-shell behavior as `ssh`. Tripwire inspects the remote command with the same parser and rules. A dynamic remote command remains denied.
 
@@ -237,14 +240,35 @@ The lazy-code rule accepts the same marker in an edited line. Catastrophic rules
 ```bash
 tripwire test 'rm -rf /'
 tripwire test --tool=Read --path=.env
-tripwire test --post --tool=Bash --stdout='example output'
 ```
-
-The post-tool example requires Betterleaks.
 
 ## Inline code scope
 
 Tripwire inspects inline Python, JavaScript, TypeScript, and shell source. This includes `python -c`, `node -e`, `bun -e`, `deno eval`, literal interpreter heredocs, and supported command wrappers.
+
+Tripwire parses the source without running it. It follows values through destructuring, comprehensions, array callbacks, counted loops and conditional branches. For example, in `for name in ["a.json", "b.json"]: print(open(name).read())`, it checks both file paths. If a branch can select a protected file, the whole call fails.
+
+Tripwire also parses literal source passed to supported forms of `eval` and Python `exec`. Commands launched through Python `subprocess`, Node `child_process` and `Bun.spawn` go through the same command checks as direct calls. An interpreter can receive its source through a literal stdin argument.
+
+In Code Mode, `functions.exec` and `exec` accept JavaScript or TypeScript as a string or a `code` field. Tripwire checks each nested command and patch target. For example, this cell checks two commands.
+
+```ts
+for (const cmd of ['pwd', 'git status']) {
+  text(await tools.exec_command({ cmd }));
+}
+```
+
+A cell can use `store` and `load` with supported data and function helpers. Tripwire parses the helper before checking a call. A standalone hook cannot see earlier cells. It denies a call if an unavailable value controls a command, file path or helper body. An embedding host can supply the current values through the [library API](#library-api).
+
+Tripwire checks `view_image` paths as file reads. It recognizes clock reads, T3 thread queries and capability lookups, and selected pull request and commit status reads. It checks the exact tool name and allowed options. Tool output can be displayed or summarized. It cannot authorize an unresolved command or file path.
+
+The parser accepts up to 65,536 source characters and tracks up to 128 values in a bounded loop. It checks up to 16 possible working directories per operation. A handler can observe the directory at any point in a `try` block. A relative operation needs a complete set of locations. An absolute directory change can establish a known location again.
+
+When a host gives no usable directory, Tripwire can still check a GitHub read with an explicit repository. This includes `gh run list`, numbered `gh pr view` and simple `gh api repos/owner/name/…` requests. A shell wrapper must contain one literal command without redirection. Custom rules still apply. The read gives no location to a later relative file operation.
+
+When a branch selects an argument list or an options object, Tripwire checks each whole alternative. For example, it keeps `cmd` with its own `workdir`. Writing through an alias invalidates the old contents. A queued callback cannot rely on values that might change before it runs.
+
+Tripwire tracks shared objects through shallow copies, dictionary views, generators, array callbacks, maps, sets and promise results. For example, appending a request to a list leaves its command intact. Editing the command through that list invalidates the original request. A generator can observe later changes to its inputs. Tripwire checks for those changes until it can establish that the generator has already run.
 
 Script files, Python modules, package scripts, test runners, formatters, and compilers run under the normal tool policy. The inline-code rule does not inspect their implementations or require an approved list of runner flags. Shell script files and `source` follow the same rule. Arguments after a script name belong to that script.
 
@@ -252,11 +276,11 @@ Inline JSON reads and standard Python hashing are supported. Decoded data and ha
 
 Python inspection supports raw f-strings with literal braces, set literals, chained assignments, bounded literal loops, and JSON values after terminating exception handlers. Subprocesses may use `stdin=subprocess.DEVNULL`; the child command still goes through the normal rules. Metadata APIs, checked plist streams, plain-data `pprint`, byte regex substitutions, bounded zlib operations, and `Bun.stdin.text()` have explicit contracts.
 
-Filesystem glob inspection uses `Bun.Glob` with bounded directory traversal. It retains every possible matching path and checks each file operation. Directory symlink traversal, protected reads, unknown matches, and effects that invalidate the inspected directory state remain blocked.
+Python glob inspection follows the pattern's visibility and recursion flags, bracket ranges and directory-only suffixes. A `root_dir` changes where Python searches. A later `open` still resolves a returned relative name from the working directory. Tripwire checks each possible match within its traversal budget. It can check file operations on up to 1,024 names from a directory listing by grouping up to 16 alternatives per loop step. A larger listing can still supply names for display, counts and metadata. It cannot establish a file to open. Set intersections can narrow the candidates to a smaller list of known names. It blocks directory symlink traversal, protected reads and commands that can invalidate the directory snapshot.
 
 Shell startup and working-directory changes apply to their invocation. A configured carrier alias must match its complete command prefix. An unrelated command that starts with the same word does not become remote. Explicit zsh expansions are inspected as zsh syntax, and Git's numeric `merge.renameLimit` setting passes without allowing settings that name executable programs.
 
-An agent can write a script file and run it. Tripwire accepts this limit. It does not prove the safety of every executable, dependency, or script. Direct destructive commands, protected-path checks, Git rules, and secret scanning still apply.
+An agent can write a script file and run it. Tripwire accepts this limit. It does not prove the safety of every executable, dependency, or script. Tripwire still checks destructive commands, protected paths and Git operations.
 
 For an optional check of a longer shell workflow, inspect one file snapshot and execute the same bytes:
 
@@ -272,6 +296,17 @@ The runner reads the file once, checks the exact UTF-8 bytes, and sends those by
 import { allow, ask, deny, warn } from '@seanmozeik/tripwire';
 import type { Config, Decision } from '@seanmozeik/tripwire';
 ```
+
+Existing calls to `decide(event, config)` need no changes. A host that owns the Code Mode store can pass a third argument for one decision.
+
+```typescript
+import { decide } from '@seanmozeik/tripwire';
+
+const codeModeStore = new Map([['run', 'cmd => tools.exec_command({ cmd })']]);
+const result = decide(event, config, { codeModeStore });
+```
+
+Supply only the exact values available to that cell at execution time. Read them from the host's store. A previous hook attempt might have been cancelled or failed. The hook never accepts this map from a tool payload or personal config. Missing values remain unknown, and the next decision gets a fresh context.
 
 ## Development
 

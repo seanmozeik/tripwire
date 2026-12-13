@@ -1,15 +1,14 @@
-import path from 'node:path';
-import { cpuUsage } from 'node:process';
-
 import type { SyntaxNode } from '@lezer/common';
 
+import { commandDirectory } from '../command-directory';
+import { directoryContext, type WorkingDirectory } from '../working-directories';
 import { callArguments, type CallArguments } from './arguments';
 import { bindPattern } from './bindings';
-import { builtinExceptions, environmentName, isBuiltinException, TEMP_DIRECTORY } from './builtins';
+import { builtinExceptions, isBuiltinException } from './builtins';
 import { resolveCall } from './calls';
 import { defineClass, invokeContract } from './class-contracts';
-import { inspectComprehension } from './comprehensions';
-import { objectValue, dictionaryValue } from './containers';
+import { inspectComprehension, comprehensionArguments } from './comprehensions';
+import { arrayValue, objectValue, dictionaryValue } from './containers';
 import {
   Flow,
   STATEMENT_FLOW,
@@ -20,136 +19,130 @@ import {
   type ControlContext,
   type EvaluationSnapshot,
 } from './control';
-import { data, isData, requireData, text as unknownText } from './data';
+import { data, requireData, text as unknownText } from './data';
 import { inspectDecorator } from './decorators';
 import { deleteTargets } from './deletion';
+import { accessMember } from './evaluation/access';
+import { callbackExits } from './evaluation/callback-flow';
+import { joinValues } from './evaluation/choices';
+import { deferredChanges, forgetCaptures, stableValue, type Changes } from './evaluation/deferred';
+import { ExceptionPaths, inspectJavascriptTry } from './evaluation/exceptions';
+import { binaryValue, conditionalValue } from './evaluation/expressions';
+import { EvaluationBudget } from './evaluation/limits';
+import { invalidateMutable, mutateMember } from './evaluation/mutations';
+import { parseParameters, effectfulDefault, bindClosureArguments } from './evaluation/parameters';
+import { awaited, promise } from './evaluation/promises';
+import { joinedData, possibleItem } from './evaluation/references';
+import { failureReport } from './evaluation/report';
+import { unaryExpression } from './evaluation/unary';
+import { hoistVariables } from './evaluation/variable-scope';
 import { javascriptImport, pythonImport } from './imports';
-import { indexedValue, namedMember } from './members';
-import { recordOperation } from './operations';
+import { CellBindings } from './interpreter/cell';
+import type { InspectionContext } from './interpreter/host-store';
+import { bindCodeMode } from './interpreter/mode';
+import { resolveImport, runtimeImport, type ModuleContext } from './interpreter/modules';
+import { inspectNestedSource } from './interpreter/nested-source';
+import type { PrepareCommand } from './interpreter/repository-read';
+import { needsSubmissionChoices, submissionChoices } from './interpreter/submissions';
+import { templateValue, taggedValue } from './literal-data';
+import { literalNumber } from './literals/scalar';
+import { namedMember } from './members';
 import { inspectPythonAssignment } from './python/assignment';
 import { inspectPythonTry } from './python/control';
 import { formattedString } from './python/format';
+import { declarePythonNames } from './python/globals';
+import { lazyMapping } from './python/iterables';
+import { isGenerator, LazyPython } from './python/lazy';
 import { literalValue, continuedString } from './python/literals';
-import { recursionKey } from './recursion';
+import { expressionResult, functionResult, appendYield } from './python/results';
+import { streamArguments, withStreams } from './python/streams';
+import { recursionKey, recursiveArguments } from './recursion';
 import { validateListingSnapshots } from './resolved-paths';
 import { checkResourceBounds } from './resource-bounds';
 import { Scopes, Scope } from './scope';
-import { CodeInspectionError, children, failInspection, parseCode, stringLiteral } from './syntax';
+import { children, failInspection, parseCode } from './syntax';
 import { syntaxHandlers } from './syntax-handlers';
 import type { ClosureParameter, CodeLanguage, CodeOperation, CodeReport, Value } from './types';
-import {
-  initialBindings,
-  isLocalModuleSpecifier,
-  moduleName,
-  pythonJoin,
-  REVIEWED_MODULE_PREFIX,
-  symbol,
-  textValue,
-  unknown,
-  valueString,
-} from './values';
+import { initialBindings, symbol, textValue, unknown } from './values';
 
 const IGNORE = new Set(['Comment', 'LineComment', 'BlockComment', ';']);
 
-const TRY_PARTS = new Set([
-  'try',
-  'except',
-  'as',
-  'else',
-  'finally',
-  'Body',
-  'Block',
-  'CatchClause',
-  'FinallyClause',
-]);
-
-const isEnvironmentMembership = (container: Value, operator: string): boolean =>
-  container.kind === 'symbol' &&
-  container.name === 'os.environ' &&
-  ['in', 'not'].includes(operator);
-
-// Membership tests read only whether a name is set, never its value. A JavaScript environment
-// object is judged by name, so only an accepted literal name may be tested.
-const environmentMembership = (key: Value, container: Value, operator: string): Value | null => {
-  if (isEnvironmentMembership(container, operator)) {
-    requireData([key]);
-
-    return data;
-  }
-
-  if (container.kind === 'environment' && operator === 'in') {
-    environmentName(key);
-
-    return data;
-  }
-
-  return null;
-};
+interface AnalysisOptions extends InspectionContext {
+  readonly prepareCommand?: PrepareCommand | undefined;
+  readonly home?: string | null;
+  readonly codeMode?: boolean;
+  readonly isDataModule?: ModuleContext['isDataModule'];
+}
 
 class CodeAnalyzer {
   readonly operations: CodeOperation[] = [];
   #bindings: Scope;
+  #functionScope: Scope;
   readonly #scopes = new Scopes();
+  readonly #lazy = new LazyPython();
   #depth = 0;
   #iterations = 0;
   #flow: number = Flow.normal;
   #returns: Value[] = [];
+  #yields: Value[] | undefined;
   #returnStates: EvaluationSnapshot[] = [];
-  readonly #source: string;
+  #source: string;
+  readonly #cell: CellBindings | undefined;
   readonly #language: CodeLanguage;
-  #evaluatedBytes = 0;
-  #steps = 0;
+  readonly #budget = new EvaluationBudget();
+  readonly #exceptions = new ExceptionPaths();
+  #nestedSources = 0;
+  faultOffset: number | undefined;
   #nonlocals = new Set<string>();
   #globals = new Set<string>();
   readonly #module: Scope;
+  readonly #pendingDefaults = new Map<SyntaxNode, Scope>();
   readonly #active = new Set<string>();
   // Active calls that a repeat call stopped at. Their body runs once more under joined state.
   readonly #recursed = new Set<string>();
   readonly #argv: Value;
-  #cwd: string | null;
-  readonly #startCwd: string | null;
-  #started: ReturnType<typeof cpuUsage> = cpuUsage();
+  #cwd: WorkingDirectory;
+  readonly #home: string | null;
+  readonly #modules: ModuleContext;
+  readonly #prepareCommand: PrepareCommand | undefined;
+  #root: SyntaxNode | undefined;
+  #changes: Changes | undefined;
 
   constructor(
     source: string,
     language: CodeLanguage,
     argv: readonly (string | null)[],
     cwd: string | null,
+    options: AnalysisOptions,
   ) {
-    this.#argv = {
-      kind: 'list',
-      items: argv.map((value) => (value === null ? unknownText : textValue(value))),
-    };
+    this.#home = options.home ?? null;
+    this.#prepareCommand = options.prepareCommand;
+    // An event without interpreter argv does not prove that argv is empty.
+    this.#argv =
+      argv.length === 0
+        ? data
+        : {
+            kind: 'list',
+            items: argv.map((value) => (value === null ? unknownText : textValue(value))),
+          };
     this.#source = source;
     this.#language = language;
-    this.#bindings = this.#scopes.create(undefined, initialBindings(language));
+    this.#bindings = this.#scopes.create(undefined, initialBindings(language, builtinExceptions));
     this.#module = this.#bindings;
+    this.#functionScope = this.#module;
 
-    if (language === 'python') {
-      for (const name of builtinExceptions) {
-        this.#bindings.set(name, { kind: 'symbol', name });
-      }
+    if (options.codeMode === true && language === 'typescript') {
+      this.#cell = new CellBindings(this.#module, options.codeModeStore);
+      bindCodeMode(this.#bindings);
     }
 
-    this.#cwd = cwd === null ? null : path.resolve(cwd);
-    this.#startCwd = this.#cwd;
-  }
-
-  // Static and dynamic imports resolve from the interpreter's startup directory. A local script is
-  // not inspected here: the rule layer accepts it only when the config lists it as reviewed.
-  #moduleSpecifier(specifier: string, range: { start: number; end: number }): string {
-    if (this.#language === 'python' || !isLocalModuleSpecifier(specifier)) {
-      return moduleName(specifier, this.#language);
-    }
-
-    const target = this.#startCwd === null ? specifier : path.resolve(this.#startCwd, specifier);
-
-    recordOperation(
-      { cwd: this.#startCwd, range, operations: this.operations },
-      { kind: 'local-module', path: target, range },
-    );
-
-    return `${REVIEWED_MODULE_PREFIX}${target}`;
+    this.#cwd = commandDirectory(null, cwd);
+    this.#modules = {
+      language,
+      cwd: this.#cwd,
+      operations: this.operations,
+      isDataModule: options.isDataModule,
+    };
   }
 
   #text(node: SyntaxNode): string {
@@ -157,17 +150,42 @@ class CodeAnalyzer {
   }
 
   inspect(root: SyntaxNode): void {
-    this.#started = cpuUsage();
+    this.#root = root;
+    this.#budget.start();
+
+    if (this.#language !== 'python') {
+      hoistVariables(root, this.#bindings, this.#source);
+    }
 
     for (const node of children(root)) {
       this.#statement(node);
     }
+
+    // Unused defaults still receive the same inspection as unreachable branches.
+    // They cannot change the bindings seen by reachable code.
+    for (const [node, scope] of this.#pendingDefaults) {
+      const before = this.#snapshot();
+      this.#bindings = scope;
+      this.#eval(node);
+      this.#restore(before);
+    }
   }
 
   #statement(node: SyntaxNode): void {
-    this.#step();
+    if (node.from < (this.#root?.to ?? 0)) {
+      this.faultOffset = node.from;
+    }
+
+    this.#budget.step();
 
     if (IGNORE.has(node.name)) {
+      return;
+    }
+
+    if (
+      this.#language === 'typescript' &&
+      ['TypeAliasDeclaration', 'InterfaceDeclaration'].includes(node.name)
+    ) {
       return;
     }
 
@@ -225,8 +243,11 @@ class CodeAnalyzer {
         const bindings =
           node.name === 'ImportStatement'
             ? pythonImport(parts, text)
-            : javascriptImport(parts, text, this.#language, (specifier) =>
-                this.#moduleSpecifier(specifier, { start: node.from, end: node.to }),
+            : javascriptImport(
+                parts,
+                text,
+                (specifier) => resolveImport(specifier, node, this.#modules),
+                (value, member) => this.#property(value, member),
               );
 
         for (const [name, value] of bindings) {
@@ -237,13 +258,23 @@ class CodeAnalyzer {
     [
       ['ForStatement'],
       (node) => {
-        inspectLoop(node, this.#control());
+        const visit = () => {
+          inspectLoop(node, this.#control());
+        };
+
+        const spec = node.getChild('ForSpec');
+
+        if (spec?.getChild('VariableDeclaration')?.firstChild?.name === 'let') {
+          this.#scoped(visit);
+        } else {
+          visit();
+        }
       },
     ],
     [
       ['IfStatement'],
       (node) => {
-        inspectBranches(node, this.#control());
+        inspectBranches(node, this.#control(), this.#language);
       },
     ],
     [
@@ -259,7 +290,22 @@ class CodeAnalyzer {
     [
       ['WithStatement'],
       (_node, parts) => {
-        this.#withFile(parts);
+        withStreams(parts, {
+          suppress: (body) => {
+            const failed = this.#exceptions.capture(this.#snapshot(), () => {
+              this.#statement(body);
+            });
+
+            this.#join([failed, this.#snapshot()]);
+          },
+          evaluate: (part) => this.#eval(part),
+          bind: (target, value) => {
+            this.#bindName(this.#text(target), value);
+          },
+          statement: (body) => {
+            this.#statement(body);
+          },
+        });
       },
     ],
     [
@@ -287,8 +333,7 @@ class CodeAnalyzer {
     [
       ['ReturnStatement'],
       (_node, parts) => {
-        const value = parts.find((part) => part.name !== 'return');
-        this.#returns.push(value === undefined ? data : this.#eval(value));
+        this.#returns.push(expressionResult(parts.slice(1), (part) => this.#eval(part)));
         this.#flow = Flow.return;
         this.#returnStates.push(this.#snapshot());
       },
@@ -334,7 +379,12 @@ class CodeAnalyzer {
     [
       ['ScopeStatement'],
       (node, parts) => {
-        this.#declareNonlocals(node, parts);
+        declarePythonNames(node, parts, {
+          bindings: this.#bindings,
+          nonlocals: this.#nonlocals,
+          globals: this.#globals,
+          text: (part) => this.#text(part),
+        });
       },
     ],
     [
@@ -380,12 +430,8 @@ class CodeAnalyzer {
     this.#bindings.set(name, value);
   }
 
-  // A generator body is inspected like a function. Its yielded values are inert data, and the
-  // call returns an iterator of data.
   #yield(parts: readonly SyntaxNode[]): void {
-    const operands = parts.filter((part) => !['yield', 'from'].includes(part.name));
-    requireData(operands.map((part) => this.#eval(part)));
-    this.#returns.push(data);
+    appendYield((this.#yields ??= []), parts, (part) => this.#eval(part));
   }
 
   // Only the functools caches decorate a plain function. They return the same
@@ -424,130 +470,33 @@ class CodeAnalyzer {
     });
   }
 
-  #block(node: SyntaxNode, parts: readonly SyntaxNode[]): void {
+  #scoped(visit: () => void): void {
     const outer = this.#bindings;
-
-    if (node.name === 'Block') {
-      this.#bindings = this.#scopes.create(outer);
-    }
+    const inner = this.#scopes.create(outer);
+    this.#bindings = inner;
 
     try {
+      visit();
+    } finally {
+      this.#scopes.release(inner);
+      this.#bindings = outer;
+    }
+  }
+
+  #block(node: SyntaxNode, parts: readonly SyntaxNode[]): void {
+    const visit = () => {
       for (const part of parts) {
         if (![':', '{', '}'].includes(part.name)) {
           this.#statement(part);
         }
       }
-    } finally {
-      if (this.#bindings !== outer) {
-        this.#scopes.release(this.#bindings);
-      }
+    };
 
-      this.#bindings = outer;
+    if (node.name === 'Block') {
+      this.#scoped(visit);
+    } else {
+      visit();
     }
-  }
-
-  #declareNonlocals(node: SyntaxNode, parts: readonly SyntaxNode[]): void {
-    const names = parts.filter((candidate) => candidate.name === 'VariableName');
-
-    if (parts[0]?.name === 'global') {
-      this.#declareGlobals(node, names);
-
-      return;
-    }
-
-    if (parts[0]?.name !== 'nonlocal') {
-      return failInspection('Unsupported scope declaration.');
-    }
-
-    for (const part of names) {
-      const name = this.#text(part);
-
-      if (this.#bindings.parent?.get(name) === undefined) {
-        return failInspection('Unbound nonlocal.');
-      }
-
-      if (this.#globals.has(name)) {
-        return failInspection('A name cannot be both global and nonlocal.');
-      }
-
-      this.#nonlocals.add(name);
-    }
-  }
-
-  // A global declaration sends plain assignments in this function to the module
-  // scope, which the analyzer models like any other binding. Binding forms that
-  // would still create a local shadow (loop targets, "with ... as", imports,
-  // definitions, handlers) fail closed instead of leaving a stale module value.
-  #declareGlobals(node: SyntaxNode, names: readonly SyntaxNode[]): void {
-    const declared = new Set(names.map((part) => this.#text(part)));
-
-    if (declared.size === 0) {
-      return failInspection('Empty global declaration.');
-    }
-
-    let owner = node.parent;
-
-    while (owner !== null && owner.name !== 'FunctionDefinition') {
-      owner = owner.parent;
-    }
-
-    if (owner !== null && this.#bindsOtherwise(owner, declared)) {
-      return failInspection('Global rebinding through this statement requires inspection.');
-    }
-
-    for (const name of declared) {
-      if (this.#nonlocals.has(name)) {
-        return failInspection('A name cannot be both global and nonlocal.');
-      }
-
-      this.#globals.add(name);
-    }
-  }
-
-  // True when this statement itself binds a declared name by a form other than plain assignment.
-  #bindsHere(node: SyntaxNode, names: ReadonlySet<string>): boolean {
-    const parts = children(node);
-
-    const binds = (part: SyntaxNode | undefined): boolean =>
-      part?.name === 'VariableName' && names.has(this.#text(part));
-
-    if (node.name === 'ForStatement') {
-      const end = parts.findIndex((part) => part.name === 'in');
-
-      return parts.slice(0, end).some((part) => this.#hasName(part, names));
-    }
-
-    if (['WithStatement', 'TryStatement'].includes(node.name)) {
-      return parts.some((part, index) => part.name === 'as' && binds(parts[index + 1]));
-    }
-
-    if (node.name === 'ImportStatement') {
-      return parts.some((part) => this.#hasName(part, names));
-    }
-
-    return ['FunctionDefinition', 'ClassDefinition'].includes(node.name)
-      ? binds(parts.find((part) => part.name === 'VariableName'))
-      : false;
-  }
-
-  #bindsOtherwise(node: SyntaxNode, names: ReadonlySet<string>): boolean {
-    if (this.#bindsHere(node, names)) {
-      return true;
-    }
-
-    // Nested definitions and lambdas run later with their own declarations.
-    return children(node).some((part) =>
-      ['FunctionDefinition', 'ClassDefinition', 'LambdaExpression'].includes(part.name)
-        ? this.#bindsHere(part, names)
-        : this.#bindsOtherwise(part, names),
-    );
-  }
-
-  #hasName(node: SyntaxNode, names: ReadonlySet<string>): boolean {
-    return (
-      (node.name === 'VariableName' && names.has(this.#text(node))) ||
-      children(node).some((part) => this.#hasName(part, names))
-    );
   }
 
   // Python names bind in the function scope unless declared nonlocal or global.
@@ -568,8 +517,21 @@ class CodeAnalyzer {
       return failInspection('Incomplete update.');
     }
 
-    requireData([this.#eval(target), this.#eval(expression)]);
-    this.#bindings.assign(this.#text(target), data);
+    if (target.name === 'MemberExpression') {
+      this.#mutate(target, expression, true);
+
+      return;
+    }
+
+    if (target.name !== 'VariableName') {
+      return failInspection('Unsupported compound assignment target.');
+    }
+
+    const prior = this.#eval(target);
+    const operand = this.#eval(expression);
+    requireData([prior, operand]);
+    invalidateMutable(prior, [possibleItem(operand)]);
+    this.#bindings.assign(this.#text(target), joinedData([data, prior, operand]));
   }
 
   #multipleDeclaration(parts: readonly SyntaxNode[]): boolean {
@@ -617,48 +579,25 @@ class CodeAnalyzer {
     });
   }
 
-  #mutate(target: SyntaxNode, expression: SyntaxNode | Value): void {
-    const [receiver, separator, key] = children(target);
-
-    if (receiver === undefined || key === undefined) {
-      return failInspection('Incomplete mutation.');
-    }
-
-    const container = this.#eval(receiver);
-
-    if (
-      container.kind === 'environment' ||
-      (container.kind === 'symbol' && container.name === 'os.environ')
-    ) {
-      return failInspection('Runtime environment mutation can change interpreter startup.');
-    }
-
-    if (separator !== undefined && this.#text(separator) === '[') {
-      requireData([this.#eval(key)]);
-    }
-
-    const value = 'kind' in expression ? expression : this.#eval(expression);
-
-    if (container.kind === 'instance' && separator?.name === '.') {
-      if (this.#text(key).startsWith('_')) {
-        return failInspection('Instance reflection is not inspected.');
-      }
-
-      requireData([value]);
-      container.entries.set(this.#text(key), value);
-
-      return;
-    }
-
-    requireData([container, value]);
-
-    if (container.kind === 'list' || container.kind === 'object') {
-      container.opaque = true;
-    }
+  #mutate(target: SyntaxNode, expression: SyntaxNode | Value, compound = false): void {
+    mutateMember(
+      target,
+      expression,
+      {
+        language: this.#language,
+        text: (part) => this.#text(part),
+        evaluate: (part) => this.#eval(part),
+      },
+      compound,
+    );
   }
 
   #assign(parts: readonly SyntaxNode[]): void {
     if (this.#multipleAssignment(parts)) {
+      return;
+    }
+
+    if (parts[0]?.name === 'var' && parts[1]?.name === 'VariableDefinition' && parts.length === 2) {
       return;
     }
 
@@ -689,12 +628,15 @@ class CodeAnalyzer {
     }
 
     if (!['=', ':='].includes(this.#text(operator))) {
-      if (target.name !== 'VariableName') {
-        return failInspection('Unsupported compound assignment target.');
-      }
+      const conditional = ['&&=', '||=', '??='].includes(this.#text(operator))
+        ? this.#snapshot()
+        : null;
 
-      requireData([this.#eval(target), this.#eval(expression)]);
-      this.#bindings.assign(this.#text(target), data);
+      this.#update([target, operator, expression]);
+
+      if (conditional !== null) {
+        this.#join([conditional, this.#snapshot()]);
+      }
 
       return;
     }
@@ -709,64 +651,38 @@ class CodeAnalyzer {
       return failInspection('Destructuring or object mutation is not inspected.');
     }
 
-    const value = this.#eval(expression);
+    this.#assignTarget(parts, target, this.#eval(expression));
+  }
 
-    if (['ObjectPattern', 'ArrayPattern'].includes(target.name)) {
-      this.#destructure(
-        target,
-        value,
-        this.#language === 'python' ||
-          parts.some((part) => ['const', 'let', 'var'].includes(part.name)),
-      );
-    } else if (
+  #assignTarget(parts: readonly SyntaxNode[], target: SyntaxNode, value: Value): void {
+    const local =
       this.#language === 'python' ||
-      parts.some((part) => ['const', 'let', 'var'].includes(part.name))
-    ) {
+      parts.some((part) => ['const', 'let', 'var'].includes(part.name));
+
+    if (parts[0]?.name === 'var') {
+      this.#destructure(target, value, true, this.#functionScope);
+    } else if (['ObjectPattern', 'ArrayPattern'].includes(target.name)) {
+      this.#destructure(target, value, local);
+    } else if (local) {
       this.#bindName(this.#text(target), value);
     } else {
       this.#bindings.assign(this.#text(target), value);
     }
   }
 
-  #withFile(parts: readonly SyntaxNode[]): void {
-    const [, expression, alias, target, body] = parts;
-
-    if (
-      parts.length !== 5 ||
-      expression === undefined ||
-      alias?.name !== 'as' ||
-      target?.name !== 'VariableName' ||
-      body?.name !== 'Body'
-    ) {
-      return failInspection('Only a single known file context is inspected.');
-    }
-
-    const value = this.#eval(expression);
-
-    if (value.kind === 'builtin' && value.name === 'temp-directory') {
-      // The context manager binds the directory name, not the directory object.
-      this.#bindings.set(this.#text(target), { kind: 'string', value: TEMP_DIRECTORY });
-      this.#statement(body);
-
-      return;
-    }
-
-    if (value.kind !== 'file' && value.kind !== 'archive') {
-      return failInspection('Context manager callbacks require review.');
-    }
-
-    this.#bindings.set(this.#text(target), value);
-    this.#statement(body);
-  }
-
-  #destructure(pattern: SyntaxNode, value: Value, local = true): void {
+  #destructure(
+    pattern: SyntaxNode,
+    value: Value,
+    local = true,
+    destination = this.#bindings,
+  ): void {
     bindPattern(pattern, value, {
       language: this.#language,
       text: (node) => this.#text(node),
       evaluate: (node) => this.#eval(node),
       set: (name, item) => {
         if (local) {
-          this.#bindings.set(name, item);
+          destination.set(name, item);
         } else {
           this.#bindings.assign(name, item);
         }
@@ -775,43 +691,18 @@ class CodeAnalyzer {
   }
 
   #eval(node: SyntaxNode): Value {
-    this.#step();
+    this.#budget.step();
+    const outer = this.faultOffset;
+
+    if (node.from < (this.#root?.to ?? 0)) {
+      this.faultOffset = node.from;
+    }
+
     const result = this.#expression(node);
+    this.#lazy.observe(result);
+    this.faultOffset = outer;
 
-    const value =
-      (result.kind === 'list' || result.kind === 'object') && result.opaque === true
-        ? data
-        : result;
-
-    if (value.kind === 'string') {
-      this.#evaluatedBytes += value.value.length;
-    }
-
-    if (value.kind === 'path' || value.kind === 'file') {
-      this.#evaluatedBytes += value.path.length;
-    }
-
-    if (this.#evaluatedBytes > 1_048_576) {
-      return failInspection('Code exceeds the resolved value budget.');
-    }
-
-    return value;
-  }
-
-  #step(): void {
-    this.#steps += 1;
-
-    if (this.#steps % 32 === 0) {
-      const elapsed = cpuUsage(this.#started);
-
-      if (elapsed.user + elapsed.system > 100_000) {
-        failInspection('Code exceeds the evaluation CPU-time budget.');
-      }
-    }
-
-    if (this.#steps > 12_000) {
-      failInspection('Code exceeds the evaluation step budget.');
-    }
+    return this.#budget.account(result);
   }
 
   #snapshot(): EvaluationSnapshot {
@@ -846,9 +737,27 @@ class CodeAnalyzer {
   #control(): ControlContext {
     return {
       bindings: this.#bindings,
+      destructure: (target, value) => {
+        this.#destructure(target, value);
+      },
       repeat: (body, visit) => {
         this.#repeat(body, visit);
       },
+      indexedBody: (name, index, body) => {
+        this.#scoped(() => {
+          const value: Value = { kind: 'number', value: index };
+          this.#bindings.set(name, value);
+          this.#statement(body);
+
+          if (this.#bindings.own(name) !== value) {
+            failInspection('Loop counter changed inside the body.');
+          }
+        });
+      },
+      beginIteration: () => {
+        this.#flow = Flow.normal;
+      },
+      exceptional: (visit) => this.#exceptions.capture(this.#snapshot(), visit),
       snapshot: () => this.#snapshot(),
       restore: (snapshot) => {
         this.#restore(snapshot);
@@ -862,54 +771,6 @@ class CodeAnalyzer {
         this.#statement(node);
       },
     };
-  }
-
-  #array(node: SyntaxNode): Value {
-    const parts = children(node).filter(
-      (part) => !['[', ']', '(', ')', '{', '}', ','].includes(part.name),
-    );
-
-    const items: Value[] = [];
-    let opaque = false;
-
-    for (let index = 0; index < parts.length; index += 1) {
-      const part = parts[index];
-
-      if (part === undefined) {
-        return failInspection('Missing array element.');
-      }
-
-      if (['Spread', '*'].includes(part.name)) {
-        const next = parts[index + 1];
-
-        if (next === undefined) {
-          return failInspection('Missing spread operand.');
-        }
-
-        const value = this.#eval(next);
-
-        if (value.kind === 'list' && value.opaque !== true) {
-          items.push(...value.items);
-        } else {
-          requireData([value]);
-          opaque = true;
-        }
-
-        index += 1;
-      } else {
-        items.push(this.#eval(part));
-      }
-    }
-
-    if (opaque) {
-      requireData(items);
-
-      return data;
-    }
-
-    return node.name === 'SetExpression'
-      ? { kind: 'list', items, unordered: true }
-      : { kind: 'list', items };
   }
 
   #expression(node: SyntaxNode): Value {
@@ -927,20 +788,23 @@ class CodeAnalyzer {
         return this.#wrappedExpression(node);
       },
     ],
+    [['ImportMeta'], () => symbol('import.meta')],
     [
       ['DynamicImport'],
       (node, parts) => {
         const [source, ...rest] = parts.filter((part) => !['import', '(', ')'].includes(part.name));
 
-        if (source?.name !== 'String' || rest.length > 0 || this.#language === 'python') {
-          return failInspection('Dynamic import needs one literal module specifier.');
+        if (source === undefined || rest.length > 0 || this.#language === 'python') {
+          return failInspection('Dynamic import needs one resolved module specifier.');
         }
 
-        return symbol(
-          this.#moduleSpecifier(stringLiteral(this.#text(source)), {
-            start: node.from,
-            end: node.to,
-          }),
+        return promise(
+          runtimeImport(
+            this.#eval(source),
+            node,
+            this.#modules,
+            source.name === 'String' ? 'literal' : 'computed',
+          ),
         );
       },
     ],
@@ -955,7 +819,7 @@ class CodeAnalyzer {
     [
       ['ArrayExpression', 'Array', 'TupleExpression', 'SetExpression'],
       (node) => {
-        return this.#array(node);
+        return arrayValue(node, (part) => this.#eval(part));
       },
     ],
     [
@@ -966,10 +830,15 @@ class CodeAnalyzer {
         'ArrayComprehensionExpression',
       ],
       (node) => {
-        return inspectComprehension(
-          children(node).filter((part) => !['{', '}', '(', ')', '[', ']'].includes(part.name)),
-          this.#control(),
-        );
+        const visit = () =>
+          inspectComprehension(
+            children(node).filter((part) => !['{', '}', '(', ')', '[', ']'].includes(part.name)),
+            this.#control(),
+          );
+
+        return node.name === 'ComprehensionExpression' && node.prevSibling?.name !== '*'
+          ? this.#lazy.run(this.#scopes, this.operations, visit)
+          : visit();
       },
     ],
     [
@@ -981,13 +850,25 @@ class CodeAnalyzer {
     [
       ['ConditionalExpression'],
       (node) => {
-        return this.#conditional(node);
+        return conditionalValue(node, this.#language, this.#control());
       },
     ],
     [
       ['MemberExpression'],
       (node) => {
-        return this.#member(node);
+        return accessMember(node, {
+          language: this.#language,
+          evaluate: (part) => this.#eval(part),
+          text: (part) => this.#text(part),
+          property: (value, name) => this.#property(value, name),
+          optional: (index) => {
+            const before = this.#snapshot();
+            const key = this.#eval(index);
+            this.#join([before, this.#snapshot()]);
+
+            return key;
+          },
+        });
       },
     ],
     [
@@ -1015,11 +896,15 @@ class CodeAnalyzer {
     [
       ['Number'],
       (node) => {
-        return { kind: 'number', value: Number(this.#text(node)) };
+        return literalNumber(this.#text(node));
       },
     ],
     [
-      ['Boolean', 'BooleanLiteral', 'None', 'null', 'Null', 'Ellipsis'],
+      ['Boolean', 'BooleanLiteral'],
+      (node) => ({ kind: 'boolean', value: ['True', 'true'].includes(this.#text(node)) }),
+    ],
+    [
+      ['None', 'null', 'Null', 'Ellipsis'],
       () => {
         return data;
       },
@@ -1027,10 +912,15 @@ class CodeAnalyzer {
     [
       ['PropertyDefinition', 'VariableName'],
       (node) => {
-        return (
-          this.#bindings.get(this.#text(node)) ??
-          failInspection('Unresolved variable or persistent runtime state.')
-        );
+        const name = this.#text(node);
+
+        const value =
+          this.#bindings.get(name) ??
+          failInspection('Unresolved variable or persistent runtime state.');
+
+        this.#lazy.active?.read(this.#bindings, name, value);
+
+        return value;
       },
     ],
     [
@@ -1044,40 +934,14 @@ class CodeAnalyzer {
       (node) => {
         const parts = children(node).filter((part) => !IGNORE.has(part.name));
 
-        const operator = parts.find((part) =>
-          ['typeof', 'ArithOp', 'LogicOp', 'BitOp', 'UpdateOp', 'not', 'void', 'delete'].includes(
-            part.name,
-          ),
-        );
-
-        const operand = parts.find((part) => part !== operator);
-
-        if (operand === undefined) {
-          return failInspection('Missing unary operand.');
-        }
-
-        if (operator?.name === 'typeof') {
-          if (
-            operand.name !== 'VariableName' ||
-            this.#bindings.get(this.#text(operand)) !== undefined
-          ) {
-            this.#eval(operand);
-          }
-
-          return unknownText;
-        }
-
-        requireData([this.#eval(operand)]);
-
-        if (operator !== undefined && ['++', '--'].includes(this.#text(operator))) {
-          if (operand.name !== 'VariableName') {
-            return failInspection('Computed update target.');
-          }
-
-          this.#bindings.assign(this.#text(operand), data);
-        }
-
-        return data;
+        return unaryExpression(node, parts, {
+          evaluate: (part) => this.#eval(part),
+          text: (part) => this.#text(part),
+          bindings: this.#bindings,
+          mutate: (part) => {
+            this.#mutate(part, data, true);
+          },
+        });
       },
     ],
     [
@@ -1087,19 +951,10 @@ class CodeAnalyzer {
       },
     ],
     [
-      ['TemplateString'],
-      (node) => {
-        for (const interpolation of children(node)) {
-          for (const part of children(interpolation).filter(
-            (candidate) => !['InterpolationStart', 'InterpolationEnd'].includes(candidate.name),
-          )) {
-            requireData([this.#eval(part)]);
-          }
-        }
-
-        return unknownText;
-      },
+      ['TaggedTemplateExpression'],
+      (node) => taggedValue(node, this.#source, (part) => this.#eval(part)),
     ],
+    [['TemplateString'], (node) => templateValue(node, this.#source, (part) => this.#eval(part))],
     [
       ['NamedExpression'],
       (node) => {
@@ -1157,41 +1012,13 @@ class CodeAnalyzer {
   #wrappedExpression(node: SyntaxNode): Value {
     const expression = children(node).find((part) => !['(', ')', 'await'].includes(part.name));
 
-    return expression === undefined
-      ? failInspection('Missing expression.')
-      : this.#eval(expression);
-  }
-
-  #conditional(node: SyntaxNode): Value {
-    const fields = children(node);
-
-    const [yes, keyword, condition, otherwise, no] =
-      this.#language === 'python'
-        ? fields
-        : [fields[2], fields[1], fields[0], fields[3], fields[4]];
-
-    if (
-      (this.#language === 'python' && (keyword?.name !== 'if' || otherwise?.name !== 'else')) ||
-      yes === undefined ||
-      condition === undefined ||
-      no === undefined
-    ) {
-      return failInspection('Unsupported conditional expression.');
+    if (expression === undefined) {
+      return failInspection('Missing expression.');
     }
 
-    requireData([this.#eval(condition)]);
-    const before = this.#snapshot();
-    const a = this.#eval(yes);
-    const yesState = this.#snapshot();
-    this.#restore(before);
-    const b = this.#eval(no);
-    this.#join([yesState, this.#snapshot()]);
+    const value = this.#eval(expression);
 
-    if (['string', 'text'].includes(a.kind) && ['string', 'text'].includes(b.kind)) {
-      return unknownText;
-    }
-
-    return isData(a) && isData(b) ? data : unknown;
+    return node.name === 'AwaitExpression' ? awaited(value) : value;
   }
 
   #binary(node: SyntaxNode): Value {
@@ -1205,6 +1032,11 @@ class CodeAnalyzer {
 
     const a = this.#eval(left);
     const operator = this.#text(op);
+
+    if (this.#language === 'typescript' && ['as', 'satisfies'].includes(op.name)) {
+      return a;
+    }
+
     const before = ['&&', '||', '??', 'and', 'or'].includes(operator) ? this.#snapshot() : null;
     const b = this.#eval(right);
 
@@ -1212,132 +1044,15 @@ class CodeAnalyzer {
       this.#join([before, this.#snapshot()]);
     }
 
-    const membership = environmentMembership(a, b, operator);
-
-    if (membership !== null) {
-      return membership;
-    }
-
-    if (a.kind === 'string' && b.kind === 'string' && operator === '+') {
-      return textValue(a.value + b.value);
-    }
-
-    if (a.kind === 'opaque-path' && operator === '/') {
-      requireData([b]);
-
-      return a;
-    }
-
-    if (a.kind === 'path' && operator === '/') {
-      return { kind: 'path', path: pythonJoin([a.path, valueString(b)]) };
-    }
-
-    if (isData(a) && isData(b)) {
-      return a.kind === 'bytes' && b.kind === 'bytes' ? { kind: 'bytes' } : data;
-    }
-
-    return failInspection('Dynamic operators are not inspected.');
+    return binaryValue(a, operator, b, this.#language);
   }
 
-  #member(node: SyntaxNode): Value {
-    const parts = children(node);
-    const [receiver, separator, property] = parts;
-
-    if (receiver === undefined || property === undefined || separator === undefined) {
-      return failInspection('Computed property access is not inspected.');
-    }
-
-    const value = this.#eval(receiver);
-
-    if (
-      this.#language === 'python' &&
-      this.#text(separator) === '[' &&
-      parts.some((part) => part.name === ':')
-    ) {
-      const bounds = parts.slice(2, -1).filter((part) => part.name !== ':');
-      requireData([value, ...bounds.map((part) => this.#eval(part))]);
-
-      return value.kind === 'string' || value.kind === 'text' ? unknownText : data;
-    }
-
-    if (this.#text(separator) === '[' && parts.length === 4) {
-      return indexedValue(value, this.#eval(property));
-    }
-
-    if (
-      !['.', '?.'].includes(this.#text(separator)) ||
-      property.name !== 'PropertyName' ||
-      parts.length !== 3
-    ) {
-      return failInspection('Unsupported property access.');
-    }
-
-    if (
-      value.kind === 'symbol' &&
-      ['sys', 'process'].includes(value.name) &&
-      this.#text(property) === 'argv'
-    ) {
+  #property(value: Value, member: string): Value {
+    if (value.kind === 'symbol' && ['sys', 'process'].includes(value.name) && member === 'argv') {
       return this.#argv;
     }
 
-    return namedMember(value, this.#text(property), this.#language);
-  }
-
-  #parameters(params: SyntaxNode): readonly ClosureParameter[] {
-    const fields = children(params).filter((part) => !['(', ')', ','].includes(part.name));
-    const parameters: ClosureParameter[] = [];
-    let keywordOnly = false;
-
-    for (let index = 0; index < fields.length; index += 1) {
-      let field = fields[index];
-      let rest: ClosureParameter['rest'];
-
-      if (field !== undefined && ['*', '**', 'Spread'].includes(field.name)) {
-        rest = field.name === '**' ? 'keywords' : 'positional';
-        index += 1;
-        field = fields[index];
-      }
-
-      if (
-        field === undefined ||
-        !['VariableName', 'VariableDefinition', 'ArrayPattern', 'ObjectPattern'].includes(
-          field.name,
-        )
-      ) {
-        return failInspection('Unsupported function parameter.');
-      }
-
-      const name = this.#text(field);
-
-      if (fields[index + 1]?.name === 'TypeDef') {
-        this.#annotation(fields[index + 1]);
-        index += 1;
-      }
-
-      let fallback: Value | undefined;
-
-      if (['AssignOp', 'Equals'].includes(fields[index + 1]?.name ?? '')) {
-        const expression = fields[index + 2];
-
-        if (expression === undefined) {
-          return failInspection('Missing parameter default.');
-        }
-
-        fallback = this.#eval(expression);
-        index += 2;
-      }
-
-      parameters.push({
-        name,
-        keywordOnly,
-        ...(fallback !== undefined && { fallback }),
-        ...(rest !== undefined && { rest }),
-        ...(['ArrayPattern', 'ObjectPattern'].includes(field.name) && { pattern: field }),
-      });
-      keywordOnly ||= this.#language === 'python' && rest !== undefined;
-    }
-
-    return parameters;
+    return namedMember(value, member, this.#language);
   }
 
   #closure(node: SyntaxNode): Value {
@@ -1349,7 +1064,20 @@ class CodeAnalyzer {
       return failInspection('Unsupported function shape.');
     }
 
-    const parameters = this.#parameters(params);
+    const parameters = parseParameters(params, {
+      text: (part) => this.#text(part),
+      evaluate: (part) => this.#eval(part),
+      language: this.#language,
+      annotation: (part) => {
+        this.#annotation(part);
+      },
+    });
+
+    for (const { initializer } of parameters) {
+      if (initializer !== undefined && effectfulDefault(initializer)) {
+        this.#pendingDefaults.set(initializer, this.#bindings);
+      }
+    }
 
     for (const part of parts.filter((candidate) => candidate.name === 'TypeDef')) {
       this.#annotation(part);
@@ -1357,6 +1085,10 @@ class CodeAnalyzer {
 
     return {
       kind: 'closure',
+      ...(this.#language !== 'python' && parts[0]?.name === 'async' && { asynchronous: true }),
+      ...(this.#language === 'python' &&
+        (parts[0]?.name === 'async' ||
+          (this.#text(body).includes('yield') && isGenerator(body))) && { deferredPython: true }),
       scope: this.#bindings,
       parameters,
       body,
@@ -1376,49 +1108,89 @@ class CodeAnalyzer {
     }
   }
 
-  #bindClosureArguments(fn: Extract<Value, { kind: 'closure' }>, args: CallArguments): void {
-    for (const name of args.keywords.keys()) {
-      if (!fn.parameters.some((param) => param.name === name || param.rest === 'keywords')) {
-        return failInspection('Unknown closure keyword.');
-      }
+  #parameterValue(parameter: ClosureParameter, given: Value | undefined): Value {
+    if (parameter.initializer === undefined) {
+      return given ?? parameter.fallback ?? data;
     }
 
-    for (const [index, parameter] of fn.parameters.entries()) {
-      if (
-        parameter.keywordOnly !== true &&
-        args.positional[index] !== undefined &&
-        args.keywords.has(parameter.name)
-      ) {
-        return failInspection('Duplicate closure argument.');
-      }
+    if (given === undefined) {
+      this.#pendingDefaults.delete(parameter.initializer);
 
-      let value: Value;
-
-      if (parameter.rest === 'positional') {
-        value = { kind: 'list', items: args.positional.slice(index) };
-      } else if (parameter.rest === 'keywords') {
-        value = {
-          kind: 'object',
-          entries: new Map(
-            [...args.keywords].filter(
-              ([name]) => !fn.parameters.some((param) => param.name === name),
-            ),
-          ),
-        };
-      } else {
-        value =
-          (parameter.keywordOnly === true ? undefined : args.positional[index]) ??
-          args.keywords.get(parameter.name) ??
-          parameter.fallback ??
-          data;
-      }
-
-      if (parameter.pattern === undefined) {
-        this.#bindings.set(parameter.name, value);
-      } else {
-        this.#destructure(parameter.pattern, value);
-      }
+      return this.#eval(parameter.initializer);
     }
+
+    if (!['data', 'unknown', 'text'].includes(given.kind)) {
+      return given;
+    }
+
+    const before = this.#snapshot();
+    this.#pendingDefaults.delete(parameter.initializer);
+    const fallback = this.#eval(parameter.initializer);
+    this.#join([before, this.#snapshot()]);
+    requireData([given, fallback]);
+
+    return data;
+  }
+
+  #closureBody(
+    fn: Extract<Value, { kind: 'closure' }>,
+    repeated: boolean,
+    key: string | null,
+  ): Value {
+    if (fn.expression) {
+      return repeated ? this.#repeat(fn.body, () => this.#eval(fn.body)) : this.#eval(fn.body);
+    }
+
+    const entry = key === null ? null : this.#snapshot();
+
+    if (repeated) {
+      this.#repeat(fn.body, () => {
+        this.#statement(fn.body);
+      });
+    } else {
+      this.#statement(fn.body);
+    }
+
+    if (key !== null && entry !== null && this.#recursed.has(key)) {
+      // A nested call with this key ran after part of the body, so it saw state that the
+      // body had already changed. Join every changed binding, then inspect the body again.
+      this.#join([entry, this.#snapshot()]);
+      this.#repeat(fn.body, () => {
+        this.#statement(fn.body);
+      });
+      this.#join([entry, this.#snapshot()]);
+    }
+
+    if (this.#returnStates.length > 0) {
+      this.#join([...this.#returnStates, this.#snapshot()], Flow.normal | Flow.return);
+    }
+
+    if ((this.#flow & Flow.normal) !== 0) {
+      this.#returns.push(data);
+    }
+
+    return joinValues(this.#returns);
+  }
+
+  #scheduled(invoke: (changes: Changes) => Value): Value {
+    if (this.#root === undefined) {
+      return failInspection('Missing callback scope.');
+    }
+
+    this.#changes ??= deferredChanges(this.#root, this.#source);
+    const changes = this.#changes;
+
+    if (changes.names.size === 0 && !changes.containers) {
+      return invoke(changes);
+    }
+
+    const before = this.#snapshot();
+    forgetCaptures(before.scopes, changes);
+    const pending = this.#snapshot();
+    const result = invoke(changes);
+    this.#join([before, pending, this.#snapshot()]);
+
+    return result;
   }
 
   #invokeClosure(
@@ -1426,9 +1198,42 @@ class CodeAnalyzer {
     args: CallArguments,
     repeated = this.#iterations > 0,
   ): Value {
-    const key = recursionKey(fn.body, fn.scope, args, this.#cwd);
+    if (fn.deferredPython === true) {
+      return this.#lazy.run(
+        this.#scopes,
+        this.operations,
+        () => this.#invokeBody(fn, args, repeated),
+        [...args.positional, ...args.keywords.values()],
+      );
+    }
 
-    if (this.#language === 'python' && this.#active.has(key)) {
+    if (fn.asynchronous === true) {
+      return promise(
+        this.#scheduled((changes) =>
+          this.#invokeBody(
+            fn,
+            { ...args, positional: args.positional.map((value) => stableValue(value, changes)) },
+            repeated,
+          ),
+        ),
+      );
+    }
+
+    return this.#invokeBody(fn, args, repeated);
+  }
+
+  #invokeBody(
+    fn: Extract<Value, { kind: 'closure' }>,
+    supplied: CallArguments,
+    repeated = this.#iterations > 0,
+  ): Value {
+    const args =
+      this.#language === 'python' ? recursiveArguments(fn.body, supplied, this.#active) : supplied;
+
+    const key =
+      this.#language === 'python' ? recursionKey(fn.body, fn.scope, args, this.#cwd) : null;
+
+    if (key !== null && this.#active.has(key)) {
       // Identical arguments and state repeat an active call that is already inspected. The
       // active call inspects its body again under joined state, because the repeat can run
       // between the body's own writes and reads.
@@ -1444,6 +1249,7 @@ class CodeAnalyzer {
     }
 
     if (
+      this.#language === 'python' &&
       args.positional.length > fn.parameters.length &&
       !fn.parameters.some((parameter) => parameter.rest === 'positional')
     ) {
@@ -1452,79 +1258,106 @@ class CodeAnalyzer {
 
     const outer = this.#bindings;
     const returns = this.#returns;
+    const yields = this.#yields;
+    this.#yields = undefined;
     const outerFlow = this.#flow;
     this.#flow = Flow.normal;
     const nonlocals = this.#nonlocals;
     this.#nonlocals = new Set();
     const globals = this.#globals;
     this.#globals = new Set();
-    this.#active.add(key);
+
+    if (key !== null) {
+      this.#active.add(key);
+    }
+
     const returnStates = this.#returnStates;
+    const functionScope = this.#functionScope;
     this.#bindings = this.#scopes.create(fn.scope);
+    this.#functionScope = this.#bindings;
     this.#returns = [];
     this.#returnStates = [];
 
     try {
-      this.#bindClosureArguments(fn, args);
-
-      if (fn.expression) {
-        return repeated ? this.#repeat(fn.body, () => this.#eval(fn.body)) : this.#eval(fn.body);
+      // JS evaluates extra arguments but only ordinary functions bind an
+      // implicit arguments object. It can alias parameters in sloppy mode.
+      if (this.#language !== 'python' && fn.body.parent?.name !== 'ArrowFunction') {
+        this.#bindings.set('arguments', unknown);
       }
 
-      const entry = this.#snapshot();
+      bindClosureArguments(fn, args, {
+        parameterValue: (parameter, given) => this.#parameterValue(parameter, given),
+        set: (name, value) => {
+          this.#bindings.set(name, value);
+        },
+        destructure: (part, value) => {
+          this.#destructure(part, value);
+        },
+      });
 
-      const pass = (): void => {
-        if (repeated) {
-          this.#repeat(fn.body, () => {
-            this.#statement(fn.body);
-          });
-        } else {
-          this.#statement(fn.body);
-        }
-      };
-
-      pass();
-
-      if (this.#recursed.has(key)) {
-        // A nested call with this key ran after part of the body, so it saw state that the
-        // body had already changed. Join every changed binding, then inspect the body again.
-        this.#join([entry, this.#snapshot()]);
-        this.#repeat(fn.body, () => {
-          this.#statement(fn.body);
-        });
-        this.#join([entry, this.#snapshot()]);
+      if (this.#language !== 'python') {
+        hoistVariables(fn.body, this.#bindings, this.#source);
       }
 
-      this.#join([...this.#returnStates, this.#snapshot()], Flow.normal | Flow.return);
-      const [first] = this.#returns;
+      const result = this.#closureBody(fn, repeated, key);
 
-      if (first !== undefined && this.#returns.every((value) => value === first)) {
-        return first;
-      }
-
-      return this.#returns.every((value) => isData(value)) ? data : unknown;
+      return functionResult(result, this.#yields);
     } finally {
       if (this.#bindings !== outer) {
         this.#scopes.release(this.#bindings);
       }
 
       this.#bindings = outer;
+      this.#functionScope = functionScope;
       this.#returns = returns;
+      this.#yields = yields;
       this.#flow = outerFlow;
       this.#nonlocals = nonlocals;
       this.#globals = globals;
-      this.#active.delete(key);
-      this.#recursed.delete(key);
+
+      if (key !== null) {
+        this.#active.delete(key);
+        this.#recursed.delete(key);
+      }
+
       this.#returnStates = returnStates;
       this.#depth -= 1;
     }
   }
 
+  #chooseFunction(
+    fn: Extract<Value, { kind: 'closure-set' }>,
+    invoke: (member: Extract<Value, { kind: 'closure' }>) => Value,
+  ): Value {
+    const before = this.#snapshot();
+    const results: Value[] = [];
+    const states: EvaluationSnapshot[] = [];
+
+    for (const member of fn.functions) {
+      this.#restore(before);
+      results.push(invoke(member));
+      states.push(this.#snapshot());
+    }
+
+    this.#join(states);
+
+    return joinValues(results);
+  }
+
   #callback(fn: Value, args: readonly Value[], repeated = true): Value {
+    if (fn.kind === 'closure-set') {
+      return this.#chooseFunction(fn, (member) => this.#callback(member, args, repeated));
+    }
+
     if (fn.kind === 'closure') {
       return this.#invokeClosure(
         fn,
-        { positional: args.slice(0, fn.parameters.length), keywords: new Map() },
+        {
+          positional: fn.parameters.some((param) => param.rest === 'positional')
+            ? args
+            : args.slice(0, fn.parameters.length),
+          keywords: new Map(),
+        },
         repeated || this.#iterations > 0,
       );
     }
@@ -1541,64 +1374,139 @@ class CodeAnalyzer {
       return;
     }
 
-    const before = this.#snapshot();
-    const states = [before];
-    // Exceptions can occur after any side effect; forget writes before handlers.
-    forgetLoopWrites(node, this.#control());
-    const parts = children(node);
-
-    for (const [index, part] of parts.entries()) {
-      if (part.name === 'Body' || part.name === 'Block') {
-        forgetLoopWrites(node, this.#control());
-        this.#statement(part);
-        states.push(this.#snapshot());
-      }
-
-      if (part.name === 'CatchClause' || part.name === 'FinallyClause') {
-        forgetLoopWrites(node, this.#control());
-
-        for (const field of children(part)) {
-          if (field.name === 'VariableDefinition') {
-            this.#bindings.set(this.#text(field), data);
-          }
-
-          if (field.name === 'Block') {
-            this.#statement(field);
-          } else if (!['catch', 'finally', '(', ')', 'VariableDefinition'].includes(field.name)) {
-            requireData([this.#eval(field)]);
-          }
-        }
-
-        states.push(this.#snapshot());
-      }
-
-      if (part.name === 'VariableName' && parts[index - 1]?.name === 'as') {
-        this.#bindings.set(this.#text(part), data);
-      } else if (!TRY_PARTS.has(part.name)) {
-        const value = this.#eval(part);
-        const exceptionTypes = isBuiltinException(value);
-
-        if (!exceptionTypes) {
-          requireData([value]);
-        }
-      }
-    }
-
-    this.#join(states);
+    inspectJavascriptTry(node, this.#control());
   }
 
   #resolve(fn: Value, args: CallArguments, range: { start: number; end: number }): Value {
-    return resolveCall(fn, args, {
-      callback: (callback, values, repeated) => this.#callback(callback, values, repeated),
+    const prepared =
+      this.#language === 'python'
+        ? streamArguments(fn, args, {
+            ...directoryContext(this.#cwd),
+            range,
+            operations: this.operations,
+          })
+        : args;
+
+    if (
+      this.#language === 'python' &&
+      fn.kind === 'symbol' &&
+      (lazyMapping(fn.name) || fn.name === 'collections.defaultdict')
+    ) {
+      return this.#lazy.run(
+        this.#scopes,
+        this.operations,
+        () => this.#resolvePrepared(fn, prepared, range),
+        prepared.positional,
+      );
+    }
+
+    return this.#resolvePrepared(fn, prepared, range);
+  }
+
+  #resolvePrepared(
+    fn: Value,
+    prepared: CallArguments,
+    range: { start: number; end: number },
+  ): Value {
+    const exits = callbackExits(fn, prepared, () => this.#control());
+
+    const result = resolveCall(fn, prepared, {
+      callback: (callback, values, repeated) => {
+        const output = this.#callback(callback, values, repeated);
+        exits?.push(this.#snapshot());
+
+        return output;
+      },
+      deferred: (callback, values) =>
+        this.#scheduled((changes) =>
+          this.#callback(
+            callback,
+            values.map((value) => stableValue(value, changes)),
+            false,
+          ),
+        ),
       language: this.#language,
-      cwd: this.#cwd,
+      ...directoryContext(this.#cwd),
+      home: this.#home,
       changeCwd: (cwd) => {
+        if (this.#changes !== undefined || this.#lazy.unstableCwd) {
+          failInspection('Scheduled callbacks may observe a different working directory.');
+        }
+
+        this.#exceptions.changeDirectory(cwd);
         this.#cwd = cwd;
       },
       repeated: this.#iterations > 0,
       range,
       operations: this.operations,
+      prepareCommand: this.#prepareCommand,
     });
+
+    if (exits !== undefined && exits.length > 1) {
+      this.#join(exits);
+    }
+
+    return result;
+  }
+
+  #inlineCall(
+    node: SyntaxNode,
+    callee: SyntaxNode,
+    fn: Extract<Value, { kind: 'symbol' }>,
+    args: CallArguments,
+  ): Value | null {
+    if (
+      ['require', 'process.getBuiltinModule', 'builtin-require'].includes(fn.name) &&
+      this.#language !== 'python'
+    ) {
+      if (args.positional.length !== 1 || args.keywords.size !== 0) {
+        return failInspection('Require needs one resolved module specifier.');
+      }
+
+      return runtimeImport(
+        args.positional[0],
+        node,
+        this.#modules,
+        fn.name === 'require' ? 'require' : 'builtin',
+      );
+    }
+
+    if (fn.name === 'eval' || fn.name === 'exec') {
+      this.#nestedSources += 1;
+
+      if (this.#nestedSources > 8) {
+        return failInspection('Nested evaluation exceeds the shared source budget.');
+      }
+
+      return inspectNestedSource(fn.name, callee, args, {
+        language: this.#language,
+        source: this.#source,
+        topLevel: this.#bindings === this.#module && this.#iterations === 0,
+        append: (source) => {
+          this.#source += `\n${source}`;
+        },
+        evaluate: (part) => this.#eval(part),
+        statement: (part) => {
+          this.#statement(part);
+        },
+      });
+    }
+
+    if (
+      this.#cell !== undefined &&
+      ['code-mode:eval', 'code-mode:store', 'code-mode:load'].includes(fn.name)
+    ) {
+      return this.#cell.call(node, fn.name, args.positional, {
+        source: () => this.#source,
+        evaluate: (expression, source) => {
+          this.#source = source;
+
+          return this.#eval(expression);
+        },
+      });
+    }
+
+    return null;
   }
 
   #call(node: SyntaxNode): Value {
@@ -1611,15 +1519,36 @@ class CodeAnalyzer {
     const fn = this.#eval(callee);
     const parts = children(argsNode).filter((part) => !['(', ')', ','].includes(part.name));
 
-    const args = parts.some((part) => part.name === 'for')
-      ? {
-          positional: [inspectComprehension(parts, this.#control())],
-          keywords: new Map<string, Value>(),
-        }
-      : callArguments(parts, (part) => this.#eval(part), this.#source);
+    if (needsSubmissionChoices(fn, parts)) {
+      return submissionChoices(fn, parts, {
+        control: this.#control(),
+        language: this.#language,
+        source: this.#source,
+        operations: this.operations,
+        resolve: (args) => this.#resolve(fn, args, { start: node.from, end: node.to }),
+      });
+    }
+
+    const args = parts.some(
+      (part) => part.name === 'for' || part.name === 'ComprehensionExpression',
+    )
+      ? comprehensionArguments(fn, parts, this.#control(), this.#source, (visit, target) =>
+          target === undefined
+            ? this.#lazy.run(this.#scopes, this.operations, visit)
+            : this.#lazy.consume(target, visit),
+        )
+      : callArguments(parts, (part) => this.#eval(part), this.#source, fn);
 
     if (args.positional.length + args.keywords.size > 128) {
       return failInspection('Call exceeds the argument count limit.');
+    }
+
+    if (fn.kind === 'symbol') {
+      const nested = this.#inlineCall(node, callee, fn, args);
+
+      if (nested !== null) {
+        return nested;
+      }
     }
 
     if (fn.kind === 'class') {
@@ -1639,6 +1568,10 @@ class CodeAnalyzer {
       }
 
       return receiver;
+    }
+
+    if (fn.kind === 'closure-set') {
+      return this.#chooseFunction(fn, (member) => this.#invokeClosure(member, args));
     }
 
     if (fn.kind === 'contract-method') {
@@ -1664,11 +1597,12 @@ const analyzeCode = (
   source: string,
   argv: readonly (string | null)[],
   cwd: string | null,
+  options: AnalysisOptions = {},
 ): CodeReport => {
   let analyzer: CodeAnalyzer | undefined;
 
   try {
-    analyzer = new CodeAnalyzer(source, language, argv, cwd);
+    analyzer = new CodeAnalyzer(source, language, argv, cwd, options);
     const root = parseCode(language, source);
     checkResourceBounds(root, source);
     analyzer.inspect(root);
@@ -1676,13 +1610,7 @@ const analyzeCode = (
 
     return { operations: analyzer.operations, gap: null };
   } catch (cause) {
-    return {
-      operations: analyzer?.operations ?? [],
-      gap:
-        cause instanceof CodeInspectionError
-          ? cause.message
-          : 'Internal code inspector error; inline source could not be inspected.',
-    };
+    return failureReport(source, cause, analyzer?.faultOffset, analyzer?.operations ?? []);
   }
 };
 

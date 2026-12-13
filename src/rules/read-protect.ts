@@ -2,9 +2,14 @@ import path from 'node:path';
 
 import { type Decision, allow, deny } from '../lib/decision';
 import type { ReadInput } from '../lib/event';
-import { resolveExistingPath } from '../lib/path-resolution';
+import { resolveExistingPath, resolveReadPath } from '../lib/path-resolution';
 import { isUnderAllowedPrefix } from '../lib/read-allow-paths';
-import { classifyProtectedPath, type ProtectedPathSpec } from './path-protect';
+import {
+  classifyProtectedPath,
+  matchProtectedPath,
+  pathCandidates,
+  type ProtectedPathSpec,
+} from './path-protect';
 import { homeDirectories } from './sensitive-writes';
 
 // Backup and editor-derived variants of a protected name: `.bak`, `.orig`, `.old`, `.save`, `.swp`,
@@ -210,33 +215,30 @@ interface ReadClassification {
 // a link points it at the home file.
 const NPMRC_NAME = new RegExp(String.raw`^\.npmrc${BACKUP}$`, 'iu');
 
-const NPMRC_PROTECTION: ProtectedPathSpec = {
+const NPMRC_PROTECTION: ReadClassification = {
   rule: 'read-npmrc',
-  pattern: NPMRC_NAME,
+  label: '.npmrc file',
   message: 'Refuse to read ~/.npmrc (registry auth tokens).',
 };
 
-const isHomeNpmrc = (filePath: string): boolean => {
-  const absolute = path.resolve(filePath);
-  const resolved = resolveExistingPath(absolute);
-  const homes = new Set(homeDirectories().map((home) => home.toLowerCase()));
+const homeNpmrc = () => {
+  const directories = homeDirectories();
+  const homes = new Set(directories.map((home) => home.toLowerCase()));
+  const targets = new Set<string>();
 
-  const homeTargets = homeDirectories().flatMap((home) => {
-    const target = path.join(home, '.npmrc');
-    const real = resolveExistingPath(target);
+  for (const directory of directories) {
+    const target = path.join(directory, '.npmrc');
+    targets.add(target);
+    const resolved = resolveReadPath(target);
 
-    return real === null ? [target] : [target, real];
-  });
+    if (resolved !== null) {
+      targets.add(resolved);
+    }
+  }
 
-  const targets = new Set(homeTargets);
-
-  return [absolute, resolved].some(
-    (candidate) =>
-      candidate !== null &&
-      ((NPMRC_NAME.test(path.basename(candidate)) &&
-        homes.has(path.dirname(candidate).toLowerCase())) ||
-        targets.has(candidate)),
-  );
+  return (candidate: string): boolean =>
+    targets.has(candidate) ||
+    (NPMRC_NAME.test(path.basename(candidate)) && homes.has(path.dirname(candidate).toLowerCase()));
 };
 
 // Files that a configured allow prefix never unprotects, even inside the prefix.
@@ -266,40 +268,45 @@ const isAllowedByConfig = (filePath: string): boolean => {
   return (
     classifyProtectedPath(filePath, 'read', never) === null &&
     !NEVER_ALLOWED_DIRECTORY.test(resolved) &&
-    !NEVER_ALLOWED_DIRECTORY.test(path.resolve(filePath)) &&
-    !isHomeNpmrc(filePath)
+    !NEVER_ALLOWED_DIRECTORY.test(path.resolve(filePath))
   );
 };
 
-// The one answer to "would the Read tool refuse this path": the Bash read rule shares it.
-const classifyReadPath = (filePath: string): ReadClassification | null => {
-  const protection =
-    classifyProtectedPath(filePath, 'read', PROTECTIONS) ??
-    (isHomeNpmrc(filePath) ? NPMRC_PROTECTION : null);
+// Resolve home registry links once per inline inspection. Each target gets
+// its own link resolution. Never reuse these checks across hook events.
+class ReadChecks {
+  #registry?: ReturnType<typeof homeNpmrc>;
 
-  if (protection === null || isAllowedByConfig(filePath)) {
-    return null;
+  classify(filePath: string): ReadClassification | null {
+    const candidates = pathCandidates(filePath, 'read');
+    const matched = matchProtectedPath(candidates, PROTECTIONS);
+
+    if (
+      matched !== null &&
+      !isAllowedByConfig(filePath) &&
+      !(matched.rule === 'read-secrets-file' && isScratchSecretsFile(filePath))
+    ) {
+      return { rule: matched.rule, label: matched.label, message: matched.message };
+    }
+
+    this.#registry ??= homeNpmrc();
+    const registry = this.#registry;
+
+    return candidates.some((candidate) => registry(candidate)) ? NPMRC_PROTECTION : null;
   }
 
-  if (protection.rule === 'read-secrets-file' && isScratchSecretsFile(filePath)) {
-    return null;
+  check(input: ReadInput): Decision {
+    const protection = this.classify(input.file_path);
+
+    return protection === null ? allow('read-protect') : deny(protection.rule, protection.message);
   }
+}
 
-  const spec = PROTECTIONS.find((candidate) => candidate.rule === protection.rule);
+const classifyReadPath = (filePath: string): ReadClassification | null =>
+  new ReadChecks().classify(filePath);
 
-  return {
-    rule: protection.rule,
-    label: spec?.label ?? (protection === NPMRC_PROTECTION ? '.npmrc file' : 'protected file'),
-    message: protection.message,
-  };
-};
-
-const readProtect = (input: ReadInput): Decision => {
-  const protection = classifyReadPath(input.file_path);
-
-  return protection === null ? allow('read-protect') : deny(protection.rule, protection.message);
-};
+const readProtect = (input: ReadInput): Decision => new ReadChecks().check(input);
 
 export type { ReadClassification };
 
-export { classifyReadPath, readProtect };
+export { classifyReadPath, ReadChecks, readProtect };

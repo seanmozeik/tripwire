@@ -4,6 +4,21 @@ This file records notable project changes. The format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-13
+
+### Added
+
+- Inspect nested Python, JavaScript and TypeScript supplied through command arguments, heredocs and standard input. Check each command and working directory that a branch can select.
+- Let Code Mode hosts pass the current cell's stored values as an optional third argument to `decide`. Existing callers and config files need no changes.
+- Inspect local JavaScript and TypeScript modules that export only literal data without running them.
+- Check file operations on up to 1,024 names from a directory listing. Larger listings still support counts and metadata.
+
+### Fixed
+
+- Track changes through aliases, generators and callbacks so a later operation cannot rely on a stale path or command.
+- Check the working directories an exception handler can reach after a directory change.
+- Measure parser CPU time on the inspecting thread when available so background compilation does not cause spurious denials.
+
 ## [0.14.0] - 2026-10-26
 
 ### Fixed

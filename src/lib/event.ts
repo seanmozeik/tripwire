@@ -1,5 +1,7 @@
 import { Schema } from 'effect';
 
+import { commandDirectory } from './command-directory';
+
 const HookEvent = Schema.Struct({
   hook_event_name: Schema.String,
   tool_name: Schema.optional(Schema.String),
@@ -18,7 +20,7 @@ type ResolvedHookEvent = Omit<HookEventType, 'cwd'> & { readonly cwd: string | n
 
 const resolveHookEvent = (event: HookEventType): ResolvedHookEvent => ({
   ...event,
-  cwd: event.cwd ?? process.cwd(),
+  cwd: event.cwd === undefined ? process.cwd() : commandDirectory(null, event.cwd),
 });
 
 interface BashInput {
@@ -40,9 +42,7 @@ interface ReadInput {
   readonly file_path: string;
 }
 
-// PostToolUse `tool_response` shape varies by tool. Bash returns
-// Stdout/stderr/interrupted; Read returns content; others vary. We extract
-// Any string-ish payload we can find for scanning purposes.
+// Bash and Read have structured responses. Other tools can return nested data.
 interface BashResponse {
   readonly stdout?: string;
   readonly stderr?: string;
@@ -81,13 +81,12 @@ const isWriteInput = (x: unknown): x is WriteInput =>
 const isReadInput = (x: unknown): x is ReadInput =>
   isRecord(x) && typeof x['file_path'] === 'string';
 
-// Leaves shorter than this cannot hold a credential worth scanning.
+// Bound the text collected from unstructured responses.
 const MIN_LEAF_CHARS = 16;
 const MAX_LEAVES = 2000;
 const MAX_DEPTH = 12;
 
-// Every string leaf of a JSON value above the length floor: text blocks, match
-// lists, file lists, nested results. Keys are not scanned.
+// Collect string values from nested results without including object keys.
 const stringLeaves = (value: unknown): string[] => {
   const leaves: string[] = [];
 
@@ -126,10 +125,7 @@ const stringLeaves = (value: unknown): string[] => {
   return leaves;
 };
 
-// Extract the string payload of a tool_response for secret scanning. Bash
-// returns stdout and stderr and Read returns content. Every other tool (Grep,
-// Glob, Task, MCP results, WebSearch, WebFetch, notebook cells) has its string
-// leaves joined, so no response shape escapes the scan.
+// Normalize response text for callers of the hook event API.
 const extractResponseText = (toolName: string, response: unknown): string => {
   if (typeof response === 'string') {
     return response;

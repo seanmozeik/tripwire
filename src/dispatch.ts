@@ -3,10 +3,13 @@
 // Rule defects and timeouts allow the tool call and write an error log.
 // Denials tell the agent which safe alternative to use.
 
-import { BunRuntime } from '@effect/platform-bun';
+import * as BunRuntime from '@effect/platform-bun/BunRuntime';
 import { Cause, Data, Effect, Exit, Option, Schema } from 'effect';
 
 import { analyzeBash, type BashAnalysisOptions } from './lib/bash';
+import { NestedCommands } from './lib/code/interpreter/budget';
+import type { InspectionContext } from './lib/code/interpreter/host-store';
+import { commandDirectory } from './lib/command-directory';
 import {
   CONFIG_PATH,
   loadConfigResult,
@@ -66,7 +69,7 @@ const readStdin = async (): Promise<string> => {
 };
 
 const NATIVE_HOST: HookHost = { kind: 'native' };
-const RULE_TIMEOUT_MS = 250;
+const RULE_TIMEOUT_MS = 400;
 const PRIVATE_HOOK_FLAG = '--tripwire-hook';
 const ANTIGRAVITY_HOOK_FLAG = '--antigravity';
 const HookEventBatchSchema = Schema.Array(HookEventSchema).check(Schema.isMinLength(1));
@@ -188,7 +191,7 @@ const writePreToolGate = (
 // Oh My Pi names to one canonical vocabulary before rules run.
 const TOOL_NAMES: Readonly<Record<string, string>> = {
   bash: 'Bash',
-  exec: 'Bash',
+  exec: 'CodeMode',
   shell: 'Bash',
   run_command: 'Bash',
   read: 'Read',
@@ -205,7 +208,7 @@ const TOOL_NAMES: Readonly<Record<string, string>> = {
   powershell: 'PowerShell',
   exec_command: 'ExecCommand',
   'functions.exec_command': 'ExecCommand',
-  'functions.exec': 'Bash',
+  'functions.exec': 'CodeMode',
   python: 'Python',
   javascript: 'CodeRepl',
   typescript: 'CodeRepl',
@@ -255,6 +258,8 @@ const collectBashRules = (
   config: ResolvedConfig,
   options: BashAnalysisOptions,
   depth = 0,
+  nested?: NestedCommands,
+  inheritedWriter = false,
 ): Rule[] => {
   setReadAllowPaths(config.readProtect.allowPaths);
 
@@ -269,10 +274,12 @@ const collectBashRules = (
 
   const rules: Rule[] = [];
 
-  const program = analyzeBash(command, {
-    ...options,
-    executionCarrierAliases: config.shell.executionCarrierAliases,
-  });
+  const program =
+    nested?.prepared(command, options.cwd) ??
+    analyzeBash(command, {
+      ...options,
+      executionCarrierAliases: config.shell.executionCarrierAliases,
+    });
 
   const shellRule = (name: string, evaluate: () => Decision): Rule => ({
     name,
@@ -282,7 +289,8 @@ const collectBashRules = (
   rules.push(
     {
       name: 'embedded-code',
-      fn: () => embeddedCode(program, codePolicy(config, options.cwd, depth)),
+      fn: () =>
+        embeddedCode(program, codePolicy(config, options.cwd, depth, nested, inheritedWriter)),
     },
     shellRule('bash-deny', () => bashDeny(program, config.ruleActions)),
     shellRule('bash-git', () => bashGit(program, config.git, config.ruleActions)),
@@ -300,12 +308,34 @@ const collectBashRules = (
   return rules;
 };
 
-const codePolicy = (config: ResolvedConfig, cwd: string | null, depth = 0): CodePolicy => ({
+const codePolicy = (
+  config: ResolvedConfig,
+  cwd: string | null,
+  depth = 0,
+  nested = new NestedCommands(),
+  inheritedWriter = false,
+): CodePolicy => ({
+  ...(inheritedWriter && {
+    priorWriter: 'an enclosing inline operation',
+    concurrentWriter: 'an enclosing inline operation',
+  }),
   safePaths: config.safePaths,
   reviewedModules: config.inlineImports.reviewedModules,
+  reads: nested.reads,
   cwd,
-  inspectCommand: (command, commandCwd) =>
-    runRulesSync(collectBashRules(command, config, { cwd: commandCwd }, depth + 1)),
+  prepareCommand: (command, commandCwd) =>
+    nested.prepare(command, commandCwd, () =>
+      analyzeBash(command, {
+        cwd: commandCwd,
+        executionCarrierAliases: config.shell.executionCarrierAliases,
+      }),
+    ),
+  inspectCommand: (command, commandCwd, writer = false) =>
+    nested.inspect(command, commandCwd, depth, writer, () =>
+      runRulesSync(
+        collectBashRules(command, config, { cwd: commandCwd }, depth + 1, nested, writer),
+      ),
+    ),
 });
 
 const collectExecutableToolRules = (
@@ -313,6 +343,7 @@ const collectExecutableToolRules = (
   input: unknown,
   config: ResolvedConfig,
   cwd: string | null,
+  context?: InspectionContext,
 ): Rule[] | undefined => {
   if (tool === 'StatefulCode') {
     return [
@@ -328,7 +359,7 @@ const collectExecutableToolRules = (
 
   if (tool === 'ExecCommand') {
     const decoded = decodeExecInput(input);
-    const commandCwd = Option.isSome(decoded) ? (decoded.value.workdir ?? cwd) : cwd;
+    const commandCwd = Option.isSome(decoded) ? commandDirectory(cwd, decoded.value.workdir) : cwd;
 
     return Option.isSome(decoded)
       ? collectBashRules(decoded.value.cmd, config, { cwd: commandCwd })
@@ -340,7 +371,18 @@ const collectExecutableToolRules = (
         ];
   }
 
-  if (tool === 'Python' || tool === 'CodeRepl' || (tool === 'Bash' && !isBashInput(input))) {
+  if (tool === 'CodeMode' && isBashInput(input)) {
+    return 'code' in input
+      ? [{ name: 'embedded-code', fn: () => codeDeny('Ambiguous command and code input.') }]
+      : collectBashRules(input.command, config, { cwd });
+  }
+
+  if (
+    tool === 'Python' ||
+    tool === 'CodeRepl' ||
+    tool === 'CodeMode' ||
+    (tool === 'Bash' && !isBashInput(input))
+  ) {
     const decoded = decodeCodeInput(input);
 
     if (Option.isNone(decoded)) {
@@ -358,7 +400,11 @@ const collectExecutableToolRules = (
       {
         name: 'embedded-code',
         fn: () =>
-          inspectCode(tool === 'Python' ? 'python' : 'typescript', source, codePolicy(config, cwd)),
+          inspectCode(tool === 'Python' ? 'python' : 'typescript', source, {
+            ...codePolicy(config, cwd),
+            codeMode: tool === 'CodeMode',
+            codeModeStore: context?.codeModeStore,
+          }),
       },
     ];
   }
@@ -371,10 +417,11 @@ const collectPreToolUseRules = (
   input: unknown,
   config: ResolvedConfig,
   cwd: string | null,
+  context?: InspectionContext,
 ): Rule[] => {
   setReadAllowPaths(config.readProtect.allowPaths);
 
-  const executableRules = collectExecutableToolRules(tool, input, config, cwd);
+  const executableRules = collectExecutableToolRules(tool, input, config, cwd, context);
 
   if (executableRules !== undefined) {
     return executableRules;
@@ -475,13 +522,15 @@ const runRulesSync = (rules: readonly Rule[]): Decision => {
   return merge(decisions);
 };
 
-const decide = (input: HookEvent, config: Config = {}): Decision => {
+const decide = (input: HookEvent, config: Config = {}, context?: InspectionContext): Decision => {
   const event = resolveHookEvent(input);
   const mergedConfig = mergeWithDefaults(config);
   const tool = normalizeToolName(event.tool_name ?? '');
 
   if (event.hook_event_name === 'PreToolUse') {
-    return runRulesSync(collectPreToolUseRules(tool, event.tool_input, mergedConfig, event.cwd));
+    return runRulesSync(
+      collectPreToolUseRules(tool, event.tool_input, mergedConfig, event.cwd, context),
+    );
   }
 
   if (event.hook_event_name === 'PostToolUse') {
@@ -492,7 +541,12 @@ const decide = (input: HookEvent, config: Config = {}): Decision => {
 };
 
 const decideBash = (command: string, config: Config, options: BashAnalysisOptions): Decision =>
-  runRulesSync(collectBashRules(command, mergeWithDefaults(config), options));
+  runRulesSync(
+    collectBashRules(command, mergeWithDefaults(config), {
+      ...options,
+      cwd: commandDirectory(null, options.cwd),
+    }),
+  );
 
 const handleAllow = (event: ResolvedHookEvent, decision: Decision, host: HookHost): void => {
   const eventName = event.hook_event_name;

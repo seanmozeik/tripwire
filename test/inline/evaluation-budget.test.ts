@@ -39,3 +39,50 @@ bunTest.test('returned closures retain state and released call frames do not acc
   root.delete('closure');
   bunTest.expect(scopes.snapshot().size).toBe(1);
 });
+
+bunTest.test(
+  'immutable builtins can be shadowed and restored without leaking across analyses',
+  () => {
+    const cwd = '/tripwire-policy-fixture';
+    const source = 'if input_flag:\n open = print\nopen("notes.txt")';
+    const shadowed = analyzeCode('python', `input_flag = 1\n${source}`, [], cwd);
+    bunTest.expect(shadowed.gap).not.toBeNull();
+
+    const clean = analyzeCode(
+      'python',
+      'print([open for open in [1,2]])\nopen("notes.txt")',
+      [],
+      cwd,
+    );
+
+    bunTest.expect(clean.gap).toBeNull();
+    bunTest.expect(clean.operations).toMatchObject([{ kind: 'read', path: 'notes.txt' }]);
+  },
+);
+
+bunTest.test('large callback pipelines still inspect the final file', () => {
+  const files = Array.from({ length: 95 }, (_, i) => `file-${String(i)}.txt`);
+  files.push('last.txt');
+  const names = JSON.stringify(files);
+  const cwd = '/tripwire-policy-fixture';
+
+  const js = analyzeCode(
+    'javascript',
+    `const fs=require("fs"); ${names}.map(p=>fs.readFileSync(p,"utf8")).filter(r=>r.length)`,
+    [],
+    cwd,
+  );
+
+  const py = analyzeCode(
+    'python',
+    `def read(p):\n return open(p)\nfor name in ${names}:\n read(name)`,
+    [],
+    cwd,
+  );
+
+  for (const result of [js, py]) {
+    bunTest.expect(result.gap).toBeNull();
+    bunTest.expect(result.operations).toHaveLength(96);
+    bunTest.expect(result.operations.at(-1)).toMatchObject({ kind: 'read', path: 'last.txt' });
+  }
+});

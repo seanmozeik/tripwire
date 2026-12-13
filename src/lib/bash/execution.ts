@@ -2,7 +2,7 @@ import type { SyntaxNode, Redirection } from 'unbash';
 
 import { inspectBuildTool } from './build-tools';
 import { ExecutionCarriers } from './carriers';
-import { resolveDirectory } from './cwd';
+import { enterDirectory } from './cwd';
 import { parseEnvCommand, type EnvCommand } from './env-command';
 import type { ExecutionContext, ExecutionHost } from './execution-types';
 import { inspectLauncher } from './launchers/handlers';
@@ -44,11 +44,7 @@ const applyEnvEffects = (command: EnvCommand, environment: Environment): void =>
     } else if (effect.kind === 'unset') {
       environment.bindings.delete(effect.name);
     } else if (effect.kind === 'chdir') {
-      environment.cwd = resolveDirectory(
-        effect.word,
-        environment.cwd,
-        environment.createdDirectories,
-      );
+      enterDirectory(environment, effect.word);
     } else {
       environment.bindings.set(effect.name, {
         ...effect.word,

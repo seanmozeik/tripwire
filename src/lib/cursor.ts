@@ -1,6 +1,7 @@
 import { Result, Schema } from 'effect';
 
 import { isAntigravityPayload, normalizeAntigravityEvent } from './antigravity';
+import { hostDirectory } from './command-directory';
 import type { HookEvent } from './event';
 
 const JsonRecordSchema = Schema.Record(Schema.String, Schema.Unknown);
@@ -359,7 +360,17 @@ const normalizeCursorEvent = (
   const tool = cursorToolName(eventName, raw);
   const input = cursorToolInput(eventName, tool, raw, post);
   const response = post ? cursorToolResponse(eventName, tool, raw) : undefined;
-  const cwd = stringField(raw, 'cwd');
+  const submitted = valueField(raw, 'tool_input', 'toolInput');
+
+  const cwd =
+    tool === 'Bash'
+      ? hostDirectory(
+          raw['cwd'],
+          raw['working_directory'],
+          isRecord(submitted) ? submitted['working_directory'] : undefined,
+        )
+      : stringField(raw, 'cwd');
+
   const sessionId = stringField(raw, 'conversation_id', 'session_id');
   const toolUseId = stringField(raw, 'tool_use_id');
 

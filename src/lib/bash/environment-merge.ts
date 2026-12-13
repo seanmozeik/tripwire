@@ -1,3 +1,4 @@
+import { directoryContext, joinedDirectories } from '../working-directories';
 import { joinBindings } from './bindings';
 import { joinStartup } from './startup';
 import { emptyEnvironment, type Environment } from './values';
@@ -31,7 +32,9 @@ const environmentsAgree = (environments: readonly Environment[]): Environment =>
   return {
     dialect: first.dialect,
     startup: joinStartup(...environments.map((environment) => environment.startup)),
-    cwd: rest.every((environment) => environment.cwd === first.cwd) ? first.cwd : null,
+    ...directoryContext(
+      joinedDirectories(environments.map((entry) => entry.cwdChoices ?? entry.cwd)),
+    ),
     directoryStack: rest.every(
       (environment) =>
         JSON.stringify(environment.directoryStack) === JSON.stringify(first.directoryStack),
@@ -75,6 +78,7 @@ const replaceEnvironment = (target: Environment, source: Environment): void => {
   target.startup = joinStartup(source.startup);
   target.dialect = source.dialect;
   target.cwd = source.cwd;
+  target.cwdChoices = source.cwdChoices;
   target.directoryStack = [...source.directoryStack];
   replaceSet(target.createdDirectories, source.createdDirectories);
   target.backgroundPidAvailable = source.backgroundPidAvailable;
@@ -132,6 +136,7 @@ const propagateFunctionEffects = (
   propagateMap(target.temps, source.temps, excludedVariables);
   target.startup = joinStartup(source.startup);
   target.cwd = source.cwd;
+  target.cwdChoices = source.cwdChoices;
   target.directoryStack = [...source.directoryStack];
   replaceSet(target.createdDirectories, source.createdDirectories);
   target.backgroundPidAvailable = source.backgroundPidAvailable;

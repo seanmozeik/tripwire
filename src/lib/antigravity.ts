@@ -1,3 +1,4 @@
+import { hostDirectory } from './command-directory';
 import type { HookEvent } from './event';
 
 type JsonRecord = Record<string, unknown>;
@@ -17,18 +18,12 @@ const stringField = (value: JsonRecord, ...names: readonly string[]): string | u
   return undefined;
 };
 
-const firstStringInArray = (value: unknown): string | undefined => {
-  if (!Array.isArray(value)) {
+const workspaceDirectory = (value: unknown): string | undefined => {
+  if (!Array.isArray(value) || value.length === 0) {
     return undefined;
   }
 
-  for (const item of value) {
-    if (typeof item === 'string' && item.length > 0) {
-      return item;
-    }
-  }
-
-  return undefined;
+  return value.length === 1 ? hostDirectory(value[0]) : '';
 };
 
 const normalizeAntigravityToolName = (name: string): string => {
@@ -162,7 +157,12 @@ const normalizeAntigravityEvent = (
   const input =
     toolCall === undefined ? undefined : normalizeAntigravityArgs(tool, toolCall['args']);
 
-  const cwd = stringField(raw, 'cwd') ?? firstStringInArray(raw['workspacePaths']);
+  const declared =
+    tool === 'Bash' && isRecord(input)
+      ? hostDirectory(raw['cwd'], input['Cwd'], input['WorkingDirectory'])
+      : stringField(raw, 'cwd');
+
+  const cwd = declared ?? workspaceDirectory(raw['workspacePaths']);
   const sessionId = stringField(raw, 'conversationId', 'sessionId', 'session_id');
   const toolUseId = toolCall === undefined ? undefined : stringField(toolCall, 'id');
 

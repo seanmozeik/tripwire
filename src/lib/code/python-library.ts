@@ -1,10 +1,10 @@
-import path from 'node:path';
-
 import type { CallSignature } from './arguments';
 import { hashConstructor } from './builtins';
 import { data, requireData } from './data';
+import { globCall, globSignature } from './filesystem/glob';
 import { recordOperation, type OperationContext } from './operations';
 import { pythonDataCall, pythonDataSignatures } from './python/data-api';
+import { stdlibCall } from './python/stdlib';
 import { failInspection } from './syntax';
 import { tarCall, tarfileSignatures } from './tarfile';
 import { tempfileCall, tempfileSignatures } from './tempfile';
@@ -50,8 +50,8 @@ const csvSignature = (parameters: readonly string[]): CallSignature => ({
 
 const pythonSignatures: Readonly<Record<string, CallSignature>> = {
   ...pythonDataSignatures,
-  'glob.glob': { parameters: ['pathname'], options: { recursive: inert } },
-  'glob.iglob': { parameters: ['pathname'], options: { recursive: inert } },
+  'glob.glob': globSignature,
+  'glob.iglob': globSignature,
   'difflib.unified_diff': diffSignature,
   'difflib.context_diff': diffSignature,
   // The factory is a built-in type name. Any other callable would run inside the instance.
@@ -144,25 +144,6 @@ const collectionsCall = (name: string, args: readonly Value[]): Value | null => 
   return null;
 };
 
-const globCall = (args: readonly Value[], context: OperationContext): Value => {
-  if (args.length !== 1) {
-    return failInspection('Globbing needs a literal pattern.');
-  }
-
-  const pattern = valueString(args[0]);
-  const prefix = pattern.split(/[?*[]/u)[0] ?? '';
-
-  // A prefix ending in a slash is itself the listed directory.
-  recordOperation(context, {
-    kind: 'read',
-    path: prefix.endsWith('/') ? prefix : path.posix.dirname(prefix),
-    range: context.range,
-    listing: { recursive: pattern.includes('**'), pattern },
-  });
-
-  return data;
-};
-
 const pythonLibraryCall = (
   name: string,
   args: readonly Value[],
@@ -179,6 +160,7 @@ const pythonLibraryCall = (
   }
 
   const module =
+    stdlibCall(name, args) ??
     pythonDataCall(name, args, context) ??
     collectionsCall(name, args) ??
     tarCall(name, args, context) ??

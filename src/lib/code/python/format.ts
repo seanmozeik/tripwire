@@ -1,10 +1,10 @@
 import type { SyntaxNode } from '@lezer/common';
 
 import { formatValue } from '../containers';
-import { text as unknownText } from '../data';
+import { Interpolation } from '../evaluation/choices';
+import { scalarText } from '../literals/scalar';
 import { children, decodeEscapes, failInspection } from '../syntax';
 import type { Value } from '../types';
-import { textValue } from '../values';
 
 const formattedString = (
   node: SyntaxNode,
@@ -28,8 +28,7 @@ const formattedString = (
   };
 
   let cursor = node.from + prefix[0].length;
-  let resolved = true;
-  let result = '';
+  const result = new Interpolation();
   // The shared inspector traverses every conversion and nested format expression.
   // Cache each value so building a concrete literal does not repeat its effects.
   const values = new Map<number, Value>();
@@ -41,22 +40,24 @@ const formattedString = (
   });
 
   for (const replacement of children(node).filter((part) => part.name === 'FormatReplacement')) {
-    result += literal(sourceText.slice(cursor, replacement.from));
+    const chunk = literal(sourceText.slice(cursor, replacement.from));
     const fields = children(replacement).filter((part) => !['{', '}'].includes(part.name));
     const value = fields[0] === undefined ? undefined : values.get(fields[0].from);
 
-    if (fields.length !== 1 || (value?.kind !== 'string' && value?.kind !== 'number')) {
-      resolved = false;
-    } else {
-      result += String(value.value);
-    }
+    const rendered = value?.kind === 'string-set' ? value.values : scalarText(value);
+    const [, conversion] = fields;
 
+    const plain =
+      fields.length === 1 ||
+      (fields.length === 2 &&
+        conversion?.name === 'FormatConversion' &&
+        sourceText.slice(conversion.from, conversion.to) === '!s');
+
+    result.append(chunk, plain ? rendered : null);
     cursor = replacement.to;
   }
 
-  result += literal(sourceText.slice(cursor, node.to - delimiter.length));
-
-  return resolved ? textValue(result) : unknownText;
+  return result.finish(literal(sourceText.slice(cursor, node.to - delimiter.length)));
 };
 
 export { formattedString };
